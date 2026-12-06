@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 - The functional `reload` takes a mask, as the stateful one does: `FuncWorld.reload(state, *, seed, mask)`, `FuncWorldNode.reload(world_state, *, node_state, priority, seed, mask)` (a masked reload gets the node's current state, so it can keep the other environments'), `CombinedFuncWorldNode.reload` (each child gets its own state) and `FuncWorldEnv.reload(state, *, seed, mask)`, which then returns the selected rows of the context and observation; `FuncWorldEnv.reset(reload=True, mask=...)` now reloads only the selected environments instead of all of them. By default a masked reload resets the selected environments, as the stateful defaults do. The mask and node state are passed only for a masked reload, so existing functional worlds and nodes keep working for full reloads.
 - `FuncWorldBasedWorld.reload` passes a mask on instead of raising `ValueError`, and `FuncWorldNodeBasedNode` keeps its state for a masked reload.
+- `CombinedWorldNode` and `CombinedFuncWorldNode` accept `promote_keys` to move selected child context, observation, and info keys to the top level, with matching context and observation spaces.
 
 ## 1.0.2 (2026-12-06)
 

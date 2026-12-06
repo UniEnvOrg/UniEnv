@@ -97,6 +97,10 @@ That gives you:
 - aggregated spaces and signals
 - nested node lookup helpers such as `get_node(...)`
 
+Use `promote_keys` to move selected child keys to the top level of `context`, `observation`, or `info`. For example, `CombinedWorldNode("env", nodes, promote_keys={"info": ["success"]})` moves `info["task"]["success"]` to `info["success"]`. The `task` entry is removed if no keys remain. Context and observation spaces reflect the same moves as their values. `CombinedFuncWorldNode` supports the same option; actions are unchanged.
+
+A key must come from at most one child and cannot collide with a child node name or a top-level root entry. A key no child provides is ignored; stateful spaces are checked again after `after_reload`, when their final keys are known. A channel with an actual promotion stays a dictionary even with `direct_return=True`.
+
 ## Functional Worlds And Nodes As Stateful Ones
 
 `FuncWorld` and `FuncWorldNode` are the functional twins of `World` and `WorldNode`: their state is passed in and returned rather than kept, which suits JAX (`jit`, `vmap`, `lax.scan`, `grad`). `FuncWorldEnv` composes them into a `FuncEnv`, and `FuncEnvBasedEnv` turns that into a stateful `Env`.

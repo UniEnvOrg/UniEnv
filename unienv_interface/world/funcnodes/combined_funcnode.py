@@ -4,6 +4,7 @@ from math import lcm
 from unienv_interface.backends import BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.space import Space, DictSpace
 
+from .._key_promotion import normalize_promote_keys, find_space_promotions, apply_promotions, promote_info
 from ..funcnode import FuncWorldNode
 from ..funcworld import WorldStateT
 
@@ -32,6 +33,10 @@ class CombinedFuncWorldNode(FuncWorldNode[
 
 	It aggregates spaces (context, observation, action) and runtime data (context, observation, info, reward, termination, truncation)
 	across child nodes. If only one child exposes a given interface and `direct_return=True`, the value is passed through directly.
+
+	``promote_keys`` moves selected context, observation, or info keys from a
+	child's mapping to the aggregate's top level. Actual promotions override
+	``direct_return`` on that channel; keys with no provider are ignored.
 
 	Root node
 	---------
@@ -96,6 +101,7 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		direct_return: bool = True,
 		render_mode: Optional[str] = 'auto',
 		root_node: Optional[FuncWorldNode[WorldStateT, Any, Any, Any, Any, BArrayType, BDeviceType, BDtypeType, BRNGType]] = None,
+		promote_keys: Optional[Mapping[str, Sequence[str]]] = None,
 	):
 		nodes = list(nodes)
 		if len(nodes) == 0:
@@ -141,6 +147,9 @@ class CombinedFuncWorldNode(FuncWorldNode[
 
 		self.name = name
 		self.direct_return = direct_return
+		self._promote_keys = normalize_promote_keys(name, names, promote_keys)
+		# Use the same providers for the aggregate spaces and their runtime values.
+		self._space_promotions: dict[str, dict[str, set[str]]] = {}
 
 		# Aggregate spaces. For FuncWorldNodes, spaces are static interface metadata
 		# declared at construction; they are not refreshed after after_reload.
@@ -261,8 +270,15 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		}
 		root = self.root_node
 		root_space = getattr(root, space_attr) if root is not None else None
+		promotions = {}
+		if keys := self._promote_keys.get(channel):
+			promotions = self._space_promotions[channel] = find_space_promotions(
+				self.name, channel, keys, children_space, root.name if root is not None else None, root_space,
+			)
 		if root_space is None:
-			return self.aggregate_spaces(children_space, direct_return=self.direct_return)
+			if promotions:
+				children_space = apply_promotions(children_space, promotions)
+			return self.aggregate_spaces(children_space, direct_return=self.direct_return and not promotions)
 		if not children_space:
 			return self.aggregate_spaces({ROOT_NODE_KEY: root_space}, direct_return=self.direct_return)
 		assert isinstance(root_space, DictSpace), (
@@ -277,8 +293,9 @@ class CombinedFuncWorldNode(FuncWorldNode[
 					f"child node names."
 				)
 		backend = next(iter(children_space.values())).backend
-		# The children keep their spaces (and metadata) under their names; the root's
-		# keys are the only ones merged flat, so the merged dict keeps the root's metadata.
+		if promotions:
+			children_space = apply_promotions(children_space, promotions)
+		# The merged dict keeps the root's metadata; retained child dicts keep theirs.
 		return None, DictSpace(
 			backend, {**children_space, **root_space.spaces}, metadata=root_space.metadata
 		)
@@ -286,16 +303,17 @@ class CombinedFuncWorldNode(FuncWorldNode[
 	def _aggregate_channel_data(
 		self,
 		nodes: Iterable[FuncWorldNode],
-		data_method: str,
+		channel: str,
 		world_state: WorldStateT,
 		node_state: CombinedNodeStateT,
 	) -> Optional[Union[Dict[str, Any], Any]]:
-		"""Collect ``data_method`` from ``nodes`` and aggregate it.
+		"""Collect and aggregate channel values from ``nodes``.
 
 		Mirrors :meth:`_aggregate_channel_spaces`: a sole root contributor follows
 		the ``direct_return`` convention, a mixed composition merges the root
 		mapping at the top level next to the child entries.
 		"""
+		data_method = f'get_{channel}'
 		child_data: Dict[str, Any] = {}
 		root_data: Any = None
 		root_contributes = False
@@ -308,8 +326,11 @@ class CombinedFuncWorldNode(FuncWorldNode[
 			else:
 				child_data[key] = data
 
+		promotions = self._space_promotions.get(channel)
+		if promotions:
+			child_data = apply_promotions(child_data, promotions)
 		if not root_contributes:
-			return self.aggregate_data(child_data, direct_return=self.direct_return)
+			return self.aggregate_data(child_data, direct_return=self.direct_return and not promotions)
 		if not child_data:
 			return self.aggregate_data({ROOT_NODE_KEY: root_data}, direct_return=self.direct_return)
 		assert isinstance(root_data, Mapping), (
@@ -796,7 +817,7 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		assert self.context_space is not None, "Context space is None, cannot get context."
 		return self._aggregate_channel_data(
 			[node for node in self._all_nodes if node.context_space is not None],
-			'get_context',
+			'context',
 			world_state,
 			node_state,
 		)
@@ -809,7 +830,7 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		assert self.observation_space is not None, "Observation space is None, cannot get observation."
 		return self._aggregate_channel_data(
 			[node for node in self._all_nodes if node.observation_space is not None],
-			'get_observation',
+			'observation',
 			world_state,
 			node_state,
 		)
@@ -896,6 +917,9 @@ class CombinedFuncWorldNode(FuncWorldNode[
 				# Info nests by node name (display key), so the root node uses
 				# its own name here -- never the reserved internal key.
 				infos[node.name] = info
+		if keys := self._promote_keys.get('info'):
+			root_name = self.root_node.name if self.root_node is not None else None
+			infos = promote_info(self.name, keys, infos, root_name)
 		return self.aggregate_data(infos, direct_return=False)  # Always dict if not empty
 
 	def render(self, world_state, node_state):
