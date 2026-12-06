@@ -97,6 +97,24 @@ That gives you:
 - aggregated spaces and signals
 - nested node lookup helpers such as `get_node(...)`
 
+## Functional Worlds And Nodes As Stateful Ones
+
+`FuncWorld` and `FuncWorldNode` are the functional twins of `World` and `WorldNode`: their state is passed in and returned rather than kept, which suits JAX (`jit`, `vmap`, `lax.scan`, `grad`). `FuncWorldEnv` composes them into a `FuncEnv`, and `FuncEnvBasedEnv` turns that into a stateful `Env`.
+
+To use a functional world or node where a stateful one is expected, for example to compose functional nodes with stateful ones in one `WorldEnv`, wrap them:
+
+```python
+from unienv_interface.world import FuncWorldBasedWorld, FuncWorldNodeBasedNode, WorldEnv
+
+world = FuncWorldBasedWorld(func_world)                 # keeps the world state in world.world_state
+nodes = [FuncWorldNodeBasedNode(node, world) for node in func_nodes]
+env = WorldEnv(world, nodes)                            # the first reset reloads, as usual
+```
+
+- `FuncWorldBasedWorld` runs each lifecycle call (`step`, `reset`, `reload`, `reload_stage2`, `after_reset`, `after_reload`, `close`) on its `world_state` and stores the state returned. A functional world reloads every environment, so `reload` with a mask raises `ValueError`.
+- `FuncWorldNodeBasedNode` keeps the node's state in `node_state` and passes the shared `world.world_state` to each functional call, storing both states returned. The world state is threaded through the nodes in the composer's priority order, as `FuncWorldEnv` does, so both compositions give the same results.
+- The adapter reads the node's name, spaces, timesteps, signal flags, render attributes and priority sets from the functional node, so spaces it finalizes in `after_reload` show through. A reload starts the node's state afresh, and the states returned at successive reload priorities are merged as in `FuncWorldEnv` (a wrapped `CombinedFuncWorldNode` merges its children's partial states).
+
 ## When To Use World Composition
 
 Use the world/node stack when:

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Added `FuncWorldBasedWorld` and `FuncWorldNodeBasedNode` (in `unienv_interface.world`), which expose a `FuncWorld` and its `FuncWorldNode`s as a stateful `World` and `WorldNode`s, so functional worlds and nodes can be composed in a `WorldEnv`, alongside stateful nodes. The world adapter keeps the world state and runs each lifecycle call on it (`reload` with a mask raises `ValueError`: a functional world reloads every environment); the node adapter keeps the node state and threads the shared world state through the nodes in the composer's priority order, as `FuncWorldEnv` does, so both compositions give the same results. Spaces, flags and priority sets are read from the functional node, and node states returned at successive reload priorities are merged as `FuncWorldEnv` merges them.
+
 ## 1.0.1 (2026-12-06)
 
 - Added a second reload stage, `reload_stage2`, between the nodes' `reload` and `World.after_reload`. `WorldEnv.reload` now runs `World.reload()`, the nodes' `reload`, `World.reload_stage2()`, the nodes' `reload_stage2` (in the order of their new `reload_stage2_priorities`), then `World.after_reload()` and the nodes' `after_reload`. The world builds what it can before compiling and the nodes edit that scene, for example per-environment edits to an Isaac Lab stage after cloning and before the simulation starts. `World.reload_stage2(*, seed, mask, **kwargs)` and `WorldNode.reload_stage2(*, priority, seed, mask, **kwargs)` do nothing by default, so existing worlds and nodes are unchanged. The functional API (`FuncWorld`, `FuncWorldNode`, `CombinedFuncWorldNode`, `FuncWorldEnv`), `CombinedWorldNode` and the remote proxies and protocol have it too; the protocol addition is additive (no version change).

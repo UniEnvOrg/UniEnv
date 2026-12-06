@@ -2,6 +2,7 @@ from typing import Optional, Any, Dict, Generic, TypeVar, Type, Tuple, Union
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from abc import ABC, abstractmethod
 from unienv_interface.utils.control_util import is_integer_multiple
+from .world import World
 import time
 
 WorldStateT = TypeVar("WorldStateT")
@@ -154,3 +155,109 @@ class FuncWorld(ABC, Generic[WorldStateT, BArrayType, BDeviceType, BDtypeType, B
         if control_timestep is None or self.world_timestep is None:
             return True
         return is_integer_multiple(control_timestep, self.world_timestep)
+
+
+class FuncWorldBasedWorld(World[BArrayType, BDeviceType, BDtypeType, BRNGType], Generic[WorldStateT, BArrayType, BDeviceType, BDtypeType, BRNGType]):
+    """Adapter that exposes a stateful ``World`` view over a ``FuncWorld``.
+
+    The world state lives in ``world_state``: every lifecycle call runs the
+    functional method on it and stores the state it returns. Wrap functional
+    nodes with ``FuncWorldNodeBasedNode`` to use them on this world; they read
+    and write ``world_state`` in the order the composer calls them, which is the
+    order ``FuncWorldEnv`` threads the world state through its nodes. Stateful
+    nodes written for this world can use ``world_state`` directly.
+
+    A functional world reloads every environment at once (``FuncWorld.reload``
+    has no mask), so ``reload`` raises if given a mask.
+    """
+
+    def __init__(self, func_world: FuncWorld[WorldStateT, BArrayType, BDeviceType, BDtypeType, BRNGType]):
+        self.func_world = func_world
+        self.world_state: Optional[WorldStateT] = None
+        # Incremented by every reload, so the node adapters know when to discard their old state.
+        self.reload_generation = 0
+
+    @property
+    def backend(self) -> ComputeBackend[BArrayType, BDeviceType, BDtypeType, BRNGType]:
+        return self.func_world.backend
+
+    @property
+    def device(self) -> Optional[BDeviceType]:
+        return self.func_world.device
+
+    @property
+    def world_timestep(self) -> Optional[float]:
+        return self.func_world.world_timestep
+
+    @property
+    def world_subtimestep(self) -> Optional[float]:
+        return self.func_world.world_subtimestep
+
+    @property
+    def batch_size(self) -> Optional[int]:
+        return self.func_world.batch_size
+
+    def _require_state(self) -> WorldStateT:
+        if self.world_state is None:
+            raise RuntimeError("The world has no state yet: reload it first (WorldEnv's first reset does).")
+        return self.world_state
+
+    def step(self) -> Union[float, BArrayType]:
+        self.world_state, dt = self.func_world.step(self._require_state())
+        return dt
+
+    def reset(
+        self,
+        *,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        self.world_state = self.func_world.reset(self._require_state(), seed=seed, mask=mask, **kwargs)
+
+    def reload(
+        self,
+        *,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        if mask is not None:
+            raise ValueError("A functional world reloads every environment; reload with a mask is not supported.")
+        self.world_state = self.func_world.reload(self.world_state, seed=seed, **kwargs)
+        self.reload_generation += 1
+
+    def reload_stage2(
+        self,
+        *,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        self.world_state = self.func_world.reload_stage2(self._require_state(), seed=seed, mask=mask, **kwargs)
+
+    def after_reset(
+        self,
+        *,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        self.world_state = self.func_world.after_reset(self._require_state(), seed=seed, mask=mask, **kwargs)
+
+    def after_reload(
+        self,
+        *,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        self.world_state = self.func_world.after_reload(self._require_state(), seed=seed, mask=mask, **kwargs)
+
+    def close(self) -> None:
+        if self.world_state is not None:
+            self.func_world.close(self.world_state)
+            self.world_state = None
+
+    def is_control_timestep_compatible(self, control_timestep : Optional[float]) -> bool:
+        return self.func_world.is_control_timestep_compatible(control_timestep)

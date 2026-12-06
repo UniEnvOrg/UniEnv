@@ -5,7 +5,8 @@ from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, B
 from unienv_interface.space import Space
 from unienv_interface.env_base.env import ContextType, ObsType, ActType
 
-from .funcworld import FuncWorld, WorldStateT
+from .funcworld import FuncWorld, FuncWorldBasedWorld, WorldStateT
+from .node import WorldNode
 
 NodeStateT = TypeVar("NodeStateT")
 
@@ -420,3 +421,229 @@ class FuncWorldNode(ABC, Generic[
     def set_wrapper_attr(self, name: str, value: Any):
         """Sets the attribute `name` on the environment with `value`."""
         setattr(self, name, value)
+
+
+class FuncWorldNodeBasedNode(WorldNode[ContextType, ObsType, ActType, BArrayType, BDeviceType, BDtypeType, BRNGType], Generic[
+    WorldStateT, NodeStateT,
+    ContextType, ObsType, ActType, BArrayType, BDeviceType, BDtypeType, BRNGType
+]):
+    """Adapter that exposes a stateful ``WorldNode`` view over a ``FuncWorldNode``.
+
+    The node keeps its own state in ``node_state`` and shares the world state
+    with the ``FuncWorldBasedWorld`` it runs on: every lifecycle call passes the
+    current ``world.world_state`` and ``node_state`` to the functional method and
+    stores both states it returns. Composed in a ``WorldEnv`` (alone or with other
+    nodes, stateful or adapted), the world state is threaded through the nodes in
+    the composer's priority order, as ``FuncWorldEnv`` does.
+
+    Name, spaces, timesteps, signal flags, render attributes and priority sets
+    are read from the functional node, so spaces it finalizes in
+    ``after_reload`` show through. A reload starts the node's state afresh; the
+    states returned at the successive reload priorities are merged the way
+    ``FuncWorldEnv`` merges them.
+    """
+
+    def __init__(
+        self,
+        func_node: FuncWorldNode[WorldStateT, NodeStateT, ContextType, ObsType, ActType, BArrayType, BDeviceType, BDtypeType, BRNGType],
+        world: "FuncWorldBasedWorld[WorldStateT, BArrayType, BDeviceType, BDtypeType, BRNGType]",
+    ):
+        if not isinstance(world, FuncWorldBasedWorld):
+            raise TypeError(f"FuncWorldNodeBasedNode needs a FuncWorldBasedWorld, got {type(world).__name__}.")
+        self.func_node = func_node
+        self.world = world
+        self.node_state: Optional[NodeStateT] = None
+        self._reload_generation: Optional[int] = None
+
+    # ========== Attributes read from the functional node ==========
+    @property
+    def name(self) -> str:
+        return self.func_node.name
+
+    @property
+    def control_timestep(self) -> Optional[float]:
+        return self.func_node.control_timestep
+
+    @property
+    def update_timestep(self) -> Optional[float]:
+        return self.func_node.update_timestep
+
+    @property
+    def context_space(self) -> Optional[Space[ContextType, BDeviceType, BDtypeType, BRNGType]]:
+        return self.func_node.context_space
+
+    @property
+    def observation_space(self) -> Optional[Space[ObsType, BDeviceType, BDtypeType, BRNGType]]:
+        return self.func_node.observation_space
+
+    @property
+    def action_space(self) -> Optional[Space[ActType, BDeviceType, BDtypeType, BRNGType]]:
+        return self.func_node.action_space
+
+    @property
+    def has_reward(self) -> bool:
+        return self.func_node.has_reward
+
+    @property
+    def has_termination_signal(self) -> bool:
+        return self.func_node.has_termination_signal
+
+    @property
+    def has_truncation_signal(self) -> bool:
+        return self.func_node.has_truncation_signal
+
+    @property
+    def supported_render_modes(self) -> Sequence[str]:
+        return self.func_node.supported_render_modes
+
+    @property
+    def render_mode(self) -> Optional[str]:
+        return self.func_node.render_mode
+
+    @render_mode.setter
+    def render_mode(self, value: Optional[str]) -> None:
+        self.func_node.render_mode = value
+
+    @property
+    def reset_priorities(self) -> Set[int]:
+        return self.func_node.reset_priorities
+
+    @property
+    def reload_priorities(self) -> Set[int]:
+        return self.func_node.reload_priorities
+
+    @property
+    def reload_stage2_priorities(self) -> Set[int]:
+        return self.func_node.reload_stage2_priorities
+
+    @property
+    def after_reset_priorities(self) -> Set[int]:
+        return self.func_node.after_reset_priorities
+
+    @property
+    def after_reload_priorities(self) -> Set[int]:
+        return self.func_node.after_reload_priorities
+
+    @property
+    def pre_environment_step_priorities(self) -> Set[int]:
+        return self.func_node.pre_environment_step_priorities
+
+    @property
+    def post_environment_step_priorities(self) -> Set[int]:
+        return self.func_node.post_environment_step_priorities
+
+    # ========== Lifecycle ==========
+    def _merge_reload_state(self, partial: NodeStateT) -> None:
+        """Merge the state returned at one reload priority into the state of the
+        previous priorities (as ``FuncWorldEnv._merge_priority_states``)."""
+        accumulated = self.node_state
+        if isinstance(partial, dict) and isinstance(accumulated, dict):
+            merge = getattr(self.func_node, "merge_partial_states", None)
+            self.node_state = merge(accumulated, partial) if merge is not None else {**accumulated, **partial}
+        else:
+            self.node_state = partial
+
+    def reload(
+        self,
+        *,
+        priority : int = 0,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        # The world raises on a masked reload, so ``mask`` is always None here; FuncWorldNode.reload takes none.
+        if self._reload_generation != self.world.reload_generation:
+            self._reload_generation = self.world.reload_generation
+            self.node_state = None
+        self.world.world_state, partial = self.func_node.reload(self.world.world_state, priority=priority, seed=seed, **kwargs)
+        self._merge_reload_state(partial)
+
+    def reload_stage2(
+        self,
+        *,
+        priority : int = 0,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        self.world.world_state, self.node_state = self.func_node.reload_stage2(
+            self.world.world_state, self.node_state, priority=priority, seed=seed, mask=mask, **kwargs
+        )
+
+    def reset(
+        self,
+        *,
+        priority : int = 0,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        self.world.world_state, self.node_state = self.func_node.reset(
+            self.world.world_state, self.node_state, priority=priority, seed=seed, mask=mask, **kwargs
+        )
+
+    def after_reset(
+        self,
+        *,
+        priority : int = 0,
+        mask : Optional[BArrayType] = None,
+    ) -> None:
+        self.world.world_state, self.node_state = self.func_node.after_reset(
+            self.world.world_state, self.node_state, priority=priority, mask=mask
+        )
+
+    def after_reload(
+        self,
+        *,
+        priority : int = 0,
+        mask : Optional[BArrayType] = None,
+    ) -> None:
+        self.world.world_state, self.node_state = self.func_node.after_reload(
+            self.world.world_state, self.node_state, priority=priority, mask=mask
+        )
+
+    def pre_environment_step(self, dt : Union[float, BArrayType], *, priority : int = 0) -> None:
+        self.world.world_state, self.node_state = self.func_node.pre_environment_step(
+            self.world.world_state, self.node_state, dt, priority=priority
+        )
+
+    def set_next_action(self, action: ActType) -> None:
+        self.world.world_state, self.node_state = self.func_node.set_next_action(
+            self.world.world_state, self.node_state, action
+        )
+
+    def post_environment_step(self, dt : Union[float, BArrayType], *, priority : int = 0) -> None:
+        self.world.world_state, self.node_state = self.func_node.post_environment_step(
+            self.world.world_state, self.node_state, dt, priority=priority
+        )
+
+    # ========== Reads ==========
+    def get_context(self) -> Optional[ContextType]:
+        return self.func_node.get_context(self.world.world_state, self.node_state)
+
+    def get_observation(self) -> ObsType:
+        return self.func_node.get_observation(self.world.world_state, self.node_state)
+
+    def get_reward(self) -> Union[float, BArrayType]:
+        return self.func_node.get_reward(self.world.world_state, self.node_state)
+
+    def get_termination(self) -> Union[bool, BArrayType]:
+        return self.func_node.get_termination(self.world.world_state, self.node_state)
+
+    def get_truncation(self) -> Union[bool, BArrayType]:
+        return self.func_node.get_truncation(self.world.world_state, self.node_state)
+
+    def get_info(self) -> Optional[Dict[str, Any]]:
+        return self.func_node.get_info(self.world.world_state, self.node_state)
+
+    def render(self):
+        return self.func_node.render(self.world.world_state, self.node_state)
+
+    def close(self) -> None:
+        # Also reached from WorldNode.__del__, possibly on a partly constructed adapter.
+        node_state = getattr(self, "node_state", None)
+        world = getattr(self, "world", None)
+        if node_state is None or world is None or world.world_state is None:
+            return
+        world.world_state = self.func_node.close(world.world_state, node_state)
+        self.node_state = None
