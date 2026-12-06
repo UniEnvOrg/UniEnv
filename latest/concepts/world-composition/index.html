@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.1/concepts/world-composition/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.2/concepts/world-composition/">
       
       
         <link rel="prev" href="../spaces-and-backends/">
@@ -734,6 +734,17 @@
     <span class="md-ellipsis">
       
         Combined Nodes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#functional-worlds-and-nodes-as-stateful-ones" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Functional Worlds And Nodes As Stateful Ones
       
     </span>
   </a>
@@ -6470,6 +6481,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#functional-worlds-and-nodes-as-stateful-ones" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Functional Worlds And Nodes As Stateful Ones
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#when-to-use-world-composition" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6584,6 +6606,20 @@
 <li>one environment surface</li>
 <li>aggregated spaces and signals</li>
 <li>nested node lookup helpers such as <code>get_node(...)</code></li>
+</ul>
+<h2 id="functional-worlds-and-nodes-as-stateful-ones">Functional Worlds And Nodes As Stateful Ones<a class="headerlink" href="#functional-worlds-and-nodes-as-stateful-ones" title="Permanent link">&para;</a></h2>
+<p><code>FuncWorld</code> and <code>FuncWorldNode</code> are the functional twins of <code>World</code> and <code>WorldNode</code>: their state is passed in and returned rather than kept, which suits JAX (<code>jit</code>, <code>vmap</code>, <code>lax.scan</code>, <code>grad</code>). <code>FuncWorldEnv</code> composes them into a <code>FuncEnv</code>, and <code>FuncEnvBasedEnv</code> turns that into a stateful <code>Env</code>.</p>
+<p>To use a functional world or node where a stateful one is expected, for example to compose functional nodes with stateful ones in one <code>WorldEnv</code>, wrap them:</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_interface.world</span><span class="w"> </span><span class="kn">import</span> <span class="n">FuncWorldBasedWorld</span><span class="p">,</span> <span class="n">FuncWorldNodeBasedNode</span><span class="p">,</span> <span class="n">WorldEnv</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">world</span> <span class="o">=</span> <span class="n">FuncWorldBasedWorld</span><span class="p">(</span><span class="n">func_world</span><span class="p">)</span>                 <span class="c1"># keeps the world state in world.world_state</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">nodes</span> <span class="o">=</span> <span class="p">[</span><span class="n">FuncWorldNodeBasedNode</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="n">world</span><span class="p">)</span> <span class="k">for</span> <span class="n">node</span> <span class="ow">in</span> <span class="n">func_nodes</span><span class="p">]</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">env</span> <span class="o">=</span> <span class="n">WorldEnv</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">nodes</span><span class="p">)</span>                            <span class="c1"># the first reset reloads, as usual</span>
+</code></pre></div>
+<ul>
+<li><code>FuncWorldBasedWorld</code> runs each lifecycle call (<code>step</code>, <code>reset</code>, <code>reload</code>, <code>reload_stage2</code>, <code>after_reset</code>, <code>after_reload</code>, <code>close</code>) on its <code>world_state</code> and stores the state returned. A functional world reloads every environment, so <code>reload</code> with a mask raises <code>ValueError</code>.</li>
+<li><code>FuncWorldNodeBasedNode</code> keeps the node's state in <code>node_state</code> and passes the shared <code>world.world_state</code> to each functional call, storing both states returned. The world state is threaded through the nodes in the composer's priority order, as <code>FuncWorldEnv</code> does, so both compositions give the same results.</li>
+<li>The adapter reads the node's name, spaces, timesteps, signal flags, render attributes and priority sets from the functional node, so spaces it finalizes in <code>after_reload</code> show through. A reload starts the node's state afresh, and the states returned at successive reload priorities are merged as in <code>FuncWorldEnv</code> (a wrapped <code>CombinedFuncWorldNode</code> merges its children's partial states).</li>
 </ul>
 <h2 id="when-to-use-world-composition">When To Use World Composition<a class="headerlink" href="#when-to-use-world-composition" title="Permanent link">&para;</a></h2>
 <p>Use the world/node stack when:</p>
