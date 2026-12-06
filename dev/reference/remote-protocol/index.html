@@ -6594,11 +6594,11 @@ an object. Only the methods in <code>protocol.METHODS</code> can be called:</p>
 </tr>
 <tr>
 <td><code>world</code></td>
-<td><code>step</code>, <code>reset</code>, <code>reload</code>, <code>after_reset</code>, <code>after_reload</code></td>
+<td><code>step</code>, <code>reset</code>, <code>reload</code>, <code>reload_stage2</code>, <code>after_reset</code>, <code>after_reload</code></td>
 </tr>
 <tr>
 <td><code>node</code></td>
-<td><code>reset</code>, <code>reload</code>, <code>after_reset</code>, <code>after_reload</code>, <code>pre_environment_step</code>, <code>post_environment_step</code>, <code>set_next_action</code>, <code>get_context</code>, <code>get_observation</code>, <code>get_reward</code>, <code>get_termination</code>, <code>get_truncation</code>, <code>get_info</code>, <code>render</code></td>
+<td><code>reset</code>, <code>reload</code>, <code>reload_stage2</code>, <code>after_reset</code>, <code>after_reload</code>, <code>pre_environment_step</code>, <code>post_environment_step</code>, <code>set_next_action</code>, <code>get_context</code>, <code>get_observation</code>, <code>get_reward</code>, <code>get_termination</code>, <code>get_truncation</code>, <code>get_info</code>, <code>render</code></td>
 </tr>
 </tbody>
 </table>
@@ -6627,8 +6627,8 @@ execute one at a time, in arrival order. A descriptor's <code>world</code>, <cod
   ones (latest wins).</li>
 </ul>
 <p><code>updates</code> (<code>{name: [version, spaces]}</code>) carries spaces that changed since the
-client last saw them; the server checks after <code>reset</code>, <code>reload</code>, <code>after_reset</code> and
-<code>after_reload</code> calls. Clients ignore updates with a version not newer than theirs.</p>
+client last saw them; the server checks after <code>reset</code>, <code>reload</code>, <code>reload_stage2</code>,
+<code>after_reset</code> and <code>after_reload</code> calls. Clients ignore updates with a version not newer than theirs.</p>
 <h2 id="compression">Compression<a class="headerlink" href="#compression" title="Permanent link">&para;</a></h2>
 <p><code>hello(compress={"image": "jpeg:90"})</code> asks the server to JPEG-encode (quality 90)
 the uint8 array leaves of results whose space has <code>metadata["kind"] == "image"</code>, an

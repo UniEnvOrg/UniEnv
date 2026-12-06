@@ -8127,10 +8127,12 @@ world).</p>
 <details class="flow" open>
   <summary>Flow</summary>
   <ol>
-<li>world.reload()       - World prepares (clear, load assets)</li>
-<li>node.reload()        - Nodes add entities to scene</li>
-<li>world.after_reload() - World compiles scene with all entities</li>
-<li>node.after_reload()  - Nodes cache entity references</li>
+<li>world.reload()        - World prepares (clear, load assets)</li>
+<li>node.reload()         - Nodes add entities to scene</li>
+<li>world.reload_stage2() - World builds what it can before compiling</li>
+<li>node.reload_stage2()  - Nodes edit the built, not yet compiled scene</li>
+<li>world.after_reload()  - World compiles scene with all entities</li>
+<li>node.after_reload()   - Nodes cache entity references</li>
 </ol>
 </details>
 

@@ -6548,11 +6548,14 @@
 <p>Reload flow:</p>
 <ol>
 <li><code>World.reload()</code></li>
-<li>node <code>reload(...)</code></li>
-<li><code>World.after_reload()</code></li>
+<li>node <code>reload(...)</code>: nodes add their entities</li>
+<li><code>World.reload_stage2()</code></li>
+<li>node <code>reload_stage2(...)</code>: nodes edit the scene before it is compiled</li>
+<li><code>World.after_reload()</code>: the world compiles the scene</li>
 <li>node <code>after_reload(...)</code></li>
 <li>read context, observation, and info</li>
 </ol>
+<p>The second stage is for edits that need every node's entities but must happen before compilation, such as per-environment changes to an Isaac Lab stage after its environments are cloned and before the simulation starts, or changes to entities another node added. Both <code>reload_stage2</code> methods do nothing by default.</p>
 <p>Step flow:</p>
 <ol>
 <li>node receives the next action</li>
@@ -6566,6 +6569,7 @@
 <ul>
 <li><code>reset_priorities</code></li>
 <li><code>reload_priorities</code></li>
+<li><code>reload_stage2_priorities</code></li>
 <li><code>after_reset_priorities</code></li>
 <li><code>after_reload_priorities</code></li>
 <li><code>pre_environment_step_priorities</code></li>

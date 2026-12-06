@@ -4385,6 +4385,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.world.world.World.reload_stage2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload_stage2
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.world.world.World.after_reset" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4527,6 +4538,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.world.world.RealWorld.reload_stage2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload_stage2
       
     </span>
   </a>
@@ -6782,6 +6804,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.world.world.World.reload_stage2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload_stage2
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.world.world.World.after_reset" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6924,6 +6957,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.world.world.RealWorld.reload_stage2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload_stage2
       
     </span>
   </a>
@@ -7134,6 +7178,14 @@ contribute observations, actions, rewards, and reset/reload logic around it.</p>
               <td>
                 <div class="doc-md-description">
                   <p>Prepare the world for reloading. This is called BEFORE nodes add entities.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            reload_stage2 (unienv_interface.world.world.World.reload_stage2)" href="#unienv_interface.world.world.World.reload_stage2">reload_stage2</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Second stage of a reload: called after every node's <code>reload()</code> and before</p>
                 </div>
               </td>
             </tr>
@@ -7483,12 +7535,41 @@ Simulation environments should override this to prepare for entity addition.</p>
 <details class="the-reload-flow-is" open>
   <summary>The reload flow is</summary>
   <ol>
-<li>world.reload()       # World prepares (clear, load assets)</li>
-<li>node.reload()        # Nodes add entities to scene</li>
-<li>world.after_reload() # World compiles scene with all entities</li>
-<li>node.after_reload()  # Nodes cache references</li>
+<li>world.reload()         # World prepares (clear, load assets)</li>
+<li>node.reload()          # Nodes add entities to scene</li>
+<li>world.reload_stage2()  # World builds what it can before compiling</li>
+<li>node.reload_stage2()   # Nodes edit the built, not yet compiled scene</li>
+<li>world.after_reload()   # World compiles scene with all entities</li>
+<li>node.after_reload()    # Nodes cache references</li>
 </ol>
 </details>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_interface.world.world.World.reload_stage2" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">reload_stage2</span>
+
+
+<a href="#unienv_interface.world.world.World.reload_stage2" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reload_stage2</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="o">*</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Second stage of a reload: called after every node's <code>reload()</code> and before
+<code>after_reload()</code> compiles the scene. Does nothing by default.</p>
+<p>Use this hook to build whatever can exist before compilation, so that the
+nodes' <code>reload_stage2()</code> can edit it, e.g. an Isaac Lab world spawns and
+clones the scene's prims here but starts the simulation only in
+<code>after_reload()</code>.</p>
+
 
     </div>
 
@@ -7665,6 +7746,14 @@ have already added their entities during the <code>reload()</code> phase.</p>
               <td>
                 <div class="doc-md-description">
                   <p>Prepare the world for reloading. This is called BEFORE nodes add entities.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            reload_stage2 (unienv_interface.world.world.RealWorld.reload_stage2)" href="#unienv_interface.world.world.RealWorld.reload_stage2">reload_stage2</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Second stage of a reload: called after every node's <code>reload()</code> and before</p>
                 </div>
               </td>
             </tr>
@@ -7989,12 +8078,41 @@ Simulation environments should override this to prepare for entity addition.</p>
 <details class="the-reload-flow-is" open>
   <summary>The reload flow is</summary>
   <ol>
-<li>world.reload()       # World prepares (clear, load assets)</li>
-<li>node.reload()        # Nodes add entities to scene</li>
-<li>world.after_reload() # World compiles scene with all entities</li>
-<li>node.after_reload()  # Nodes cache references</li>
+<li>world.reload()         # World prepares (clear, load assets)</li>
+<li>node.reload()          # Nodes add entities to scene</li>
+<li>world.reload_stage2()  # World builds what it can before compiling</li>
+<li>node.reload_stage2()   # Nodes edit the built, not yet compiled scene</li>
+<li>world.after_reload()   # World compiles scene with all entities</li>
+<li>node.after_reload()    # Nodes cache references</li>
 </ol>
 </details>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_interface.world.world.RealWorld.reload_stage2" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">reload_stage2</span>
+
+
+<a href="#unienv_interface.world.world.RealWorld.reload_stage2" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reload_stage2</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="o">*</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Second stage of a reload: called after every node's <code>reload()</code> and before
+<code>after_reload()</code> compiles the scene. Does nothing by default.</p>
+<p>Use this hook to build whatever can exist before compilation, so that the
+nodes' <code>reload_stage2()</code> can edit it, e.g. an Isaac Lab world spawns and
+clones the scene's prims here but starts the simulation only in
+<code>after_reload()</code>.</p>
+
 
     </div>
 

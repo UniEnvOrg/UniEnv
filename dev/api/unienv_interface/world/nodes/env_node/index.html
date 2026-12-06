@@ -4488,6 +4488,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2_priorities" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;reload_stage2_priorities
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.can_render" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4668,6 +4679,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload_stage2
       
     </span>
   </a>
@@ -7196,6 +7218,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2_priorities" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;reload_stage2_priorities
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.can_render" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7376,6 +7409,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;reload_stage2
       
     </span>
   </a>
@@ -7751,6 +7795,14 @@ serves the inner environment's arrays.</p>
               <td>
                 <div class="doc-md-description">
                   <p>Reload the node. By default, this just calls <code>reset</code> with the same parameters.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            reload_stage2 (unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2)" href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2">reload_stage2</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Second stage of a reload, called after <code>World.reload_stage2(...)</code>: every node</p>
                 </div>
               </td>
             </tr>
@@ -8169,6 +8221,23 @@ serves the inner environment's arrays.</p>
             <td>
               <div class="doc-md-description">
                 <p>Device of the attached world, falling back to the inner env's device.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            reload_stage2_priorities
+
+
+  
+      class-attribute
+      instance-attribute
+   (unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2_priorities)" href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2_priorities">reload_stage2_priorities</a></code></td>
+            <td>
+                  <code><span title="typing.Set">Set</span>[<span title="int">int</span>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
               </div>
             </td>
           </tr>
@@ -8748,6 +8817,29 @@ serves the inner environment's arrays.</p>
 
 
 
+<h3 id="unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2_priorities" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">reload_stage2_priorities</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+<a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2_priorities" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">reload_stage2_priorities</span><span class="p">:</span> <span class="n"><span title="typing.Set">Set</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="n"><span title="set">set</span></span><span class="p">()</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
 <h3 id="unienv_interface.world.nodes.env_node.EnvAsWorldNode.can_render" class="doc doc-heading">
 <code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">can_render</span>
 
@@ -9128,6 +9220,36 @@ Args:
 
         <p>Reload the node. By default, this just calls <code>reset</code> with the same parameters.
 Simulation environments can override this to completely re-read assets and reload the node.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">reload_stage2</span>
+
+
+<a href="#unienv_interface.world.nodes.env_node.EnvAsWorldNode.reload_stage2" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reload_stage2</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Second stage of a reload, called after <code>World.reload_stage2(...)</code>: every node
+has added its entities, and the scene is not compiled yet. Does nothing by default.</p>
+<p>Use it for edits that need the whole scene but must happen before compilation,
+e.g. per-environment USD edits (Isaac Lab's <code>prestartup</code> events) or changes
+to entities another node added.</p>
 
 
     </div>
