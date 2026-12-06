@@ -8327,7 +8327,8 @@
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">root_node</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>        <span class="n"><a class="autorefs autorefs-internal" title="            WorldNode (unienv_interface.world.node.WorldNode)" href="../node/#unienv_interface.world.node.WorldNode">WorldNode</a></span><span class="p">[</span><span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BDeviceType">BDeviceType</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BDtypeType">BDtypeType</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BRNGType">BRNGType</span></span><span class="p">]</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">promote_keys</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -8355,6 +8356,9 @@
 The observation, reward, termination, truncation, and info are combined from all child nodes.
 The keys in the dictionary are the names of the child nodes.
 If there is only one child node that supports value and <code>direct_return</code> is set to True, the value is returned directly instead of a dictionary.</p>
+<p><code>promote_keys</code> moves selected context, observation, or info keys from a
+child's mapping to the aggregate's top level. Actual promotions override
+<code>direct_return</code> on that channel; keys with no provider are ignored.</p>
 <h4 id="unienv_interface.world.nodes.CombinedWorldNode--root-node">Root node<a class="headerlink" href="#unienv_interface.world.nodes.CombinedWorldNode--root-node" title="Permanent link">&para;</a></h4>
 <p>An optional <code>root_node</code> may be passed next to <code>nodes</code>. It is a regular
 node (sharing the same :class:<code>~unienv_interface.world.world.World</code>) that is

@@ -7818,7 +7818,8 @@
 <a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a>            <span class="n"><span title="unienv_interface.backends.BRNGType">BRNGType</span></span><span class="p">,</span>
 <a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a>        <span class="p">]</span>
 <a id="__codelineno-0-30" name="__codelineno-0-30" href="#__codelineno-0-30"></a>    <span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a><span class="p">)</span>
+<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a>    <span class="n">promote_keys</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-32" name="__codelineno-0-32" href="#__codelineno-0-32"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -7860,6 +7861,9 @@
         <p>A functional counterpart to <code>CombinedWorldNode</code> that composes multiple <code>FuncWorldNode</code>s.</p>
 <p>It aggregates spaces (context, observation, action) and runtime data (context, observation, info, reward, termination, truncation)
 across child nodes. If only one child exposes a given interface and <code>direct_return=True</code>, the value is passed through directly.</p>
+<p><code>promote_keys</code> moves selected context, observation, or info keys from a
+child's mapping to the aggregate's top level. Actual promotions override
+<code>direct_return</code> on that channel; keys with no provider are ignored.</p>
 <h4 id="unienv_interface.world.funcnodes.CombinedFuncWorldNode--root-node">Root node<a class="headerlink" href="#unienv_interface.world.funcnodes.CombinedFuncWorldNode--root-node" title="Permanent link">&para;</a></h4>
 <p>An optional <code>root_node</code> may be passed next to <code>nodes</code>. It is a regular
 <code>FuncWorldNode</code> (sharing the same <code>FuncWorld</code>) that is NOT part of the
