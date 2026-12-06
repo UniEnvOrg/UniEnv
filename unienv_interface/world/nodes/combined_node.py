@@ -21,6 +21,7 @@ ROOT_NODE_KEY = ""
 # corresponding priority-set attribute on WorldNode.
 _PHASE_ATTR_MAP: Dict[str, str] = {
     'reload': 'reload_priorities',
+    'reload_stage2': 'reload_stage2_priorities',
     'after_reload': 'after_reload_priorities',
     'reset': 'reset_priorities',
     'after_reset': 'after_reset_priorities',
@@ -451,7 +452,7 @@ class CombinedWorldNode(WorldNode[
     def get_priority_order(self, phase: str) -> List[int]:
         """Return the cached descending priority order for a named lifecycle phase.
 
-        Supported phase names: ``'reload'``, ``'after_reload'``, ``'reset'``,
+        Supported phase names: ``'reload'``, ``'reload_stage2'``, ``'after_reload'``, ``'reset'``,
         ``'after_reset'``, ``'pre_step'``, ``'post_step'``.
         """
         return self._cached_priority_orders[phase]
@@ -520,6 +521,10 @@ class CombinedWorldNode(WorldNode[
     @property
     def reload_priorities(self) -> Set[int]:
         return self._cached_aggregated_priorities['reload_priorities']
+
+    @property
+    def reload_stage2_priorities(self) -> Set[int]:
+        return self._cached_aggregated_priorities['reload_stage2_priorities']
 
     @property
     def after_reset_priorities(self) -> Set[int]:
@@ -727,6 +732,18 @@ class CombinedWorldNode(WorldNode[
         that participate at ``priority``."""
         for node in self._cached_participants.get(('reload', priority), ()):
             node.reload(
+                priority=priority,
+                seed=seed,
+                mask=mask,
+                # Shared extra kwargs go to every node; per-node kwargs override them.
+                **{**kwargs, **pernode_kwargs.get(node.name, {})}
+            )
+
+    def reload_stage2(self, *, priority : int = 0, seed = None, mask = None, pernode_kwargs : Dict[str, Any] = {}, **kwargs):
+        """Forward the second reload stage to the nodes (children and the optional
+        root node) that participate at ``priority``."""
+        for node in self._cached_participants.get(('reload_stage2', priority), ()):
+            node.reload_stage2(
                 priority=priority,
                 seed=seed,
                 mask=mask,

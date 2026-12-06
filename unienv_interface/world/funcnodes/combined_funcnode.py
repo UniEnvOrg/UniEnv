@@ -412,6 +412,10 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		return self._collect_priorities(self._all_nodes, 'reload_priorities')
 
 	@property
+	def reload_stage2_priorities(self) -> Set[int]:
+		return self._collect_priorities(self._all_nodes, 'reload_stage2_priorities')
+
+	@property
 	def after_reset_priorities(self) -> Set[int]:
 		# Always include the reserved internal priority so the combined node's
 		# after_reset hook is invoked (and routing state reset) even when no
@@ -502,6 +506,36 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		node_states[self._COUNTER_ACTION] = 0
 		node_states[self._CACHED_ACTIONS] = {}
 		return world_state, node_states
+
+	def reload_stage2(
+		self,
+		world_state: WorldStateT,
+		node_state: CombinedNodeStateT,
+		*,
+		priority: int = 0,
+		seed: Optional[int] = None,
+		mask: Optional[BArrayType] = None,
+		pernode_kwargs: Dict[str, Dict[str, Any]] = {},
+		**kwargs,
+	) -> Tuple[WorldStateT, CombinedNodeStateT]:
+		"""Forward the second reload stage to the nodes (children and the optional
+		root node) that participate at ``priority``."""
+		node_state = node_state.copy()
+		for node in self._all_nodes:
+			key = self._node_key(node)
+			if priority in node.reload_stage2_priorities:
+				ns = node_state[key]
+				world_state, ns = node.reload_stage2(
+					world_state,
+					ns,
+					priority=priority,
+					seed=seed,
+					mask=mask,
+					# Shared extra kwargs go to every node; per-node kwargs override them.
+					**{**kwargs, **pernode_kwargs.get(node.name, {})},
+				)
+				node_state[key] = ns
+		return world_state, node_state
 
 	def reset(
 		self,

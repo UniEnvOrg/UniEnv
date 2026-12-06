@@ -23,13 +23,21 @@ class WorldNode(ABC, Generic[ContextType, ObsType, ActType, BArrayType, BDeviceT
 
         World.reload()
           -> WorldNode.reload(priority=...)
-          -> WorldNode.after_reset(priority=...)
+        World.reload_stage2()
+          -> WorldNode.reload_stage2(priority=...)
+        World.after_reload()
+          -> WorldNode.after_reload(priority=...)
           -> WorldNode.get_context() / get_observation() / get_info() / render()
 
     ``reload`` re-generates the simulation environment (e.g. re-reading assets,
     rebuilding the scene).  This is typically much more expensive than ``reset``
     and should only be called when the environment configuration has changed.
     By default ``reload`` delegates to ``reset``.
+
+    ``reload_stage2`` runs once every node has added its entities and before the
+    world compiles the scene: the place for edits that need the whole scene but
+    must happen before compilation (e.g. per-environment USD edits in Isaac Lab,
+    changes to another node's entities). It does nothing by default.
 
     Lifecycle — step flow::
 
@@ -84,7 +92,7 @@ class WorldNode(ABC, Generic[ContextType, ObsType, ActType, BArrayType, BDeviceT
         calls ``_refresh_spaces()`` at this point so that the aggregated spaces seen
         by the environment composer reflect the true, post-build state.
     ---
-    Priority conventions (in reload / reset / after_reload / after_reset):
+    Priority conventions (in reload / reload_stage2 / reset / after_reload / after_reset):
     Higher priority runs first (``sorted(..., reverse=True)``).
 
     - [100, 200) -> Floor / surrounding environment setup (e.g. table, ground plane)
@@ -109,8 +117,9 @@ class WorldNode(ABC, Generic[ContextType, ObsType, ActType, BArrayType, BDeviceT
 
     reset_priorities : Set[int] = set()
     reload_priorities : Set[int] = set()
+    reload_stage2_priorities : Set[int] = set()
     after_reset_priorities : Set[int] = set()
-    after_reload_priorities : Set[int] = set()  # NEW: Priority set for after_reload
+    after_reload_priorities : Set[int] = set()
     pre_environment_step_priorities : Set[int] = set()
     post_environment_step_priorities : Set[int] = set()
 
@@ -239,6 +248,24 @@ class WorldNode(ABC, Generic[ContextType, ObsType, ActType, BArrayType, BDeviceT
         Simulation environments can override this to completely re-read assets and reload the node.
         """
         self.reset(priority=priority, seed=seed, mask=mask, **kwargs)
+
+    def reload_stage2(
+        self,
+        *,
+        priority : int = 0,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        """
+        Second stage of a reload, called after ``World.reload_stage2(...)``: every node
+        has added its entities, and the scene is not compiled yet. Does nothing by default.
+
+        Use it for edits that need the whole scene but must happen before compilation,
+        e.g. per-environment USD edits (Isaac Lab's ``prestartup`` events) or changes
+        to entities another node added.
+        """
+        pass
 
     def after_reset(
         self,

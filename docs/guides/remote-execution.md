@@ -172,7 +172,7 @@ never close those; it releases objects hosted with `register_factory`.
 ## Spaces that change on reset
 
 Spaces are sent once, in the `hello` handshake. After each `reset` / `reload` /
-`after_reset` / `after_reload`, the server checks whether any space of that root
+`reload_stage2` / `after_reset` / `after_reload`, the server checks whether any space of that root
 (including its world's nodes) changed and, if so, attaches the new spaces to the
 next response for every client. Proxies update their `observation_space`,
 `action_space` and `context_space` in place.

@@ -64,12 +64,32 @@ class World(ABC, Generic[BArrayType, BDeviceType, BDtypeType, BRNGType]):
         Simulation environments should override this to prepare for entity addition.
         
         The reload flow is:
-            1. world.reload()       # World prepares (clear, load assets)
-            2. node.reload()        # Nodes add entities to scene
-            3. world.after_reload() # World compiles scene with all entities
-            4. node.after_reload()  # Nodes cache references
+            1. world.reload()         # World prepares (clear, load assets)
+            2. node.reload()          # Nodes add entities to scene
+            3. world.reload_stage2()  # World builds what it can before compiling
+            4. node.reload_stage2()   # Nodes edit the built, not yet compiled scene
+            5. world.after_reload()   # World compiles scene with all entities
+            6. node.after_reload()    # Nodes cache references
         """
         self.reset(seed=seed, mask=mask, **kwargs)
+
+    def reload_stage2(
+        self,
+        *,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> None:
+        """
+        Second stage of a reload: called after every node's ``reload()`` and before
+        ``after_reload()`` compiles the scene. Does nothing by default.
+
+        Use this hook to build whatever can exist before compilation, so that the
+        nodes' ``reload_stage2()`` can edit it, e.g. an Isaac Lab world spawns and
+        clones the scene's prims here but starts the simulation only in
+        ``after_reload()``.
+        """
+        pass
 
     def after_reset(
         self,

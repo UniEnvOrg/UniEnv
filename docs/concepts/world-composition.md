@@ -54,10 +54,14 @@ Reset flow:
 Reload flow:
 
 1. `World.reload()`
-2. node `reload(...)`
-3. `World.after_reload()`
-4. node `after_reload(...)`
-5. read context, observation, and info
+2. node `reload(...)`: nodes add their entities
+3. `World.reload_stage2()`
+4. node `reload_stage2(...)`: nodes edit the scene before it is compiled
+5. `World.after_reload()`: the world compiles the scene
+6. node `after_reload(...)`
+7. read context, observation, and info
+
+The second stage is for edits that need every node's entities but must happen before compilation, such as per-environment changes to an Isaac Lab stage after its environments are cloned and before the simulation starts, or changes to entities another node added. Both `reload_stage2` methods do nothing by default.
 
 Step flow:
 
@@ -73,6 +77,7 @@ Nodes opt into lifecycle callbacks through priority sets such as:
 
 - `reset_priorities`
 - `reload_priorities`
+- `reload_stage2_priorities`
 - `after_reset_priorities`
 - `after_reload_priorities`
 - `pre_environment_step_priorities`

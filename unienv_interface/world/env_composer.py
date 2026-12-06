@@ -13,6 +13,7 @@ from .nodes.combined_node import CombinedWorldNode
 # corresponding priority-set attribute on a plain WorldNode.
 _PLAIN_NODE_PHASE_ATTR: Dict[str, str] = {
     'reload': 'reload_priorities',
+    'reload_stage2': 'reload_stage2_priorities',
     'after_reload': 'after_reload_priorities',
     'reset': 'reset_priorities',
     'after_reset': 'after_reset_priorities',
@@ -172,10 +173,12 @@ class WorldEnv(Env[BArrayType, ContextType, ObsType, ActType, RenderFrame, BDevi
         """Reload the environment - reload scene with entities from nodes.
 
         Flow:
-            1. world.reload()       - World prepares (clear, load assets)
-            2. node.reload()        - Nodes add entities to scene
-            3. world.after_reload() - World compiles scene with all entities
-            4. node.after_reload()  - Nodes cache entity references
+            1. world.reload()        - World prepares (clear, load assets)
+            2. node.reload()         - Nodes add entities to scene
+            3. world.reload_stage2() - World builds what it can before compiling
+            4. node.reload_stage2()  - Nodes edit the built, not yet compiled scene
+            5. world.after_reload()  - World compiles scene with all entities
+            6. node.after_reload()   - Nodes cache entity references
         """
         # 1. World prepares (clear old state, load assets)
         self.world.reload(seed=seed, mask=mask, **kwargs)
@@ -184,10 +187,17 @@ class WorldEnv(Env[BArrayType, ContextType, ObsType, ActType, RenderFrame, BDevi
         for p in self._get_priority_order('reload'):
             self.node.reload(priority=p, seed=seed, mask=mask, **kwargs)
 
-        # 3. World compiles scene with all entities added by nodes
+        # 3. World builds what it can before compiling (e.g. spawns the scene)
+        self.world.reload_stage2(seed=seed, mask=mask, **kwargs)
+
+        # 4. Nodes edit the scene before it is compiled
+        for p in self._get_priority_order('reload_stage2'):
+            self.node.reload_stage2(priority=p, seed=seed, mask=mask, **kwargs)
+
+        # 5. World compiles scene with all entities added by nodes
         self.world.after_reload(seed=seed, mask=mask, **kwargs)
 
-        # 4. Nodes cache references to entities (now that scene is compiled)
+        # 6. Nodes cache references to entities (now that scene is compiled)
         for p in self._get_priority_order('after_reload'):
             self.node.after_reload(priority=p, mask=mask)
 

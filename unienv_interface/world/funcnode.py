@@ -38,6 +38,8 @@ class FuncWorldNode(ABC, Generic[
 
         FuncWorld.reload()          # World prepares (clear, load assets)
           -> FuncWorldNode.reload(world_state, priority=...)     # Nodes add entities
+        FuncWorld.reload_stage2()   # World builds what it can before compiling
+          -> FuncWorldNode.reload_stage2(world_state, node_state, priority=...)  # Nodes edit the scene
         FuncWorld.after_reload()    # World compiles scene
           -> FuncWorldNode.after_reload(world_state, node_state, priority=...)  # Nodes cache refs
           -> FuncWorldNode.get_context(...) / get_observation(...) / get_info(...) / render(...)
@@ -115,6 +117,7 @@ class FuncWorldNode(ABC, Generic[
     initial_priorities : Set[int] = set()
     reset_priorities : Set[int] = set()
     reload_priorities : Set[int] = set()
+    reload_stage2_priorities : Set[int] = set()
     after_reset_priorities : Set[int] = set()
     after_reload_priorities : Set[int] = set()
     pre_environment_step_priorities : Set[int] = set()
@@ -165,6 +168,23 @@ class FuncWorldNode(ABC, Generic[
         Simulation environments can override this to completely re-read assets and reload the node.
         """
         return self.initial(world_state, priority=priority, seed=seed, **kwargs)
+
+    def reload_stage2(
+        self,
+        world_state : WorldStateT,
+        node_state : NodeStateT,
+        *,
+        priority : int = 0,
+        seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
+        **kwargs
+    ) -> Tuple[WorldStateT, NodeStateT]:
+        """
+        Second stage of a reload, called after ``FuncWorld.reload_stage2(...)``: every node
+        has added its entities, and the scene is not compiled yet. Returns the states
+        unchanged by default.
+        """
+        return world_state, node_state
 
     @abstractmethod
     def reset(

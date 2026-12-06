@@ -14,10 +14,10 @@ OK, ERROR, EVENT = 0, 1, 2
 #: The only methods a client may call, per resource kind. Never generic attribute access.
 METHODS: Dict[str, FrozenSet[str]] = {
     "env": frozenset({"reset", "reload", "step", "render"}),
-    "world": frozenset({"step", "reset", "reload", "after_reset", "after_reload"}),
+    "world": frozenset({"step", "reset", "reload", "reload_stage2", "after_reset", "after_reload"}),
     "node": frozenset({
-        "reset", "reload", "after_reset", "after_reload", "pre_environment_step", "post_environment_step",
-        "set_next_action", "get_context", "get_observation", "get_reward", "get_termination",
+        "reset", "reload", "reload_stage2", "after_reset", "after_reload", "pre_environment_step",
+        "post_environment_step", "set_next_action", "get_context", "get_observation", "get_reward", "get_termination",
         "get_truncation", "get_info", "render",
     }),
     "transformation": frozenset({"transform", "get_target_space_from_source"}),
@@ -26,7 +26,7 @@ METHODS: Dict[str, FrozenSet[str]] = {
 #: Exposed only when the hosted object actually defines them.
 OPTIONAL_METHODS: FrozenSet[str] = frozenset({"reload"})
 #: Calls after which the server checks whether any space of the resource group changed.
-RESET_METHODS: FrozenSet[str] = frozenset({"reset", "reload", "after_reset", "after_reload"})
+RESET_METHODS: FrozenSet[str] = frozenset({"reset", "reload", "reload_stage2", "after_reset", "after_reload"})
 #: Env calls whose result is published to subscribers.
 PUBLISHED_METHODS: FrozenSet[str] = frozenset({"reset", "reload", "step"})
 
@@ -37,4 +37,5 @@ ATTRIBUTES: Tuple[str, ...] = (
     "has_truncation_signal", "metadata",
 )
 PRIORITIES: Tuple[str, ...] = tuple(f"{phase}_priorities" for phase in (
-    "reset", "reload", "after_reset", "after_reload", "pre_environment_step", "post_environment_step"))
+    "reset", "reload", "reload_stage2", "after_reset", "after_reload", "pre_environment_step",
+    "post_environment_step"))

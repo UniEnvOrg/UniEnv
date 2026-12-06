@@ -56,8 +56,8 @@ an object. Only the methods in `protocol.METHODS` can be called:
 | Kind | Methods |
 | --- | --- |
 | `env` | `reset`, `reload` (if defined), `step`, `render` |
-| `world` | `step`, `reset`, `reload`, `after_reset`, `after_reload` |
-| `node` | `reset`, `reload`, `after_reset`, `after_reload`, `pre_environment_step`, `post_environment_step`, `set_next_action`, `get_context`, `get_observation`, `get_reward`, `get_termination`, `get_truncation`, `get_info`, `render` |
+| `world` | `step`, `reset`, `reload`, `reload_stage2`, `after_reset`, `after_reload` |
+| `node` | `reset`, `reload`, `reload_stage2`, `after_reset`, `after_reload`, `pre_environment_step`, `post_environment_step`, `set_next_action`, `get_context`, `get_observation`, `get_reward`, `get_termination`, `get_truncation`, `get_info`, `render` |
 
 Calls on one registered root (and on every hosted object that shares its world)
 execute one at a time, in arrival order. A descriptor's `world`, `node` and
@@ -85,8 +85,8 @@ execute one at a time, in arrival order. A descriptor's `world`, `node` and
   ones (latest wins).
 
 `updates` (`{name: [version, spaces]}`) carries spaces that changed since the
-client last saw them; the server checks after `reset`, `reload`, `after_reset` and
-`after_reload` calls. Clients ignore updates with a version not newer than theirs.
+client last saw them; the server checks after `reset`, `reload`, `reload_stage2`,
+`after_reset` and `after_reload` calls. Clients ignore updates with a version not newer than theirs.
 
 ## Compression
 

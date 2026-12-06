@@ -179,13 +179,25 @@ class FuncWorldEnv(FuncEnv[
 			world_state, ns_p = self.node.reload(world_state, priority=p, seed=seed, **kwargs)
 			node_state = self._merge_priority_states(node_state, ns_p)
 
-		# 3. World compiles scene with all entities
+		# 3. World builds what it can before compiling (e.g. spawns the scene)
+		world_state = self.world.reload_stage2(
+			world_state,
+			seed=seed, **kwargs
+		)
+
+		# 4. Nodes edit the scene before it is compiled
+		for p in sorted(self.node.reload_stage2_priorities, reverse=True):
+			world_state, node_state = self.node.reload_stage2(
+				world_state, node_state, priority=p, seed=seed, **kwargs
+			)
+
+		# 5. World compiles scene with all entities
 		world_state = self.world.after_reload(
 			world_state,
 			seed=seed, **kwargs
 		)
 
-		# 4. Nodes cache references to entities (now that scene is compiled)
+		# 6. Nodes cache references to entities (now that scene is compiled)
 		for p in sorted(self.node.after_reload_priorities, reverse=True):
 			world_state, node_state = self.node.after_reload(
 				world_state, node_state, priority=p

@@ -103,6 +103,9 @@ class RemoteWorld(_Remote, World):
     def reload(self, *, seed: Optional[int] = None, mask: Any = None, **kwargs: Any) -> None:
         return self._call("reload", seed=seed, mask=mask, **kwargs)
 
+    def reload_stage2(self, *, seed: Optional[int] = None, mask: Any = None, **kwargs: Any) -> None:
+        return self._call("reload_stage2", seed=seed, mask=mask, **kwargs)
+
     def after_reset(self, *, seed: Optional[int] = None, mask: Any = None, **kwargs: Any) -> None:
         return self._call("after_reset", seed=seed, mask=mask, **kwargs)
 
@@ -136,6 +139,10 @@ class RemoteWorldNode(_Remote, WorldNode):
 
     def reload(self, *, priority: int = 0, seed: Optional[int] = None, mask: Any = None, **kwargs: Any) -> None:
         return self._call("reload", priority=priority, seed=seed, mask=mask, **kwargs)
+
+    def reload_stage2(self, *, priority: int = 0, seed: Optional[int] = None, mask: Any = None,
+                      **kwargs: Any) -> None:
+        return self._call("reload_stage2", priority=priority, seed=seed, mask=mask, **kwargs)
 
     def after_reset(self, *, priority: int = 0, mask: Any = None) -> None:
         return self._call("after_reset", priority=priority, mask=mask)
