@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 1.0.2 (2026-12-06)
 
 - Added `FuncWorldBasedWorld` and `FuncWorldNodeBasedNode` (in `unienv_interface.world`), which expose a `FuncWorld` and its `FuncWorldNode`s as a stateful `World` and `WorldNode`s, so functional worlds and nodes can be composed in a `WorldEnv`, alongside stateful nodes. The world adapter keeps the world state and runs each lifecycle call on it (`reload` with a mask raises `ValueError`: a functional world reloads every environment); the node adapter keeps the node state and threads the shared world state through the nodes in the composer's priority order, as `FuncWorldEnv` does, so both compositions give the same results. Spaces, flags and priority sets are read from the functional node, and node states returned at successive reload priorities are merged as `FuncWorldEnv` merges them.
 
