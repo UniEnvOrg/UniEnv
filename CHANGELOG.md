@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- The functional `reload` takes a mask, as the stateful one does: `FuncWorld.reload(state, *, seed, mask)`, `FuncWorldNode.reload(world_state, *, node_state, priority, seed, mask)` (a masked reload gets the node's current state, so it can keep the other environments'), `CombinedFuncWorldNode.reload` (each child gets its own state) and `FuncWorldEnv.reload(state, *, seed, mask)`, which then returns the selected rows of the context and observation; `FuncWorldEnv.reset(reload=True, mask=...)` now reloads only the selected environments instead of all of them. By default a masked reload resets the selected environments, as the stateful defaults do. The mask and node state are passed only for a masked reload, so existing functional worlds and nodes keep working for full reloads.
+- `FuncWorldBasedWorld.reload` passes a mask on instead of raising `ValueError`, and `FuncWorldNodeBasedNode` keeps its state for a masked reload.
+
 ## 1.0.2 (2026-12-06)
 
 - Added `FuncWorldBasedWorld` and `FuncWorldNodeBasedNode` (in `unienv_interface.world`), which expose a `FuncWorld` and its `FuncWorldNode`s as a stateful `World` and `WorldNode`s, so functional worlds and nodes can be composed in a `WorldEnv`, alongside stateful nodes. The world adapter keeps the world state and runs each lifecycle call on it (`reload` with a mask raises `ValueError`: a functional world reloads every environment); the node adapter keeps the node state and threads the shared world state through the nodes in the composer's priority order, as `FuncWorldEnv` does, so both compositions give the same results. Spaces, flags and priority sets are read from the functional node, and node states returned at successive reload priorities are merged as `FuncWorldEnv` merges them.

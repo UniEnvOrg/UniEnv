@@ -491,17 +491,31 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		self,
 		world_state: WorldStateT,
 		*,
+		node_state: Optional[CombinedNodeStateT] = None,
 		priority: int = 0,
 		seed: Optional[int] = None,
+		mask: Optional[BArrayType] = None,
 		pernode_kwargs: Dict[str, Dict[str, Any]] = {},
 		**kwargs,
 	) -> Tuple[WorldStateT, CombinedNodeStateT]:
-		"""Recreate node states (children and the optional root node) for the current reload priority."""
+		"""Recreate node states (children and the optional root node) for the current reload priority.
+
+		For a masked reload each child gets its own current state and the mask; as
+		with the composers, they are passed only for a masked reload.
+		"""
 		node_states: CombinedNodeStateT = {}
 		for node in self._all_nodes:
 			if priority in node.reload_priorities:
-				world_state, node_state = node.reload(world_state, priority=priority, seed=seed, **{**kwargs, **pernode_kwargs.get(node.name, {})})
-				node_states[self._node_key(node)] = node_state
+				key = self._node_key(node)
+				masked = {} if mask is None else {
+					"node_state": None if node_state is None else node_state.get(key),
+					"mask": mask,
+				}
+				world_state, child_state = node.reload(
+					world_state, priority=priority, seed=seed, **masked,
+					**{**kwargs, **pernode_kwargs.get(node.name, {})}
+				)
+				node_states[key] = child_state
 		node_states[self._COUNTER_PRE] = 0
 		node_states[self._COUNTER_ACTION] = 0
 		node_states[self._CACHED_ACTIONS] = {}

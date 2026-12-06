@@ -164,48 +164,59 @@ class FuncWorldEnv(FuncEnv[
 		state: WorldFuncEnvState,
 		*,
 		seed: Optional[int] = None,
+		mask: Optional[BArrayType] = None,
 		**kwargs,
 	) -> Tuple[WorldFuncEnvState, ContextType, ObsType, Dict[str, Any]]:
-		"""Rebuild the world and recreate node state through the reload lifecycle."""
+		"""Rebuild the world and recreate node state through the reload lifecycle.
+
+		``mask`` selects the environments to reload (None: all of them); for a masked
+		reload the nodes get their current state and keep the other environments',
+		and the context and observation returned are the selected rows. The mask (and
+		the nodes' current state) is passed on only for a masked reload, so worlds and
+		nodes that don't support one are called as before.
+		"""
+		masked = {} if mask is None else {"mask": mask}
 		# 1. World prepares (clear old state, load assets)
 		world_state = self.world.reload(
 			state.world_state,
-			seed=seed, **kwargs
+			seed=seed, **masked, **kwargs
 		)
 
-		# 2. Nodes add entities to the scene
-		node_state = None
+		# 2. Nodes add entities to the scene (a masked reload starts from the current node state)
+		node_state = None if mask is None else state.node_state
 		for p in sorted(self.node.reload_priorities, reverse=True):
-			world_state, ns_p = self.node.reload(world_state, priority=p, seed=seed, **kwargs)
+			node_masked = {} if mask is None else {"node_state": node_state, "mask": mask}
+			world_state, ns_p = self.node.reload(world_state, priority=p, seed=seed, **node_masked, **kwargs)
 			node_state = self._merge_priority_states(node_state, ns_p)
 
 		# 3. World builds what it can before compiling (e.g. spawns the scene)
 		world_state = self.world.reload_stage2(
 			world_state,
-			seed=seed, **kwargs
+			seed=seed, **masked, **kwargs
 		)
 
 		# 4. Nodes edit the scene before it is compiled
 		for p in sorted(self.node.reload_stage2_priorities, reverse=True):
 			world_state, node_state = self.node.reload_stage2(
-				world_state, node_state, priority=p, seed=seed, **kwargs
+				world_state, node_state, priority=p, seed=seed, **masked, **kwargs
 			)
 
 		# 5. World compiles scene with all entities
 		world_state = self.world.after_reload(
 			world_state,
-			seed=seed, **kwargs
+			seed=seed, **masked, **kwargs
 		)
 
 		# 6. Nodes cache references to entities (now that scene is compiled)
 		for p in sorted(self.node.after_reload_priorities, reverse=True):
 			world_state, node_state = self.node.after_reload(
-				world_state, node_state, priority=p
+				world_state, node_state, priority=p, **masked
 			)
 
 		context = self.node.get_context(world_state, node_state) if self.node.context_space is not None else None
 		obs = self.node.get_observation(world_state, node_state) if self.node.observation_space is not None else None
 		info = self.node.get_info(world_state, node_state) or {}
+		context, obs = self._select_reset_rows(context, obs, mask)
 		return WorldFuncEnvState(world_state, node_state), context, obs, info
 
 	def initial(
@@ -246,8 +257,7 @@ class FuncWorldEnv(FuncEnv[
 	) -> Tuple[WorldFuncEnvState, ContextType, ObsType, Dict[str, Any]]:
 		"""Reset the composed functional environment, optionally forcing reload."""
 		if reload:
-			state, context, obs, info = self.reload(state, seed=seed, **kwargs)
-			return (state, *self._select_reset_rows(context, obs, mask), info)
+			return self.reload(state, seed=seed, mask=mask, **kwargs)
 		# 1. World reset
 		world_state = self.world.reset(state.world_state, seed=seed, mask=mask, **kwargs)
 		node_state = state.node_state

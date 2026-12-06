@@ -160,15 +160,28 @@ class FuncWorldNode(ABC, Generic[
         self,
         world_state : WorldStateT,
         *,
+        node_state : Optional[NodeStateT] = None,
         priority : int = 0,
         seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
         **kwargs
     ) -> Tuple[WorldStateT, NodeStateT]:
         """
-        Reload the node. By default, this just calls `initial` with the same parameters.
+        Reload the node and return its new state.
+
+        ``mask`` selects the environments to reload (None: all of them). For a
+        masked reload the node also gets its current ``node_state``, so it can keep
+        the state of the other environments. The composers pass ``node_state`` and
+        ``mask`` only for a masked reload, so an override that does not support one
+        can leave them out of its signature.
+
+        By default, a full reload calls `initial`, and a masked one calls `reset`
+        on the selected environments (as the stateful ``WorldNode.reload`` default does).
         Simulation environments can override this to completely re-read assets and reload the node.
         """
-        return self.initial(world_state, priority=priority, seed=seed, **kwargs)
+        if mask is None or node_state is None:
+            return self.initial(world_state, priority=priority, seed=seed, **kwargs)
+        return self.reset(world_state, node_state, priority=priority, seed=seed, mask=mask, **kwargs)
 
     def reload_stage2(
         self,
@@ -438,8 +451,9 @@ class FuncWorldNodeBasedNode(WorldNode[ContextType, ObsType, ActType, BArrayType
 
     Name, spaces, timesteps, signal flags, render attributes and priority sets
     are read from the functional node, so spaces it finalizes in
-    ``after_reload`` show through. A reload starts the node's state afresh; the
-    states returned at the successive reload priorities are merged the way
+    ``after_reload`` show through. A full reload starts the node's state afresh;
+    a masked one passes the current state and the mask to ``FuncWorldNode.reload``.
+    The states returned at the successive reload priorities are merged the way
     ``FuncWorldEnv`` merges them.
     """
 
@@ -551,11 +565,16 @@ class FuncWorldNodeBasedNode(WorldNode[ContextType, ObsType, ActType, BArrayType
         mask : Optional[BArrayType] = None,
         **kwargs
     ) -> None:
-        # The world raises on a masked reload, so ``mask`` is always None here; FuncWorldNode.reload takes none.
         if self._reload_generation != self.world.reload_generation:
+            # First reload priority of a new reload: a full reload starts from scratch, a masked one keeps the state.
             self._reload_generation = self.world.reload_generation
-            self.node_state = None
-        self.world.world_state, partial = self.func_node.reload(self.world.world_state, priority=priority, seed=seed, **kwargs)
+            if self.world.reload_mask is None:
+                self.node_state = None
+        # node_state and mask go to the functional node only for a masked reload (see FuncWorldNode.reload).
+        masked = {} if mask is None else {"node_state": self.node_state, "mask": mask}
+        self.world.world_state, partial = self.func_node.reload(
+            self.world.world_state, priority=priority, seed=seed, **masked, **kwargs
+        )
         self._merge_reload_state(partial)
 
     def reload_stage2(

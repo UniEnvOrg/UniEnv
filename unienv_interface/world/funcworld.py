@@ -59,10 +59,15 @@ class FuncWorld(ABC, Generic[WorldStateT, BArrayType, BDeviceType, BDtypeType, B
         state : WorldStateT,
         *,
         seed : Optional[int] = None,
+        mask : Optional[BArrayType] = None,
         **kwargs
     ) -> WorldStateT:
         """
         Prepare the world for reloading. This is called BEFORE nodes add entities.
+
+        ``mask`` selects the environments to reload (None: all of them). The
+        composers pass it only for a masked reload, so an override that does not
+        support one can leave it out of its signature.
         
         Use this hook to:
         - Clear old scene data
@@ -72,7 +77,8 @@ class FuncWorld(ABC, Generic[WorldStateT, BArrayType, BDeviceType, BDtypeType, B
         DO NOT compile the scene here. Compilation happens in `after_reload()` after
         all nodes have had a chance to add their entities.
         
-        By default, this just calls `initial` with the same parameters.
+        By default, a full reload calls `initial`, and a masked one calls `reset`
+        on the selected environments (as the stateful ``World.reload`` default does).
         Simulation environments should override this to prepare for entity addition.
         
         The reload flow is:
@@ -83,7 +89,9 @@ class FuncWorld(ABC, Generic[WorldStateT, BArrayType, BDeviceType, BDtypeType, B
             5. world.after_reload()   # World compiles scene with all entities
             6. node.after_reload()    # Nodes cache references
         """
-        return self.initial(seed=seed, **kwargs)
+        if mask is None or state is None:
+            return self.initial(seed=seed, **kwargs)
+        return self.reset(state, seed=seed, mask=mask, **kwargs)
 
     def reload_stage2(
         self,
@@ -167,15 +175,18 @@ class FuncWorldBasedWorld(World[BArrayType, BDeviceType, BDtypeType, BRNGType], 
     order ``FuncWorldEnv`` threads the world state through its nodes. Stateful
     nodes written for this world can use ``world_state`` directly.
 
-    A functional world reloads every environment at once (``FuncWorld.reload``
-    has no mask), so ``reload`` raises if given a mask.
+    A masked ``reload`` is passed on to ``FuncWorld.reload`` with its mask, and
+    the node adapters then reload only those environments, keeping the others'
+    node state.
     """
 
     def __init__(self, func_world: FuncWorld[WorldStateT, BArrayType, BDeviceType, BDtypeType, BRNGType]):
         self.func_world = func_world
         self.world_state: Optional[WorldStateT] = None
-        # Incremented by every reload, so the node adapters know when to discard their old state.
+        # Incremented by every reload, so the node adapters know a new reload started,
+        # and the mask of that reload (None: all environments), so they know whether to keep their old state.
         self.reload_generation = 0
+        self.reload_mask: Optional[BArrayType] = None
 
     @property
     def backend(self) -> ComputeBackend[BArrayType, BDeviceType, BDtypeType, BRNGType]:
@@ -222,10 +233,10 @@ class FuncWorldBasedWorld(World[BArrayType, BDeviceType, BDtypeType, BRNGType], 
         mask : Optional[BArrayType] = None,
         **kwargs
     ) -> None:
-        if mask is not None:
-            raise ValueError("A functional world reloads every environment; reload with a mask is not supported.")
-        self.world_state = self.func_world.reload(self.world_state, seed=seed, **kwargs)
+        masked = {} if mask is None else {"mask": mask}
+        self.world_state = self.func_world.reload(self.world_state, seed=seed, **masked, **kwargs)
         self.reload_generation += 1
+        self.reload_mask = mask
 
     def reload_stage2(
         self,

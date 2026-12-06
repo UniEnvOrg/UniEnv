@@ -101,6 +101,8 @@ That gives you:
 
 `FuncWorld` and `FuncWorldNode` are the functional twins of `World` and `WorldNode`: their state is passed in and returned rather than kept, which suits JAX (`jit`, `vmap`, `lax.scan`, `grad`). `FuncWorldEnv` composes them into a `FuncEnv`, and `FuncEnvBasedEnv` turns that into a stateful `Env`.
 
+Like the stateful `reload`, the functional one can reload only some environments: `FuncWorldEnv.reload(state, mask=...)` passes the mask to `FuncWorld.reload` and, with each node's current state, to `FuncWorldNode.reload(world_state, node_state=..., mask=...)`, so the nodes keep the other environments' state; the context and observation returned are the selected rows. By default a masked reload resets the selected environments, as the stateful defaults do. The mask and node state are passed only for a masked reload, so worlds and nodes written without them keep working for full reloads.
+
 To use a functional world or node where a stateful one is expected, for example to compose functional nodes with stateful ones in one `WorldEnv`, wrap them:
 
 ```python
@@ -111,9 +113,9 @@ nodes = [FuncWorldNodeBasedNode(node, world) for node in func_nodes]
 env = WorldEnv(world, nodes)                            # the first reset reloads, as usual
 ```
 
-- `FuncWorldBasedWorld` runs each lifecycle call (`step`, `reset`, `reload`, `reload_stage2`, `after_reset`, `after_reload`, `close`) on its `world_state` and stores the state returned. A functional world reloads every environment, so `reload` with a mask raises `ValueError`.
+- `FuncWorldBasedWorld` runs each lifecycle call (`step`, `reset`, `reload`, `reload_stage2`, `after_reset`, `after_reload`, `close`) on its `world_state` and stores the state returned. A masked `reload` is passed on with its mask, and the nodes then reload only those environments.
 - `FuncWorldNodeBasedNode` keeps the node's state in `node_state` and passes the shared `world.world_state` to each functional call, storing both states returned. The world state is threaded through the nodes in the composer's priority order, as `FuncWorldEnv` does, so both compositions give the same results.
-- The adapter reads the node's name, spaces, timesteps, signal flags, render attributes and priority sets from the functional node, so spaces it finalizes in `after_reload` show through. A reload starts the node's state afresh, and the states returned at successive reload priorities are merged as in `FuncWorldEnv` (a wrapped `CombinedFuncWorldNode` merges its children's partial states).
+- The adapter reads the node's name, spaces, timesteps, signal flags, render attributes and priority sets from the functional node, so spaces it finalizes in `after_reload` show through. A full reload starts the node's state afresh; a masked one passes the node's current state and the mask to `FuncWorldNode.reload`. The states returned at successive reload priorities are merged as in `FuncWorldEnv` (a wrapped `CombinedFuncWorldNode` merges its children's partial states).
 
 ## When To Use World Composition
 
