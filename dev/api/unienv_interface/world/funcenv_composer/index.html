@@ -8361,8 +8361,12 @@ world).</p>
 
   
       dataclass
-   (unienv_interface.world.funcenv_composer.WorldFuncEnvState)" href="#unienv_interface.world.funcenv_composer.WorldFuncEnvState">WorldFuncEnvState</a></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldFuncEnvState
+   (unienv_interface.world.funcenv_composer.WorldFuncEnvState)" href="#unienv_interface.world.funcenv_composer.WorldFuncEnvState">WorldFuncEnvState</a></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldFuncEnvState
 
 
   
@@ -8383,6 +8387,11 @@ world).</p>
     <div class="doc doc-contents ">
 
         <p>Rebuild the world and recreate node state through the reload lifecycle.</p>
+<p><code>mask</code> selects the environments to reload (None: all of them); for a masked
+reload the nodes get their current state and keep the other environments',
+and the context and observation returned are the selected rows. The mask (and
+the nodes' current state) is passed on only for a masked reload, so worlds and
+nodes that don't support one are called as before.</p>
 
 
     </div>
