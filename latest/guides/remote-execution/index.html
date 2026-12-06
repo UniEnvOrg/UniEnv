@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.0/guides/remote-execution/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.1/guides/remote-execution/">
       
       
         <link rel="prev" href="../dataset-integrations/">
@@ -672,6 +672,8 @@
       
         
       
+        
+      
     
     
     
@@ -1033,6 +1035,34 @@
     
   
     Mcp
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing-adaptors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing Adaptors
   
 
     
@@ -3530,6 +3560,8 @@
       
         
       
+        
+      
     
     
     
@@ -3681,6 +3713,34 @@
     
   
     framestack_queue
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/utils/png/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    png
   
 
     
@@ -5230,6 +5290,8 @@
       
         
       
+        
+      
     
     
     
@@ -5325,6 +5387,34 @@
     
   
     lerobot
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_data/integrations/lerobot_writer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lerobot_writer
   
 
     
@@ -6680,7 +6770,7 @@ never close those; it releases objects hosted with <code>register_factory</code>
 </ul>
 <h2 id="spaces-that-change-on-reset">Spaces that change on reset<a class="headerlink" href="#spaces-that-change-on-reset" title="Permanent link">&para;</a></h2>
 <p>Spaces are sent once, in the <code>hello</code> handshake. After each <code>reset</code> / <code>reload</code> /
-<code>after_reset</code> / <code>after_reload</code>, the server checks whether any space of that root
+<code>reload_stage2</code> / <code>after_reset</code> / <code>after_reload</code>, the server checks whether any space of that root
 (including its world's nodes) changed and, if so, attaches the new spaces to the
 next response for every client. Proxies update their <code>observation_space</code>,
 <code>action_space</code> and <code>context_space</code> in place.</p>

@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.0/api/unienv_interface/world/env_composer/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.1/api/unienv_interface/world/env_composer/">
       
       
         <link rel="prev" href="../">
@@ -670,6 +670,8 @@
       
         
       
+        
+      
     
     
     
@@ -849,6 +851,34 @@
     
   
     Mcp
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../../guides/contributing-adaptors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing Adaptors
   
 
     
@@ -3356,6 +3386,8 @@
       
         
       
+        
+      
     
     
     
@@ -3507,6 +3539,34 @@
     
   
     framestack_queue
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../utils/png/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    png
   
 
     
@@ -5488,6 +5548,8 @@
       
         
       
+        
+      
     
     
     
@@ -5583,6 +5645,34 @@
     
   
     lerobot
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../unienv_data/integrations/lerobot_writer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lerobot_writer
   
 
     
@@ -8037,10 +8127,12 @@ world).</p>
 <details class="flow" open>
   <summary>Flow</summary>
   <ol>
-<li>world.reload()       - World prepares (clear, load assets)</li>
-<li>node.reload()        - Nodes add entities to scene</li>
-<li>world.after_reload() - World compiles scene with all entities</li>
-<li>node.after_reload()  - Nodes cache entity references</li>
+<li>world.reload()        - World prepares (clear, load assets)</li>
+<li>node.reload()         - Nodes add entities to scene</li>
+<li>world.reload_stage2() - World builds what it can before compiling</li>
+<li>node.reload_stage2()  - Nodes edit the built, not yet compiled scene</li>
+<li>world.after_reload()  - World compiles scene with all entities</li>
+<li>node.after_reload()   - Nodes cache entity references</li>
 </ol>
 </details>
 
