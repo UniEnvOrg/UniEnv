@@ -73,7 +73,7 @@ class DynamicBoxSpace(Space[BArrayType, BDeviceType, BDtypeType, BRNGType]):
         dtype: BDtypeType,
         device : Optional[BDeviceType] = None,
         fill_value : Union[int, float] = 0,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
     ):
         assert (
             dtype is not None

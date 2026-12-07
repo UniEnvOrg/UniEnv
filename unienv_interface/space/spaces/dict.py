@@ -57,7 +57,7 @@ class DictSpace(Space[Dict[str, Any], BDeviceType, BDtypeType, BRNGType]):
             Sequence[Tuple[str, Space[Any, BDeviceType, BDtypeType, BRNGType]]]
         ]] = None,
         device : Optional[BDeviceType] = None,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
     ):
         """Create a dictionary-valued space from named child spaces.
 

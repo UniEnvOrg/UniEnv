@@ -20,7 +20,8 @@ from unienv_interface.world.world import World
 from . import wire
 from .protocol import (ATTRIBUTES, ERROR, EVENT, METHODS, OK, OPTIONAL_METHODS, PRIORITIES, PROTOCOL_VERSION,
                        PUBLISHED_METHODS, RESET_METHODS, SPACES)
-from .transport import Listener, MemoryTransport, Transport, listen
+from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
+                        listen)
 
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
@@ -257,14 +258,23 @@ class RemoteServer:
     opens it and closed once no client uses it.
 
     Replies are sent from the worker, so a client that stops reading would stall every
-    client of that worker: a connection whose send makes no progress for ``send_timeout``
-    seconds is closed (TCP and Unix sockets; ``None`` waits forever).
+    client of that worker. ``send_timeout`` bounds time without write progress on TCP,
+    Unix and plain WebSocket sockets where supported (see :class:`Transport`). On
+    expiry only that connection is closed. ``None`` or positive infinity disables it.
     """
+
+    @property
+    def send_timeout(self) -> Optional[float]:
+        """Write-idle timeout for new connections; ``None`` disables it."""
+        return self._send_timeout
+
+    @send_timeout.setter
+    def send_timeout(self, value: Optional[float]) -> None:
+        self._send_timeout = _normalize_send_timeout(value)
+        _check_send_timeout_supported(self._send_timeout)
 
     def __init__(self, *, max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
                  send_timeout: Optional[float] = 60.0) -> None:
-        if send_timeout is not None and not send_timeout > 0:
-            raise ValueError(f"send_timeout must be > 0 seconds or None, got {send_timeout!r}")
         self.max_frame_size, self.send_timeout = max_frame_size, send_timeout
         self._resources: Dict[str, _Resource] = {}
         self._factories: Dict[str, _Factory] = {}
@@ -655,7 +665,7 @@ class RemoteServer:
             if kwargs.get("factories"):  # clients that know how to open them
                 for name in list(self._factories):
                     resources[name] = {"kind": None, "factory": True}
-            return {"version": PROTOCOL_VERSION, "resources": resources}
+            return {"version": PROTOCOL_VERSION, "resources": resources, "max_frame_size": connection.max_frame_size}
         if method in ("subscribe", "unsubscribe"):
             name = args[0]
             if method == "unsubscribe" and (name in connection.subscriptions or name in self._factories):

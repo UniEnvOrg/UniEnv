@@ -144,6 +144,7 @@ class RemoteClient:
             from .compression import parse_spec
             parse_spec(compress)  # fail early on a bad spec
         self.transport, self.backend, self.device, self.timeout = transport, backend, device, timeout
+        self._max_frame_size = transport.max_frame_size
         self.closed = False
         self._ids = count(1)
         self._pending: Dict[int, _Pending] = {}
@@ -163,6 +164,9 @@ class RemoteClient:
         except BaseException:
             self.close()
             raise
+        server_limit = hello.get("max_frame_size")
+        if type(server_limit) is int and server_limit > 0:
+            self._max_frame_size = min(self._max_frame_size, server_limit)
         self.resources: Dict[str, Dict[str, Any]] = hello["resources"]
         """Descriptor of every hosted resource, by name (``kind`` is ``None`` for a factory not opened yet).
 
@@ -173,6 +177,15 @@ class RemoteClient:
             if "spaces" in descriptor:
                 _unpack_spaces(descriptor)
 
+    @property
+    def max_frame_size(self) -> int:
+        """Maximum frame size in bytes (including headers), for sizing requests and replies.
+
+        The lesser of the configured client and server limits, or the local limit
+        alone if an older server doesn't advertise its limit.
+        """
+        return self._max_frame_size
+
     @classmethod
     def connect(cls, address: str, *, timeout: Optional[float] = None, connect_timeout: float = 10.0,
                 backend: ComputeBackend = NumpyComputeBackend, device: Optional[Any] = None,
@@ -182,7 +195,9 @@ class RemoteClient:
 
         ``compress`` opts into lossy compression of server-to-client data, e.g.
         ``{"image": "jpeg:90"}`` JPEG-encodes uint8 image leaves (spaces whose
-        ``metadata["kind"] == "image"``) at quality 90.
+        ``metadata["kind"] == "image"``) at quality 90. ``max_frame_size`` sets the
+        local limit; inspect the connected client's :attr:`max_frame_size` for
+        the effective limit after the handshake.
         """
         transport = connect(address, timeout=connect_timeout, max_frame_size=max_frame_size)
         return cls(transport, backend=backend, device=device, timeout=timeout, compress=compress)
@@ -226,7 +241,7 @@ class RemoteClient:
     def _request(self, target: str, method: str, args: List[Any], kwargs: Dict[str, Any],
                  timeout: Union[float, None, str] = "default", lenient_spaces: bool = False) -> Any:
         request_id = next(self._ids)
-        parts, size = wire.encode([request_id, target, method, args, kwargs], max_size=self.transport.max_frame_size)
+        parts, size = wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size)
         pending = _Pending()
         with self._lock:
             if self.closed:
@@ -234,6 +249,9 @@ class RemoteClient:
             self._pending[request_id] = pending
         try:
             self.transport.send(parts, size)
+        except TimeoutError:
+            self._shutdown(ConnectionError(_LOST))
+            raise
         except (ConnectionError, OSError):
             self._shutdown(ConnectionError(_LOST))
         timeout = self.timeout if timeout == "default" else timeout

@@ -6,6 +6,7 @@ import numpy as np
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.backends.numpy import NumpyComputeBackend
 from unienv_interface.backends import serialization as bsu
+from unienv_interface.space.metadata import SpaceMetadata
 from unienv_interface.space.spaces import *
 from unienv_interface.space.spaces.box import _bounds_to_numpy, _fit_integer_bounds
 
@@ -27,9 +28,10 @@ SPACE_TYPES: typing.Dict[str, typing.Type[Space]] = {
 }
 
 def _with_metadata(space : Space, json_data : typing.Dict[str, Any]) -> typing.Dict[str, Any]:
-    """Add the space's metadata to its JSON payload (only when there is some, so old readers are unaffected)."""
-    if len(space.metadata) > 0:
-        json_data["metadata"] = space.metadata.to_dict()
+    """Add the metadata, preserving the legacy object format for string-only maps."""
+    if space.metadata:
+        metadata = space.metadata.to_json()
+        json_data["metadata_entries" if isinstance(metadata, list) else "metadata"] = metadata
     return json_data
 
 def _bounds_from_json(
@@ -58,17 +60,24 @@ def _bounds_from_json(
     bound = map_backend.from_numpy(array, dtype=new_dtype, device=map_device)
     return map_backend.astype(bound, new_dtype)  # ``from_numpy`` may ignore ``dtype`` (numpy backend)
 
-def _metadata_from_json(json_data : typing.Dict[str, Any]) -> Optional[typing.Dict[str, Any]]:
-    """The metadata stored by ``space_to_json`` (``None`` for payloads written without it)."""
-    return json_data.get("metadata")
+def _metadata_from_json(json_data : typing.Dict[str, Any]) -> Optional[SpaceMetadata]:
+    """The metadata stored by ``space_to_json`` (``None`` if absent)."""
+    if "metadata_entries" in json_data:
+        entries = json_data["metadata_entries"]
+        if "metadata" in json_data or not isinstance(entries, list):
+            raise ValueError("Invalid space metadata_entries field")
+        return SpaceMetadata.from_json(entries)
+    metadata = json_data.get("metadata")
+    return SpaceMetadata(metadata) if metadata is not None else None
 
 @singledispatch
 def space_to_json(space : Space) -> typing.Dict[str, Any]:
     """
     Serialize a Space to a JSON-compatible dictionary.
 
-    The space's metadata (and that of every nested space) is stored under a
-    ``"metadata"`` key, which is omitted when the metadata is empty.
+    Metadata is omitted when empty. String-only metadata uses the legacy
+    ``"metadata"`` object; metadata with integer keys uses ``"metadata_entries"``
+    (see :meth:`SpaceMetadata.to_json`). This applies to nested spaces too.
     
     Args:
         space (Space): The space to serialize.

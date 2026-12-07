@@ -53,8 +53,9 @@ class Space(abc.ABC, Generic[SpaceDataT, _SpaceBDeviceT, _SpaceBDTypeT, _SpaceBD
     Every space carries an optional, read-only ``metadata`` mapping
     (constructor keyword ``metadata=``) describing what its data *means*, e.g.
     ``BoxSpace(..., shape=(480, 640, 3), metadata={"kind": "image", "format": "rgb"})``.
-    Values must be JSON-serializable; they are validated and deep-copied at
-    construction and exposed as a :class:`SpaceMetadata` (empty when absent).
+    Metadata supports JSON values, with string or integer keys (not booleans)
+    in maps at any depth. It is validated and deep-copied at construction and
+    exposed as a :class:`SpaceMetadata` (empty when absent).
     Nested spaces carry their own metadata, so every camera of a ``DictSpace``
     observation can be described separately. Use :meth:`with_metadata` to get
     a copy of a space with other metadata.
@@ -135,7 +136,7 @@ class Space(abc.ABC, Generic[SpaceDataT, _SpaceBDeviceT, _SpaceBDTypeT, _SpaceBD
         shape: Optional[Sequence[int]] = None,
         device : Optional[_SpaceBDeviceT] = None,
         dtype: Optional[_SpaceBDTypeT] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
+        metadata: Optional[Mapping[Any, Any]] = None,
     ):
         # Written to ``__dict__`` directly: on a fresh space these are not mutations, and
         # this keeps the tracking ``__setattr__`` off the construction path.
@@ -161,7 +162,7 @@ class Space(abc.ABC, Generic[SpaceDataT, _SpaceBDeviceT, _SpaceBDTypeT, _SpaceBD
 
     def with_metadata(
         self,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
         /,
         *,
         replace : bool = False,

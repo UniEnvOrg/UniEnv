@@ -14,7 +14,7 @@ class UnionSpace(Space[Tuple[int, Any], BDeviceType, BDtypeType, BRNGType]):
         backend: ComputeBackend[Any, BDeviceType, BDtypeType, BRNGType],
         spaces: Iterable[Space[Any, BDeviceType, BDtypeType, BRNGType]],
         device: Optional[BDeviceType] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
+        metadata: Optional[Mapping[Any, Any]] = None,
     ):
         assert isinstance(spaces, Iterable), f"{spaces} is not an iterable"
         self.spaces = tuple(spaces if device is None else [space.to(device=device) for space in spaces])

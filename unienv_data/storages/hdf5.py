@@ -1,6 +1,6 @@
 from typing import Generic, TypeVar, Generic, Optional, Any, Dict, Tuple, Sequence, Union, List, Iterable, Type, Literal, Mapping, Callable
 
-from unienv_interface.space import Space, BoxSpace, DictSpace, TextSpace, BinarySpace
+from unienv_interface.space import Space, BoxSpace, DictSpace, TextSpace, BinarySpace, SpaceMetadata
 from unienv_interface.space.space_utils import batch_utils as sbu, flatten_utils as sfu
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.backends.numpy import NumpyComputeBackend, NumpyArrayType, NumpyDeviceType, NumpyDtypeType, NumpyRNGType
@@ -16,6 +16,9 @@ import os
 import json
 import copy
 import functools
+
+_SPACE_METADATA_ATTR = "unienv_space_metadata"
+
 
 def is_fancy_index(
     index : Any
@@ -295,7 +298,7 @@ class HDF5Storage(SpaceStorage[
             else:
                 raise ValueError(f"Unsupported dataset dtype: {root.dtype}")
         elif isinstance(root, h5py.Group):
-            if __class__.DEFAULT_KEY in root:
+            if __class__.DEFAULT_KEY in root and _SPACE_METADATA_ATTR not in root.attrs:
                 assert len(root) == 1, \
                     f"If key '{__class__.DEFAULT_KEY}' is present in a group, it must be the only key. Found keys: {list(root.keys())}"
                 return __class__.build_space_from_hdf5_file(root[__class__.DEFAULT_KEY])
@@ -325,6 +328,9 @@ class HDF5Storage(SpaceStorage[
             )
         else:
             raise ValueError(f"Unsupported HDF5 item type: {type(root)}")
+        metadata = root.attrs.get(_SPACE_METADATA_ATTR)
+        if metadata is not None:
+            space = space.with_metadata(SpaceMetadata.from_json(json.loads(metadata)))
         return count, capacity, space
 
     @staticmethod
@@ -445,6 +451,8 @@ class HDF5Storage(SpaceStorage[
 
         # `initial_capacity=0` is valid (an empty, growable dataset), so only fall back when it is None.
         initial_capacity = capacity if initial_capacity is None else initial_capacity
+        if single_instance_space.metadata:
+            root.attrs[_SPACE_METADATA_ATTR] = json.dumps(single_instance_space.metadata.to_json())
         for key, space in single_instance_space.spaces.items():
             assert key not in root, f"Key '{key}' already exists in group"
             if not isinstance(space, DictSpace):
@@ -483,7 +491,7 @@ class HDF5Storage(SpaceStorage[
                     # images), so every row access touches dozens of chunks; use whole-row chunks instead.
                     current_chunks = __class__._row_aligned_chunks(shape, dtype, capacity)
 
-                root.create_dataset(
+                dataset = root.create_dataset(
                     key,
                     shape=shape,
                     maxshape=maxshape,
@@ -492,6 +500,8 @@ class HDF5Storage(SpaceStorage[
                     compression_opts=current_compression_level,
                     chunks=current_chunks,
                 )
+                if space.metadata:
+                    dataset.attrs[_SPACE_METADATA_ATTR] = json.dumps(space.metadata.to_json())
             else:
                 sub_group = root.create_group(key)
                 __class__._construct_hdf5_file(
@@ -844,9 +854,12 @@ class HDF5Storage(SpaceStorage[
         self._len = new_length
 
     def _resize_datasets(self, new_length : int) -> None:
-        # Through the cached leaves: walking the group tree costs ~20-50us per h5py lookup, on every append
+        # Unbounded datasets are chunked and only axis 0 changes. Skip Dataset.resize's
+        # Python chunk/axis checks and use the cheaper dataspace shape (as in write_rows).
         for _, _, dataset in self._get_leaves():
-            dataset.resize(new_length, axis=0)
+            dataset_id = dataset.id
+            row_shape = dataset_id.get_space().shape[1:]
+            dataset_id.set_extent((new_length,) + row_shape)
     
     def __len__(self):
         return self._len
@@ -910,14 +923,17 @@ class HDF5Storage(SpaceStorage[
             values.append((path, value if identity else value[reverse_mapping]))
         return self._assemble(values)
 
-    def _contiguous_start(self, index) -> Optional[int]:
-        """First row of an int / step-1 slice index (the low-level write fast path), else None."""
+    def _contiguous_rows(self, index) -> Tuple[Optional[int], Optional[int]]:
+        """First row and row count for a contiguous write (count is None for a scalar index)."""
+        if isinstance(index, slice) and index.step in (None, 1):
+            start, stop, _ = index.indices(self._len)
+            return start, max(0, stop - start)
         if isinstance(index, (int, np.integer)) and not isinstance(index, (bool, np.bool_)):
             index = int(index)
-            return index + self._len if index < 0 else index
-        if isinstance(index, slice) and index.step in (None, 1):
-            return index.indices(self._len)[0]
-        return None
+            length = self._len
+            if -length <= index < length:
+                return index if index >= 0 else index + length, None
+        return None, None
 
     def append(self, value) -> None:
         # Write the sample straight into its row (the generic `SpaceStorage.append` stacks it into a batch first)
@@ -936,14 +952,14 @@ class HDF5Storage(SpaceStorage[
         index = self._normalize_array_index(index)
         leaves = self._get_leaves()
         if not is_fancy_index(index):
-            start = self._contiguous_start(index)
+            start, num_rows = self._contiguous_rows(index)
             for path, space, dataset in leaves:
                 leaf_value = nested_get(value, path) if len(path) > 0 else value
                 if start is not None and not isinstance(space, TextSpace):
-                    if isinstance(index, slice):
-                        if write_rows(dataset, start, leaf_value, len(range(*index.indices(self._len)))):
+                    if num_rows is not None:
+                        if write_rows(dataset, start, leaf_value, num_rows):
                             continue
-                    elif 0 <= start < self._len and write_rows(dataset, start, np.asarray(leaf_value)[None], 1):
+                    elif write_rows(dataset, start, np.asarray(leaf_value)[None], 1):
                         continue  # a single (unbatched) sample
                 dataset[index] = leaf_value
             return
@@ -1011,6 +1027,8 @@ class HDF5Storage(SpaceStorage[
             else:
                 for key in root.keys():
                     root.copy(root[key], target_file, name=key)
+                if _SPACE_METADATA_ATTR in root.attrs:
+                    target_file.attrs[_SPACE_METADATA_ATTR] = root.attrs[_SPACE_METADATA_ATTR]
             target_file.flush()
 
     def close(self):

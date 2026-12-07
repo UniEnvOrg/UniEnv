@@ -1,5 +1,6 @@
 """HDF5Storage specifics: creation options, dumps, column views and indexing."""
 
+from contextlib import closing
 import gc
 import os
 
@@ -440,3 +441,32 @@ def test_mutable_storage_pickles_by_filename(tmp_path, nested_storage):
     clone = pickle.loads(pickle.dumps(HDF5Storage.load_from(path, _nested_space(), capacity=4)))
     assert_tree_equal(clone.get(slice(None)), _nested_batch(4))
     clone.close()
+
+
+def test_space_metadata_roundtrips_via_hdf5_attrs_and_replay_metadata(tmp_path):
+    from unienv_data.replay_buffer import ReplayBuffer
+    from unienv_interface.space.space_utils.metadata_utils import spaces_equal_with_metadata
+
+    labels = {"labels": {0: "floor", "0": "string", 1: "box"}}
+    legacy = {"kind": "image", "params": {"entries": [[0, "plain list"]]}}
+    space = DictSpace(B, {"obs": DictSpace(B, {"seg": _box().with_metadata(labels)}, metadata=legacy)},
+                      metadata=labels)
+    with closing(HDF5Storage.create(space, capacity=2, cache_path=tmp_path / "stage.hdf5")) as storage:
+        rb = ReplayBuffer.from_written_storage(storage, 0)
+        rb.dumps(tmp_path / "published")
+        storage.get_column(["obs", "seg"]).dumps(tmp_path / "column.hdf5")
+
+    published = tmp_path / "published"
+    # The raw file's inferred domain may differ, but all of its metadata comes from attrs.
+    with h5py.File(published / "storage.hdf5", "r") as file:
+        _, _, inferred = HDF5Storage.build_space_from_hdf5_file(file)
+    assert inferred.metadata == labels
+    assert inferred["obs"].metadata == legacy
+    assert inferred["obs"]["seg"].metadata == labels
+    with h5py.File(tmp_path / "column.hdf5", "r") as file:
+        _, _, inferred = HDF5Storage.build_space_from_hdf5_file(file)
+    assert inferred.metadata == labels
+
+    loaded = ReplayBuffer.load_from(published, backend=B)
+    with closing(loaded.storage):
+        assert spaces_equal_with_metadata(loaded.single_space, space)

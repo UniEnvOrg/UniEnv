@@ -12,7 +12,7 @@ import pytest
 
 from unienv_interface.backends.numpy import NumpyComputeBackend as B
 from unienv_interface.remote import wire
-from unienv_interface.remote.transport import MemoryTransport, StreamTransport, parse_address
+from unienv_interface.remote.transport import MemoryTransport, StreamTransport, WebSocketTransport, _NONBLOCKING_SEND, parse_address
 from unienv_interface.remote.wire import WireError
 from unienv_interface.space import BoxSpace, DictSpace, TupleSpace
 from unienv_interface.space.spaces.graph import GraphInstance
@@ -227,6 +227,23 @@ def test_stream_transport_partial_sends_many_parts_and_limits():
     receiver.close()
 
 
+def test_stream_frame_limit_includes_the_header():
+    left, right = socket.socketpair()
+    parts, size = wire.encode(b"abcdefgh")
+    sender, receiver = StreamTransport(left), StreamTransport(right, max_frame_size=size)
+    try:
+        sender.send(parts, size)
+        document, buffers = receiver.recv()
+        assert wire.restore(wire.parse(document), buffers) == b"abcdefgh"
+        receiver.max_frame_size -= 1
+        sender.send(parts, size)
+        with pytest.raises(WireError, match="limit"):
+            receiver.recv()
+    finally:
+        sender.close()
+        receiver.close()
+
+
 def test_memory_transport_close():
     left, right = MemoryTransport.pair()
     left.send(*wire.encode([1]))
@@ -253,3 +270,73 @@ def test_parse_address(address, expected):
 def test_parse_address_rejects(address):
     with pytest.raises(ValueError):
         parse_address(address)
+
+
+@pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
+def test_stream_timeout_closes_the_socket_and_prevents_sending_another_frame():
+    left, right = socket.socketpair()
+    transport = StreamTransport(left)
+    try:
+        transport.send_timeout = 0.05
+        left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        right.settimeout(1)
+        data = b"x" * (1024 * 1024)
+        with pytest.raises(TimeoutError, match="read nothing") as exc:
+            transport.send([data], len(data))
+        assert type(exc.value) is TimeoutError
+        with pytest.raises(ConnectionError, match="Connection closed"):
+            transport.send(*wire.encode("no more frames"))
+        partial = bytearray()
+        while chunk := right.recv(4096):
+            partial += chunk
+        assert partial and len(partial) < len(data) and data.startswith(partial)
+    finally:
+        transport.close()
+        right.close()
+
+
+def test_websocket_close_is_idempotent_and_guards_subsequent_sends():
+    pytest.importorskip("websockets")
+
+    class Connection:
+        socket = None  # Only exercise the transport's state; don't rely on websockets' own closed flag.
+        closes = 0
+
+        def close(self):
+            self.closes += 1
+
+        def send(self, message):
+            pytest.fail("transport called the underlying send after close")
+
+    connection = Connection()
+    transport = WebSocketTransport(connection)
+    transport.close()
+    transport.close()
+    assert connection.closes == 1
+    with pytest.raises(ConnectionError, match="Connection closed"):
+        transport.send(*wire.encode("no more frames"))
+
+
+@pytest.mark.parametrize("source", ["server", "stream", "websocket"])
+def test_unsupported_send_timeout_warns_once(monkeypatch, caplog, source):
+    from unienv_interface.remote import RemoteServer, transport as transports
+
+    monkeypatch.setattr(transports, "_NONBLOCKING_SEND", False)
+    monkeypatch.setattr(transports, "_warned_unsupported_send_timeout", False)
+    left, right = socket.socketpair()
+    with left, right, RemoteServer(send_timeout=None) as server:
+        stream = StreamTransport(left)
+        websocket = WebSocketTransport(type("Connection", (), {"socket": left})())
+        target = {"server": server, "stream": stream, "websocket": websocket}[source]
+        try:
+            target.send_timeout = None
+            target.send_timeout = float("inf")
+            assert not caplog.records
+            target.send_timeout = 1
+            assert len(caplog.records) == 1
+            server.send_timeout = stream.send_timeout = websocket.send_timeout = 2
+            assert [record.message for record in caplog.records] == [
+                "send_timeout is set but cannot be enforced on this platform or socket"
+            ]
+        finally:
+            stream.close()

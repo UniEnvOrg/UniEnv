@@ -211,7 +211,19 @@ rb = ReplayBuffer.create(
 
 Storages per kind (`kind_storage_cls`, e.g. `{"image": VideoStorage}`, which then also receives the leaf's declared `fps`), per key (`key_storage_cls`) and the default storage (`default_storage_cls`) are all configurable, as are their keyword arguments. Channel-first or non-uint8 images stay in the default storage. `create_dict_storage_from_space` creates the `DictStorage` directly.
 
-Storages keep the metadata of the space they are given, and `ReplayBuffer.dumps` / `load_from` persist it with the rest of the space.
+Storages keep the metadata of the space they are given, and `ReplayBuffer.dumps` / `load_from` persist it with the rest of the space. When `HDF5Storage.create` writes a file, it also stores nonempty space metadata in the `unienv_space_metadata` attribute of the corresponding groups and datasets, encoded as JSON with key types preserved. The raw HDF5 loader restores these annotations when present and still reads older files without them.
+
+## Publishing Already-Written Storage
+
+If a recorder writes directly to a `SpaceStorage` in blocks, it can publish those rows without reading them back or appending them again:
+
+```python
+# storage already contains count rows starting at index zero.
+rb = ReplayBuffer.from_written_storage(storage, count, cache_path=staging_directory)
+rb.dumps(staging_directory)
+```
+
+If the storage tracks its own segments (for example, `VideoStorage`), they must cover exactly the adopted rows and are used by default. Otherwise, the default is one closed segment for all rows (none for an empty storage). To specify boundaries, pass `segment_lengths=[...]` in order; they must match the storage’s own segments, if present. Adopt each storage into only one buffer. To attach episode records, pass `episodes=records`, where `records` is a separate replay buffer with one row per segment in the same order. The step-to-episode IDs are assigned for you. `dumps()` uses the ordinary replay format; e.g. an HDF5 file already staged as `storage.hdf5` is flushed in place.
 
 ## Trajectories And Samplers
 

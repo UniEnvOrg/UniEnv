@@ -9,6 +9,7 @@ frame per :meth:`Transport.send` (thread-safe) and returns
 from __future__ import annotations
 
 import logging
+import math
 import os
 import select
 import socket
@@ -16,7 +17,7 @@ import stat
 import struct
 import time
 from queue import SimpleQueue
-from threading import Lock, Thread
+from threading import Lock, Thread, local
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
@@ -30,18 +31,76 @@ __all__ = ["Transport", "StreamTransport", "MemoryTransport", "WebSocketTranspor
 _MAX_IOV = 512
 _ACCEPT_RETRY_DELAY = 0.05  # seconds between retries after a failed accept()
 _log = logging.getLogger(__name__)
-_NONBLOCKING_SEND = hasattr(socket, "MSG_DONTWAIT") and hasattr(select, "poll")
+_NONBLOCKING_SEND = (hasattr(socket, "MSG_DONTWAIT") and hasattr(select, "poll")
+                     and hasattr(socket.socket, "sendmsg"))
+_send_timeout_warning_lock = Lock()
+_warned_unsupported_send_timeout = False
 Frame = Tuple[Any, List[Any]]
+
+
+def _normalize_send_timeout(value: Optional[float]) -> Optional[float]:
+    if value is None or value == math.inf:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"send_timeout must be positive, infinity, or None, got {value!r}")
+    return value
+
+
+def _check_send_timeout_supported(timeout: Optional[float], *, socket_supported: bool = True) -> None:
+    global _warned_unsupported_send_timeout
+    if timeout is None or (_NONBLOCKING_SEND and socket_supported):
+        return
+    with _send_timeout_warning_lock:
+        if _warned_unsupported_send_timeout:
+            return
+        _warned_unsupported_send_timeout = True
+    _log.warning("send_timeout is set but cannot be enforced on this platform or socket")
+
+
+class _SendIdleTimeout(TimeoutError):
+    """Distinguish socket write timeouts from websockets' own close deadlines."""
+
+
+def _send_with_timeout(sock: socket.socket, parts: Sequence[Any], timeout: float) -> None:
+    """Send without blocking for more than ``timeout`` seconds without progress."""
+    views = [view for view in (memoryview(part).cast("B") for part in parts) if len(view)]
+    poller = None
+    while views:
+        try:
+            sent = sock.sendmsg(views, (), socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            sent = 0
+        if sent:
+            while sent:
+                if sent >= len(views[0]):
+                    sent -= len(views.pop(0))
+                else:
+                    views[0], sent = views[0][sent:], 0
+            continue
+        if poller is None:
+            poller = select.poll()
+            poller.register(sock, select.POLLOUT)
+        if not poller.poll(timeout * 1000):
+            raise _SendIdleTimeout(f"The peer has read nothing for {timeout} s")
 
 
 class Transport:
     """A reliable, ordered connection carrying whole frames."""
 
     max_frame_size: int = DEFAULT_MAX_FRAME_SIZE
-    #: Seconds a :meth:`send` may make no progress (the peer reads nothing) before it raises
-    #: ``TimeoutError``; ``None`` waits forever. Honoured by :class:`StreamTransport` on
-    #: platforms with ``MSG_DONTWAIT`` and ``poll`` (Linux, macOS).
-    send_timeout: Optional[float] = None
+    _send_timeout: Optional[float] = None
+
+    @property
+    def send_timeout(self) -> Optional[float]:
+        """Seconds without write progress before ``send`` closes the connection and raises
+        ``TimeoutError``. ``None`` or positive infinity disables the timeout. Supported on
+        plain sockets with ``MSG_DONTWAIT``, ``sendmsg`` and ``poll`` (Linux, macOS).
+        """
+        return self._send_timeout
+
+    @send_timeout.setter
+    def send_timeout(self, value: Optional[float]) -> None:
+        self._send_timeout = _normalize_send_timeout(value)
 
     def send(self, parts: Sequence[Any], size: int) -> None:
         """Send the frame ``parts`` (``size`` bytes in total). Thread-safe."""
@@ -67,14 +126,24 @@ class StreamTransport(Transport):
         self._send_lock = Lock()
         self._closed = False
 
+    @Transport.send_timeout.setter
+    def send_timeout(self, value: Optional[float]) -> None:
+        self._send_timeout = _normalize_send_timeout(value)
+        _check_send_timeout_supported(self._send_timeout)
+
     def send(self, parts: Sequence[Any], size: int) -> None:
         if len(parts) > _MAX_IOV:
             parts = [b"".join(parts)]
         with self._send_lock:
             if self._closed:
                 raise ConnectionError("Connection closed")
-            if self.send_timeout is not None and _NONBLOCKING_SEND:
-                self._send_with_timeout(parts, self.send_timeout)
+            timeout = self.send_timeout
+            if timeout is not None and _NONBLOCKING_SEND:
+                try:
+                    _send_with_timeout(self.sock, parts, timeout)
+                except TimeoutError as exc:
+                    self.close()
+                    raise TimeoutError(str(exc)) from None
                 return
             sent = self.sock.sendmsg(parts)
             if sent < size:  # partial write: send the rest part by part
@@ -85,28 +154,6 @@ class StreamTransport(Transport):
                         continue
                     self.sock.sendall(view[sent:])
                     sent = 0
-
-    def _send_with_timeout(self, parts: Sequence[Any], timeout: float) -> None:
-        """Send without blocking for more than ``timeout`` seconds without progress."""
-        views = [view for view in (memoryview(part).cast("B") for part in parts) if len(view)]
-        poller = None
-        while views:
-            try:
-                sent = self.sock.sendmsg(views, (), socket.MSG_DONTWAIT)
-            except (BlockingIOError, InterruptedError):
-                sent = 0
-            if sent:
-                while sent:
-                    if sent >= len(views[0]):
-                        sent -= len(views.pop(0))
-                    else:
-                        views[0], sent = views[0][sent:], 0
-                continue
-            if poller is None:
-                poller = select.poll()
-                poller.register(self.sock, select.POLLOUT)
-            if not poller.poll(timeout * 1000):
-                raise TimeoutError(f"The peer has read nothing for {timeout} s")
 
     def _read_into(self, buffer: Any) -> None:
         view = memoryview(buffer).cast("B")
@@ -125,8 +172,11 @@ class StreamTransport(Transport):
     def recv(self) -> Frame:
         try:
             count, length = read_header(self._read(8), self.max_frame_size)
+            overhead = 8 + 8 * count + length
+            if overhead > self.max_frame_size:
+                raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
             sizes = struct.unpack(f"<{count}Q", self._read(8 * count)) if count else ()
-            if length + sum(sizes) > self.max_frame_size:
+            if overhead + sum(sizes) > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
             document = self._read(length)
             buffers = []
@@ -189,20 +239,78 @@ class MemoryTransport(Transport):
                 queue.items.put(None)
 
 
+class _WebSocketSocket:
+    """A socket facade for websockets.sync's writes of serialized WebSocket frames."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self.send_timeout: Optional[float] = None
+        self.sending = local()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+    def sendall(self, data: Any) -> None:
+        timeout = self.send_timeout
+        if timeout is None:
+            self._sock.sendall(data)
+        else:
+            try:
+                _send_with_timeout(self._sock, (data,), timeout)
+            except _SendIdleTimeout as exc:
+                # For fragmented messages websockets can replace the original
+                # exception while cleaning up the connection. Keep it for send().
+                self.sending.error = exc
+                raise
+
+
 class WebSocketTransport(Transport):
     """One frame per binary WebSocket message (requires ``websockets``)."""
 
     def __init__(self, connection: Any, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self.connection, self.max_frame_size = connection, max_frame_size
         self._send_lock = Lock()
+        self._closed = False
+        self._socket: Optional[_WebSocketSocket] = None
+        sock = connection.socket
+        if _NONBLOCKING_SEND and sock is not None:
+            try:
+                from ssl import SSLSocket
+            except ImportError:  # Python built without TLS support.
+                is_tls = False
+            else:
+                is_tls = isinstance(sock, SSLSocket)
+            if not is_tls:
+                # Also bound library writes (e.g. pongs) on the receive thread:
+                # they hold the same protocol lock used by application sends.
+                # Don't change the shared socket mode or read timeout.
+                self._socket = connection.socket = _WebSocketSocket(sock)
+
+    @Transport.send_timeout.setter
+    def send_timeout(self, value: Optional[float]) -> None:
+        timeout = self._send_timeout = _normalize_send_timeout(value)
+        if self._socket is not None:
+            self._socket.send_timeout = timeout
+        _check_send_timeout_supported(timeout, socket_supported=self._socket is not None)
 
     def send(self, parts: Sequence[Any], size: int) -> None:
         from websockets.exceptions import ConnectionClosed
         with self._send_lock:
+            if self._closed:
+                raise ConnectionError("Connection closed")
+            sock = self._socket
             try:
                 self.connection.send([memoryview(p).cast("B") for p in parts] if size > 65536 else b"".join(parts))
             except ConnectionClosed as exc:
+                self._closed = True
+                # websockets has already shut down this socket and woken its reader.
+                error = getattr(sock.sending, "error", None) if sock is not None else None
+                if error is not None:
+                    raise TimeoutError(f"WebSocket send stalled: {error}") from None
                 raise ConnectionError(str(exc)) from None
+            finally:
+                if sock is not None:
+                    sock.sending.error = None
 
     def recv(self) -> Frame:
         from websockets.exceptions import ConnectionClosed
@@ -215,7 +323,9 @@ class WebSocketTransport(Transport):
         return split(bytearray(message), self.max_frame_size)
 
     def close(self) -> None:
-        self.connection.close()
+        if not self._closed:
+            self._closed = True
+            self.connection.close()
 
 
 def parse_address(address: str) -> Tuple[str, str, Optional[int]]:

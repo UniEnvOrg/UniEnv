@@ -40,6 +40,13 @@ at most 32 non-negative integers; `product(shape) * itemsize` must equal the buf
 length. Scalars of a dtype are 0-d arrays. Nesting is limited to 64 levels. Other
 values (objects, strings arrays, structured dtypes, ...) cannot be sent.
 
+In a `space_to_json` document, space metadata remains a `metadata` object if
+all keys are strings. If any key is an integer, the space instead has a
+`metadata_entries` list of `[key, value]` pairs. Nested maps in that list are
+`{"entries": [...]}` objects; lists remain lists. Keys must be strings or
+integers (not booleans). Older peers ignore the optional `metadata_entries`
+field and can still use the space without those annotations.
+
 ## Messages
 
 | Message | Layout |
@@ -71,7 +78,10 @@ execute one at a time, in arrival order. A descriptor's `world`, `node` and
   see them. `max_frame_size` is the largest frame the client accepts: a reply that would exceed it
   becomes an error for that call, and larger events are skipped for that client (servers use their own
   limit when it is absent). It returns
-  `{"version": 2, "resources": {name: descriptor}}`. A descriptor has `kind`
+  `{"version": 2, "resources": {name: descriptor}, "max_frame_size": limit}`, where `limit`
+  is the minimum of the server's and the advertised client's ceilings, in bytes including
+  frame headers. Older servers omit the optional response field, and older clients can ignore
+  it; the framing and protocol version are unchanged. A descriptor has `kind`
   (`env`, `world`, `node`), `methods`, `attributes` (`name`, `batch_size`, timings,
   `render_mode`, `render_fps`, `supported_render_modes`, `has_*` signals,
   `metadata`; only those present), `spaces` (`[version, {observation_space,

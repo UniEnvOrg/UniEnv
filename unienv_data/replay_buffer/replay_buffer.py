@@ -419,7 +419,103 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
             maintain_segment_metadata=maintain_segment_metadata,
             episode_buffer=episode_buffer,
         )
-    
+
+    @classmethod
+    def from_written_storage(
+        cls,
+        storage : SpaceStorage[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGType],
+        count : int,
+        *,
+        segment_lengths : Optional[Sequence[int]] = None,
+        episodes : Optional["ReplayBuffer"] = None,
+        cache_path : Optional[Union[str, os.PathLike]] = None,
+    ) -> "ReplayBuffer[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGType]":
+        """Wrap rows already written to ``storage`` without reading or rewriting them.
+
+        Rows must occupy ``[0, count)`` in chronological order, without gaps or wraparound.
+        For a fixed-capacity storage, any remaining rows are spare capacity. For unbounded
+        storage, ``count`` must equal its length (there is no preallocated tail). The space
+        comes from the storage; the caller is responsible for having written valid data.
+
+        ``segment_lengths`` partitions those rows into closed segments in order. If the
+        storage tracks segments, its physical ranges must partition ``[0, count)`` and
+        supply the default; explicit lengths must match them. Otherwise the default is
+        one segment for nonempty storage. Segment metadata is always maintained.
+
+        If ``episodes`` is supplied, it must be a separate replay buffer with one record
+        per segment in logical order. Episode IDs are assigned from zero, one per segment.
+        Adopt a storage into only one buffer, and do not mutate the storage or the episode
+        buffer independently while they are adopted.
+
+        This does not publish anything. Use :meth:`dumps` to save in the standard replay
+        format (``storage`` plus the backend's extension, and ``episodes/`` if present).
+        ``cache_path`` just sets the buffer's cache path, as for a loaded buffer.
+        """
+        def integer(value, name):
+            if not isinstance(value, (bool, np.bool_)):
+                try:
+                    return operator.index(value)
+                except TypeError:
+                    pass
+            raise TypeError(f"{name} must be an integer")
+
+        count = integer(count, "count")
+        length, capacity = len(storage), storage.capacity
+        if count < 0 or count > length or (capacity is not None and count > capacity):
+            raise ValueError("count must be between zero and the storage length and capacity")
+        if capacity is None and count != length:
+            raise ValueError("count must equal the length of an unbounded storage")
+        if storage.has_open_segment:
+            raise ValueError("storage has an open segment; close it before adopting the storage")
+
+        storage_segments = storage.get_segments()
+        if storage_segments is not None:
+            # Storage ranges are physical and inclusive. Adoption only supports a packed,
+            # non-wrapping prefix, so don't clip or normalize inconsistent ranges away.
+            storage_segments = sorted(tuple(segment) for segment in storage_segments)
+            end = 0
+            for lo, hi in storage_segments:
+                if lo != end or hi < lo:
+                    raise ValueError("storage segments must partition [0, count) without wrapping")
+                end = hi + 1
+            if end != count:
+                raise ValueError("storage segments must partition [0, count) without wrapping")
+
+        if segment_lengths is not None:
+            lengths = tuple(integer(n, "segment length") for n in segment_lengths)
+        elif storage_segments is not None:
+            lengths = tuple(hi - lo + 1 for lo, hi in storage_segments)
+        else:
+            lengths = (count,) if count else ()
+        if any(n <= 0 for n in lengths) or sum(lengths) != count:
+            raise ValueError("segment_lengths must be positive and sum to count")
+        segments = []
+        start = 0
+        for n in lengths:
+            segments.append((start, start + n - 1))
+            start += n
+        if storage_segments is not None and segments != storage_segments:
+            raise ValueError("segment_lengths disagree with the storage segments")
+
+        step_episode_ids = None
+        if episodes is not None:
+            if not isinstance(episodes, ReplayBuffer):
+                raise TypeError("episodes must be a ReplayBuffer")
+            episodes._require_not_column_view("adopt")
+            if episodes.storage is storage:
+                raise ValueError("episode records need a separate backing storage")
+            if episodes.storage.has_open_segment or episodes._active_segment_length > 0:
+                raise ValueError("episodes has an open segment; close it before adopting the records")
+            if len(episodes) != len(segments):
+                raise ValueError("episodes must contain one record per segment")
+            step_episode_ids = np.repeat(np.arange(len(segments), dtype=np.int64), lengths) if lengths else None
+
+        return cls(
+            storage, "storage" + (storage.single_file_ext or ""), count=count, cache_path=cache_path,
+            physical_segments=segments, episode_buffer=episodes, step_episode_ids=step_episode_ids,
+            next_episode_id=len(segments) if episodes is not None else 0,
+        )
+
     @staticmethod
     def is_loadable_from(
         path : Union[str, os.PathLike]

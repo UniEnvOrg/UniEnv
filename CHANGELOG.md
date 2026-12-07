@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Added `ReplayBuffer.from_written_storage` to publish already-written contiguous rows and optional episode records in the standard replay format. When the storage tracks segment boundaries, adoption uses or validates them. HDF5 small appends now skip redundant resize and slice bookkeeping without changing the file format.
+- Plain WebSocket sends, including automatic control replies, now honor `send_timeout` (server default: 60 seconds without write progress, as for streams) on supported platforms. Only the stalled connection closes; local send timeouts surface as `TimeoutError`. Positive infinity disables the timeout, like `None`.
+- Exported `DEFAULT_MAX_FRAME_SIZE` and exposed the effective ceiling as `RemoteClient.max_frame_size`, using an optional handshake reply field without changing the protocol version.
+- Space metadata now accepts string and integer keys, including in nested maps. Space JSON, remote descriptions, replay metadata, and HDF5 attributes preserve key types; legacy string-only space JSON keeps its format.
+
 ## 1.0.3 (2026-12-07)
 
 - The functional `reload` takes a mask, as the stateful one does: `FuncWorld.reload(state, *, seed, mask)`, `FuncWorldNode.reload(world_state, *, node_state, priority, seed, mask)` (a masked reload gets the node's current state, so it can keep the other environments'), `CombinedFuncWorldNode.reload` (each child gets its own state) and `FuncWorldEnv.reload(state, *, seed, mask)`, which then returns the selected rows of the context and observation; `FuncWorldEnv.reset(reload=True, mask=...)` now reloads only the selected environments instead of all of them. By default a masked reload resets the selected environments, as the stateful defaults do. The mask and node state are passed only for a masked reload, so existing functional worlds and nodes keep working for full reloads.

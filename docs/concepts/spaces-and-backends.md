@@ -109,7 +109,11 @@ obs_space["front"].metadata["layout"]         # "CHW"
 wrist = obs_space["front"].with_metadata(source="wrist_cam")  # a new space; the original is unchanged
 ```
 
-Nested spaces carry their own metadata, so each camera in a `DictSpace` is described separately. The keys below form a shared vocabulary. None is required and none is enforced when a space is built; any other keys (and kinds) are allowed. "Per element" means a list with one entry per element of the space's last axis.
+Nested spaces carry their own metadata, so each camera in a `DictSpace` is described separately. Metadata maps at any depth accept string or integer keys, for example `metadata={"kind": "segmentation", "labels": {0: "floor", 1: "box"}}`. NumPy string and integer scalar keys normalize to Python `str` and `int`; booleans, floats, and other key types are not supported. `0` and `"0"` are distinct.
+
+`space_to_json` / `json_to_space` preserve the key types, including in remote space descriptions and replay metadata. Use `SpaceMetadata.to_json()` / `SpaceMetadata.from_json()` when serializing metadata by itself; `to_dict()` preserves integer keys but a plain `json.dumps` of that dict would turn them into strings. String-only metadata keeps the old JSON format.
+
+The keys below form a shared vocabulary. None is required and none is enforced when a space is built; any other keys (and kinds) are allowed. "Per element" means a list with one entry per element of the space's last axis.
 
 | Key | Type | Meaning | Values / examples |
 | --- | --- | --- | --- |

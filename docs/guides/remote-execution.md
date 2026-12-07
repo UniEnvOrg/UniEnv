@@ -162,9 +162,15 @@ never close those; it releases objects hosted with `register_factory`.
 - `RemoteClient.connect(address, timeout=5.0)` bounds every call; a timed-out call
   raises `TimeoutError` but keeps running on the server (the late reply is dropped).
 - A client that stops reading its replies would block the worker it shares with
-  others. `RemoteServer(send_timeout=60.0)` closes a TCP or Unix connection whose
-  sends make no progress for that long (`None`: wait forever; WebSocket connections
-  have no send timeout).
+  others. `RemoteServer(send_timeout=60.0)` closes only the affected connection
+  (`None` or positive infinity: wait forever). The timeout bounds time without
+  write progress, not the total duration of a send, on TCP, Unix and plain
+  WebSocket sockets on platforms with `MSG_DONTWAIT`, `sendmsg` and `poll`.
+  This includes WebSocket control writes, such as automatic pong replies. An
+  unsupported socket or platform logs a warning once if a timeout is set.
+  Clients can set `client.transport.send_timeout` too; if their send times out it
+  raises `TimeoutError` and the connection cannot be reused. A timed-out send
+  may or may not have been delivered, so don't blindly retry the call.
 - A malformed or hostile request closes only its own connection; the server and its
   other clients keep running. Hosted code that raises anything, even `SystemExit`,
   is reported to the caller and the worker keeps serving.
@@ -222,6 +228,21 @@ viewers attached, calls `server.publish(name, "step", result)` (or `"reset"`) af
 object with `register(name, env, publish_results=False)` when it publishes every event itself, including those of
 remote clients' calls, so those are not published twice and all events keep the order the steps happened in (this
 is how `unienv_mcp` hosts its instances).
+
+## Frame size limits
+
+`unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE` is 256 MiB. Override the local
+limit with `RemoteServer(max_frame_size=...)` or
+`RemoteClient.connect(address, max_frame_size=...)`. Once connected,
+`client.max_frame_size` is the negotiated ceiling in bytes including headers,
+or the local limit if an older server does not advertise its limit.
+
+Size bulk operations against this ceiling, leaving room for frame headers and
+other fields. The transport preserves one message per frame and does not
+fragment oversized RPC results across frames. Split requests at the application
+level when the operation supports it (e.g. render selected environments in
+batches). An oversized reply is an error for that call; an oversized event is
+skipped for that subscriber.
 
 ## Image compression
 

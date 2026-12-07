@@ -13,7 +13,7 @@ import pytest
 from unienv_interface.backends.numpy import NumpyComputeBackend as B
 from unienv_interface.remote import RemoteClient, RemoteServer, wire
 from unienv_interface.remote.compression import JpegCodec
-from unienv_interface.remote.transport import MemoryTransport
+from unienv_interface.remote.transport import MemoryTransport, _NONBLOCKING_SEND
 from unienv_interface.remote.wire import WireError
 from unienv_interface.space import BoxSpace
 
@@ -210,32 +210,175 @@ def test_subscribe_processed_after_the_connection_closed_is_ignored():
 
 # ---------------------------------------------------------------------------- 5: a peer that stops reading
 
-def test_a_peer_that_stops_reading_does_not_stall_the_other_clients():
+def _stall_websocket_pong(server, address, healthy_cam, entered, release):
+    import select
+    import socket
+    from urllib.parse import urlsplit
+
+    from websockets.client import ClientProtocol
+    from websockets.protocol import OPEN
+    from websockets.uri import parse_uri
+
+    # A Sans-I/O client doesn't run a background reader. After the upgrade it
+    # sends requests and pings without consuming a single reply.
+    endpoint = urlsplit(address)
+    with socket.socket() as raw:
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        raw.settimeout(3)
+        raw.connect((endpoint.hostname, endpoint.port))
+        peer = ClientProtocol(parse_uri(address))
+        peer.send_request(peer.connect())
+        raw.sendall(b"".join(peer.data_to_send()))
+        while peer.state != OPEN:
+            data = raw.recv(65536)
+            assert data, "WebSocket upgrade failed"
+            peer.receive_data(data)
+        wait_for(lambda: len(server._connections) == 2)
+        sock = server._connections[-1].transport.connection.socket
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT)
+        action = np.zeros(3, np.float32)
+        peer.send_binary(b"".join(wire.encode([1, "cam", "step", [action], {}])[0]))
+        raw.sendall(b"".join(peer.data_to_send()))
+        try:
+            assert entered.wait(3)  # The worker has not tried to send its reply yet.
+            for _ in range(4096):
+                peer.send_ping(bytes(125))
+            raw.sendall(b"".join(peer.data_to_send()))
+            # Fill the receive window with pongs, not RPC replies. The next pong
+            # can block the WS receive thread while it holds the protocol lock.
+            wait_for(lambda: len(server._connections) == 1 or not poller.poll(0))
+            release.set()
+            healthy_cam.step(action)
+            wait_for(lambda: len(server._connections) == 1)
+        finally:
+            release.set()
+            # Even if the regression reproduces, unblock server teardown.
+            try:
+                raw.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+@pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
+@pytest.mark.parametrize("scheme, ping", [("tcp", False), ("ws", False), ("ws", True)],
+                         ids=["tcp", "ws", "ws-pongs"])
+def test_a_peer_that_stops_reading_does_not_stall_the_other_clients(scheme, ping, caplog):
     from unienv_interface.remote.transport import connect as transport_connect
     from tests_common.remote_envs import LiveImageEnv
 
+    if scheme == "ws":
+        pytest.importorskip("websockets")
+    entered, release = threading.Event(), threading.Event()
+
+    class GatedCamera(LiveImageEnv):
+        def step(self, action):
+            entered.set()
+            assert release.wait(10)
+            return super().step(action)
+
     with RemoteServer(send_timeout=0.5) as server:
-        server.register("cam", LiveImageEnv(image_shape=(512, 512, 3)))
-        address = server.listen("tcp://127.0.0.1:0")
-        with RemoteClient.connect(address, timeout=10) as client:
+        server.register("cam", (GatedCamera if ping else LiveImageEnv)(image_shape=(512, 512, 3)))
+        address = server.listen(f"{scheme}://127.0.0.1:0")
+        with RemoteClient.connect(address, timeout=3 if ping else 10) as client:
             env = client.env("cam")
             env.reset(seed=0)
+            if ping:
+                _stall_websocket_pong(server, address, env, entered, release)
+                return
             stalled = transport_connect(address)  # sends ~30 MB of replies' worth of requests, reads nothing
-            for request_id in range(1, 40):
-                stalled.send(*wire.encode([request_id, "cam", "step", [np.zeros(3, np.float32)], {}]))
-            wait_for(lambda: len(server._connections) == 2)
-            started = time.monotonic()
-            env.step(np.zeros(3, np.float32))  # used to wait until the stalled peer disconnected
-            assert time.monotonic() - started < 8
-            wait_for(lambda: len(server._connections) == 1)  # the stalled connection was closed
-            stalled.close()
+            try:
+                wait_for(lambda: len(server._connections) == 2)
+                for request_id in range(1, 40):
+                    stalled.send(*wire.encode([request_id, "cam", "step", [np.zeros(3, np.float32)], {}]))
+                started = time.monotonic()
+                env.step(np.zeros(3, np.float32))  # used to wait until the stalled peer disconnected
+                assert time.monotonic() - started < 8
+                wait_for(lambda: len(server._connections) == 1)
+                if scheme == "ws":
+                    assert "WebSocket send stalled" in caplog.text  # typed TimeoutError, not peer disconnect
+            finally:
+                stalled.close()
 
 
-def test_send_timeout_validation():
+@pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
+def test_websocket_large_replies_survive_a_slow_but_steady_link():
+    import socket
+    from urllib.parse import urlsplit
+
+    from unienv_interface.remote import WebSocketTransport
+    from tests_common.remote_envs import LiveImageEnv
+
+    ws = pytest.importorskip("websockets.sync.client")
+    rate = 6_000_000  # bytes per second, ~3.1 seconds per reply
+    image_shape = (2500, 2500, 3)  # 18.75 MB of raw image data per step
+    timeout = 2.0
+
+    class ThrottledSocket(socket.socket):
+        def recv(self, size, flags=0):
+            data = super().recv(size, flags)
+            if data:
+                time.sleep(len(data) / rate)
+            return data
+
+    with RemoteServer(send_timeout=timeout) as server:
+        server.register("cam", LiveImageEnv(image_shape=image_shape))
+        address = server.listen("ws://127.0.0.1:0")
+        endpoint = urlsplit(address)
+        with ThrottledSocket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+            sock.connect((endpoint.hostname, endpoint.port))
+            with ws.connect(address, sock=sock, compression=None, max_size=None, close_timeout=1) as connection:
+                with RemoteClient(WebSocketTransport(connection), timeout=12) as client:
+                    # Don't let the kernel buffer the whole reply before the deadline.
+                    server._connections[0].transport.connection.socket.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+                    camera = client.env("cam")
+                    for i in (1, 2):
+                        started = time.monotonic()
+                        observation, _, _, _, info = camera.step(np.zeros(3, np.float32))
+                        assert time.monotonic() - started > timeout
+                        assert info["steps"] == i and observation["image"].shape == image_shape
+                        assert np.all(observation["image"] == i)
+
+
+def test_rpc_preserves_local_send_timeout(monkeypatch):
+    with RemoteServer() as server:
+        server.register("sim", ProbeEnv())
+        with server.connect() as client:
+            def stalled_send(parts, size):
+                raise TimeoutError("local send timed out")
+
+            monkeypatch.setattr(client.transport, "send", stalled_send)
+            with pytest.raises(TimeoutError, match="local send timed out"):
+                client.env("sim").reset()
+            assert client.closed
+
+
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), -float("inf"), True, False, np.bool_(True)])
+def test_send_timeout_validation(invalid):
+    from unienv_interface.remote import Transport
+
     with pytest.raises(ValueError, match="send_timeout"):
-        RemoteServer(send_timeout=0)
-    with RemoteServer(send_timeout=None) as server:
+        RemoteServer(send_timeout=invalid)
+    transport = Transport()
+    with pytest.raises(ValueError, match="send_timeout"):
+        transport.send_timeout = invalid
+
+
+@pytest.mark.parametrize("scheme", ["tcp", "ws"])
+def test_infinite_send_timeout_is_disabled(scheme):
+    if scheme == "ws":
+        pytest.importorskip("websockets")
+    with RemoteServer(send_timeout=float("inf")) as server:
         assert server.send_timeout is None
+        server.register("sim", ProbeEnv())
+        address = server.listen(f"{scheme}://127.0.0.1:0")
+        with RemoteClient.connect(address, timeout=5) as client:
+            client.transport.send_timeout = float("inf")
+            assert client.transport.send_timeout is None
+            assert client.env("sim").step(ACTION)[1] == 1.0
 
 
 # ---------------------------------------------------------------------------- 6: dtypes the client backend lacks
@@ -438,6 +581,37 @@ def test_clients_that_send_no_frame_limit_keep_the_server_limit():
         client_side.close()
 
 
+@pytest.mark.parametrize("scheme", ["tcp", "ws"])
+def test_client_reads_the_effective_frame_limit(scheme):
+    from unienv_interface.remote import DEFAULT_MAX_FRAME_SIZE
+
+    if scheme == "ws":
+        pytest.importorskip("websockets")
+    assert DEFAULT_MAX_FRAME_SIZE == 256 * 1024**2
+    with RemoteServer(max_frame_size=64_000) as server:
+        server.register("sim", ProbeEnv())
+        address = server.listen(f"{scheme}://127.0.0.1:0")
+        with RemoteClient.connect(address) as large, RemoteClient.connect(address, max_frame_size=32_000) as small:
+            assert large.max_frame_size == 64_000 and small.max_frame_size == 32_000
+            with pytest.raises(ValueError, match="64000-byte limit"):
+                large.env("sim").step(np.zeros(64_000, np.uint8))  # rejected before sending
+            assert large.env("sim").step(ACTION)[1] == 1.0
+
+
+def test_frame_limit_falls_back_when_server_does_not_advertise_it():
+    class OlderServer(RemoteServer):
+        def _protocol_call(self, connection, method, args, kwargs):
+            reply = super()._protocol_call(connection, method, args, kwargs)
+            if method == "hello":
+                reply.pop("max_frame_size", None)
+            return reply
+
+    with OlderServer(max_frame_size=64_000) as server:
+        address = server.listen("tcp://127.0.0.1:0")
+        with RemoteClient.connect(address, max_frame_size=128_000) as client:
+            assert client.max_frame_size == 128_000
+
+
 # ---------------------------------------------------------------------------- 12: malformed frames
 
 def _loads_document(document, buffers=()):
@@ -550,3 +724,15 @@ def test_listen_on_an_ipv6_address():
         assert address.startswith("tcp://[::1]:")
         with RemoteClient.connect(address) as client:
             assert client.env("sim").step(ACTION)[1] == 1.0
+
+
+def test_integer_key_space_metadata_in_remote_descriptors():
+    env = ProbeEnv()
+    labels = {0: "floor", "0": "string label", 1: "box"}
+    env.observation_space = env.observation_space.with_metadata(labels=labels)
+    with RemoteServer() as server:
+        server.register("sim", env)
+        with server.connect() as client:
+            remote_labels = client.env("sim").observation_space.metadata["labels"]
+            assert remote_labels == labels
+            assert list(remote_labels) == [0, "0", 1]

@@ -562,3 +562,48 @@ def test_torchcodec_reader_requires_rgb24(tmp_path, fake_torchcodec):
 
     with pytest.raises(AssertionError):
         TorchCodecVideoReader(B, "unused.mkv", buffer_pixel_format="gray16le")
+
+
+@pytest.mark.parametrize('composite', [False, True], ids=['video', 'dict-video-hdf5'])
+def test_adopt_real_video_storage_segments(tmp_path, composite):
+    from contextlib import closing
+
+    from unienv_data.replay_buffer import ReplayBuffer
+    from unienv_data.storages.dict_storage import DictStorage
+    from unienv_data.storages.hdf5 import HDF5Storage
+    from unienv_interface.space import DictSpace
+
+    frames = _frames(6)
+    output = tmp_path / 'published'
+    output.mkdir()
+    if composite:
+        space = DictSpace(B, {'video': _rgb_space(), 'frame_id': BoxSpace(B, 0, 10, np.int32, shape=())})
+        backing = DictStorage.create(space, {'video': VideoStorage, 'frame_id': HDF5Storage},
+                                     capacity=8, cache_path=output / 'storage',
+                                     key_kwargs={'video': LOSSLESS_RGB_KWARGS})
+    else:
+        backing = VideoStorage.create(_rgb_space(), capacity=8, cache_path=output / 'storage',
+                                      **LOSSLESS_RGB_KWARGS)
+    with closing(backing):
+        for lo, hi in ((0, 2), (2, 6)):
+            writer = backing.open_segment_writer()
+            for i in range(lo, hi):
+                writer.append({'video': frames[i], 'frame_id': np.int32(i)} if composite else frames[i])
+            writer.commit(lo)
+        assert backing.get_segments() == [(0, 1), (2, 5)]
+        for wrong in ([6], [4, 2]):
+            with pytest.raises(ValueError, match='segment_lengths disagree'):
+                ReplayBuffer.from_written_storage(backing, 6, segment_lengths=wrong)
+        with pytest.raises(ValueError, match='storage segments must partition'):
+            ReplayBuffer.from_written_storage(backing, 4)
+        adopted = ReplayBuffer.from_written_storage(backing, 6)
+        assert adopted.get_segments() == [(0, 2), (2, 6)]
+        adopted.dumps(output)
+
+    loaded = ReplayBuffer.load_from(output, backend=B)
+    with closing(loaded.storage):
+        assert loaded.get_segments() == [(0, 2), (2, 6)]
+        actual = loaded[:]
+        np.testing.assert_array_equal(actual['video'] if composite else actual, frames)
+        if composite:
+            np.testing.assert_array_equal(actual['frame_id'], np.arange(6))
