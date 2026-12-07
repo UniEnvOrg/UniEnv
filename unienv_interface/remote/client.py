@@ -5,17 +5,19 @@ from __future__ import annotations
 from itertools import count
 from queue import Empty, SimpleQueue
 from threading import Condition, Lock, RLock, Thread, current_thread
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
+from typing import Any, Dict, Iterator, List, Literal, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
 from unienv_interface.backends.numpy import NumpyComputeBackend
 
 from . import wire
 from .errors import RemoteError
-from .protocol import BATCH_END, BATCH_VERSION, ELAPSED_TIME_ERROR, ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION
+from .protocol import (ADAPTIVE_CODEC, BATCH_END, BATCH_VERSION, CODEC_LINK, ELAPSED_TIME_ERROR,
+                       ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION)
 from .transport import Transport, connect
 
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
+    from .lossless import LinkTuner
     from .proxies import RemoteDataTransformation, RemoteEnv, RemotePolicy, RemoteWorld, RemoteWorldNode
 
 __all__ = ["RemoteClient", "Subscription", "SubscriptionEvent"]
@@ -147,19 +149,26 @@ class RemoteClient:
 
     def __init__(self, transport: Transport, *, backend: ComputeBackend = NumpyComputeBackend,
                  device: Optional[Any] = None, timeout: Optional[float] = None,
-                 compress: Optional[Dict[str, str]] = None, lossless: Optional[bool] = None) -> None:
+                 compress: Optional[Dict[str, str]] = None, lossless: Union[bool, Literal["auto", "always"], None] = None) -> None:
         if compress:
             from .compression import parse_spec
             parse_spec(compress)  # fail early on a bad spec
         self.transport, self.backend, self.device, self.timeout = transport, backend, device, timeout
         self._max_frame_size = transport.max_frame_size
         self._lossless: Optional[str] = None
+        self._codec_link: Optional[LinkTuner] = None
         offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
-        offer_lossless = transport.non_loopback if lossless is None else lossless
-        if offer_lossless:
+        if lossless is None:
+            lossless = "auto" if transport.non_loopback else False
+        if lossless is True:
+            lossless = "always"  # retain the explicit opt-in spelling
+        if lossless is not False:
+            if lossless not in ("auto", "always"):
+                transport.close()
+                raise ValueError('lossless must be None, a bool, "auto", or "always"')
             from .lossless import available
             if available():
-                offer["codecs"] = [LOSSLESS_CODEC]
+                offer["codecs"] = [ADAPTIVE_CODEC if lossless == "auto" else LOSSLESS_CODEC]
         self.closed = False
         self._ids = count(1)
         self._pending: Dict[int, Union[_Pending, _PendingBatch]] = {}
@@ -179,8 +188,12 @@ class RemoteClient:
             features = hello.get("features")
             batch = features.get("batch") if isinstance(features, dict) else None
             self._supports_batch = type(batch) is int and batch == BATCH_VERSION
-            if "codecs" in offer and isinstance(features, dict) and features.get("codecs") == [LOSSLESS_CODEC]:
+            selected = features.get("codecs") if isinstance(features, dict) else None
+            if selected is not None and selected == offer.get("codecs"):
                 self._lossless = LOSSLESS_CODEC
+                if selected == [ADAPTIVE_CODEC]:
+                    from .lossless import LinkTuner
+                    self._codec_link = transport._codec_link = LinkTuner(transport)
         except BaseException:
             self.close()
             raise
@@ -211,7 +224,7 @@ class RemoteClient:
                 backend: ComputeBackend = NumpyComputeBackend, device: Optional[Any] = None,
                 compress: Optional[Dict[str, str]] = None,
                 max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
-                lossless: Optional[bool] = None) -> RemoteClient:
+                lossless: Union[bool, Literal["auto", "always"], None] = None) -> RemoteClient:
         """Connect to ``tcp://host:port``, ``unix:///path`` or ``ws://host:port``.
 
         ``compress`` opts into lossy compression of server-to-client data, e.g.
@@ -219,8 +232,9 @@ class RemoteClient:
         ``metadata["kind"] == "image"``) at quality 90. ``max_frame_size`` sets the
         local limit; inspect the connected client's :attr:`max_frame_size` for
         the effective limit after the handshake. ``lossless`` defaults to
-        offering lossless Zstandard on non-loopback IP links; set it to ``True``
-        to offer it even locally, or ``False`` to disable it.
+        adaptive lossless compression on non-loopback IP links. Set ``"auto"``
+        to use it even locally, ``"always"`` (or ``True``) to ignore link speed,
+        or ``False`` to disable it.
         """
         transport = connect(address, timeout=connect_timeout, max_frame_size=max_frame_size)
         return cls(transport, backend=backend, device=device, timeout=timeout, compress=compress, lossless=lossless)
@@ -234,6 +248,11 @@ class RemoteClient:
                 message = wire.parse(document)
                 if type(message) is not list or len(message) < 3:
                     raise wire.WireError("Invalid message")
+                if message[1] == CODEC_LINK:
+                    if self._codec_link is None:
+                        raise wire.WireError("Adaptive compression was not negotiated")
+                    self._codec_link.receive(message, buffers)
+                    continue
                 if message[1] == EVENT:
                     for subscription in self._subscriptions.get(message[0], ()):
                         subscription._push(message[2], buffers)
@@ -267,6 +286,9 @@ class RemoteClient:
                 item.lock.release()
         for subscription in subscriptions:
             subscription._fail(error)
+        if self._codec_link is not None:
+            self._codec_link.close()
+            self.transport._codec_link = None
         self.transport.close()
 
     def _send_request(self, request_id: int, pending: Union[_Pending, _PendingBatch],
@@ -284,8 +306,11 @@ class RemoteClient:
             self._shutdown(ConnectionError(_LOST))
 
     def _request_frame(self, request_id: int, target: str, method: str, args: List[Any], kwargs: Dict[str, Any]):
+        codec, rate = None, None
+        if target or method == "batch":
+            codec, rate = self._codec_link.encoding() if self._codec_link is not None else (self._lossless, None)
         return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size,
-                           lossless=self._lossless if target or method == "batch" else None)
+                           lossless=codec, lossless_rate=rate)
 
     def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:
         return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,

@@ -9,6 +9,10 @@ from typing import Dict, FrozenSet, Tuple
 
 PROTOCOL_VERSION: int = 2
 LOSSLESS_CODEC = "zstd-shuffle-v1"
+# This hello token opts into link reports. Both modes use LOSSLESS_CODEC on
+# array tags, but a pre-adaptive peer must not mistake an auto offer for always.
+ADAPTIVE_CODEC = "zstd-shuffle-adaptive-v1"
+CODEC_LINK = 4  # [0, CODEC_LINK, effective receive bytes/sec (0 = raw)]
 BATCH_VERSION: int = 1
 MAX_BATCH_CALLS: int = 1024
 

@@ -301,20 +301,28 @@ loopback raw is faster. Other codecs can be added with
 
 ### Lossless compression
 
-Install `unienv[lossless]` on both peers to enable lossless Zstandard for
+Install `unienv[lossless]` on both peers to enable adaptive lossless Zstandard for
 large binary array attachments in either direction. A client offers it by
 default on non-loopback TCP and WebSocket connections. Loopback, Unix sockets,
-and in-process connections skip it by default. Set `lossless=True` on the client
-to offer it on any transport, `lossless=False` on the client to never offer it,
-or `RemoteServer(lossless=False)` to decline it for every client. Old peers and
-connections without the extra use uncompressed frames.
+and in-process connections skip it by default.
 
-Attachments below 256 KiB stay raw. Larger ones use Zstandard’s fast mode, byte-shuffling
-floating-point arrays (including depth), and stay raw if compression saves
-less than 12.5%. The JSON envelope is unchanged, frames must still fit the
-negotiated size limit, and compression neither reduces float precision nor
-changes the separate, opt-in `compress` JPEG settings. Compression pays off on
-slower links, not on loopback or fast LANs; disable it if it adds latency.
+- `lossless="auto"` explicitly enables adaptive mode, including on loopback or
+  Unix sockets. The connection starts raw. Each peer estimates the speed at
+  which it receives large frames and reports sustained slow delivery to the
+  sender. Three samples at or below 60 MB/s turn compression on; two at or above
+  75 MB/s turn it off. Stale feedback expires after two seconds. A sender keeps
+  each attachment raw if the predicted transfer savings do not cover the codec
+  cost. This is a bandwidth heuristic, not a guarantee on noisy or changing links.
+- `lossless="always"` (also `True`) skips link estimation and compresses eligible
+  attachments regardless of link speed. Use it to opt in on a known slow link
+  or when traffic is too sparse to estimate speed. `lossless=False` disables it;
+  `RemoteServer(lossless=False)` declines it for every client.
+
+Attachments below 256 KiB stay raw in either mode; larger ones use Zstandard
+fast mode with byte-shuffling for floats (including depth), but stay raw if the
+codec saves less than 12.5%. Negotiation is separate from the opt-in JPEG
+`compress` option. Peers without the matching hello feature or the extra use
+uncompressed frames. The JSON envelope and frame limits are unchanged.
 
 `unienv[fast-json]` optionally speeds up compatible JSON envelopes. UniEnv falls
 back to the standard library to preserve v2 bytes and strict parsing.

@@ -19,12 +19,15 @@ import struct
 import time
 from queue import SimpleQueue
 from threading import Lock, Thread, local
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import numpy as np
 
 from .wire import DEFAULT_MAX_FRAME_SIZE, WireError, read_header, split
+
+if TYPE_CHECKING:
+    from .lossless import LinkTuner
 
 __all__ = ["Transport", "StreamTransport", "MemoryTransport", "WebSocketTransport", "connect", "listen",
            "parse_address"]
@@ -103,6 +106,7 @@ class Transport:
 
     max_frame_size: int = DEFAULT_MAX_FRAME_SIZE
     _send_timeout: Optional[float] = None
+    _codec_link: Optional[LinkTuner] = None
 
     @property
     def send_timeout(self) -> Optional[float]:
@@ -194,7 +198,10 @@ class StreamTransport(Transport):
 
     def recv(self) -> Frame:
         try:
-            count, length = read_header(self._read(8), self.max_frame_size)
+            head = self._read(8)
+            link = self._codec_link
+            started = time.monotonic() if link is not None else 0.0
+            count, length = read_header(head, self.max_frame_size)
             overhead = 8 + 8 * count + length
             if overhead > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
@@ -218,6 +225,8 @@ class StreamTransport(Transport):
                 buffer = np.empty(size, np.uint8)  # writable; not zero-filled
                 self._read_into(buffer)
                 buffers.append(buffer)
+            if link is not None:
+                link.observe(total, time.monotonic() - started)
             return document, buffers
         except (OSError, ValueError) as exc:
             self._file.close()
@@ -273,16 +282,48 @@ class MemoryTransport(Transport):
                 queue.items.put(None)
 
 
-class _WebSocketSocket:
-    """A socket facade for websockets.sync's writes of serialized WebSocket frames."""
+class _WebSocketTiming:
+    """Track delivered socket bytes without including time blocked before a message."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self) -> None:
+        self.started = 0.0
+        self.size = 0
+        self.link: Optional[LinkTuner] = None
+
+    def read(self) -> None:
+        if not self.started:
+            # Called once data arrives, not when a recv starts blocking.
+            self.started = time.monotonic()
+
+    def fragment(self, size: int, final: bool) -> None:
+        link = self.link
+        if link is None:
+            return
+        self.size += size
+        if final:
+            if self.started:
+                link.observe(self.size, time.monotonic() - self.started)
+            self.started = 0.0
+            self.size = 0
+
+
+class _WebSocketSocket:
+    """A socket facade for receive timestamps and WebSocket write-idle limits."""
+
+    def __init__(self, sock: socket.socket, timing: Optional[_WebSocketTiming] = None) -> None:
         self._sock = sock
+        self._timing = timing
         self.send_timeout: Optional[float] = None
         self.sending = local()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._sock, name)
+
+    def recv(self, size: int) -> bytes:
+        data = self._sock.recv(size)
+        if data and self._timing is not None and self._timing.link is not None:
+            self._timing.read()
+        return data
 
     def sendall(self, data: Any) -> None:
         timeout = self.send_timeout
@@ -311,18 +352,44 @@ class WebSocketTransport(Transport):
         self._closed = False
         self._socket: Optional[_WebSocketSocket] = None
         sock = connection.socket
-        if _NONBLOCKING_SEND and sock is not None:
+        self._timing = _WebSocketTiming()
+        if sock is not None:
             try:
                 from ssl import SSLSocket
             except ImportError:  # Python built without TLS support.
                 is_tls = False
             else:
                 is_tls = isinstance(sock, SSLSocket)
-            if not is_tls:
-                # Also bound library writes (e.g. pongs) on the receive thread:
-                # they hold the same protocol lock used by application sends.
-                # Don't change the shared socket mode or read timeout.
-                self._socket = connection.socket = _WebSocketSocket(sock)
+            connection.socket = _WebSocketSocket(sock, self._timing)
+            if _NONBLOCKING_SEND and not is_tls:
+                # Also bound library writes (e.g. pongs) on the receive thread.
+                # Don't alter blocking mode or enforce idle deadlines on TLS.
+                self._socket = connection.socket
+
+    @property
+    def _codec_link(self) -> Optional[LinkTuner]:
+        return self._timing.link
+
+    @_codec_link.setter
+    def _codec_link(self, link: Optional[LinkTuner]) -> None:
+        self._timing.link = link
+        if link is not None and not hasattr(self, "_process_event"):
+            from websockets.frames import DATA_OPCODES, Frame
+
+            process_event = self._process_event = self.connection.process_event
+            timing = self._timing
+
+            def measured_event(event):
+                # Timestamp fragments on the WebSocket reader, before the
+                # assembler wakes the RPC reader. Keep its normal recv path.
+                if isinstance(event, Frame) and event.opcode in DATA_OPCODES:
+                    timing.fragment(len(event.data), event.fin)
+                elif not timing.size:
+                    # A stand-alone control message is not the start of a data sample.
+                    timing.started = 0.0
+                process_event(event)
+
+            self.connection.process_event = measured_event
 
     @Transport.send_timeout.setter
     def send_timeout(self, value: Optional[float]) -> None:

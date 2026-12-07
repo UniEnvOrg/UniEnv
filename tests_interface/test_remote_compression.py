@@ -252,7 +252,7 @@ class EchoArrays(CameraEnv):
 
 @pytest.mark.parametrize("transport", ["tcp", "ws", "unix"])
 @pytest.mark.parametrize("client_flag, server_flag, negotiated", [
-    (None, True, False), (True, True, True), (True, False, False), (False, True, False),
+    (None, True, False), (True, True, True), ("always", True, True), (True, False, False), (False, True, False),
 ])
 def test_lossless_negotiation_requests_replies_and_events(transport, client_flag, server_flag, negotiated):
     pytest.importorskip("zstandard")
@@ -318,6 +318,7 @@ def test_non_loopback_ip_offers_lossless_by_default(monkeypatch):
     monkeypatch.setattr(transport, "_non_loopback", lambda sock: True)
     with RemoteServer() as server, connect(server, "tcp") as client, connect(server, "tcp", lossless=False) as raw:
         assert client._lossless == LOSSLESS_CODEC
+        assert client._codec_link is not None
         assert raw._lossless is None
 
 
@@ -363,3 +364,168 @@ def test_lossless_decode_limits_and_size_validation():
     node[0]["s"] = [array.nbytes]
     with pytest.raises(WireError, match="cannot decode"):
         wire.restore(node, [parts[2] + b"extra", parts[3]], lossless=LOSSLESS_CODEC)
+
+
+def test_link_hysteresis_prediction_and_expiry(monkeypatch):
+    from unienv_interface.remote import lossless
+    from unienv_interface.remote.protocol import CODEC_LINK, LOSSLESS_CODEC
+
+    now = 10.0
+    monkeypatch.setattr(lossless, "monotonic", lambda: now)
+    receive, send = lossless.LinkTuner(None), lossless.LinkTuner(None)
+    reports = []
+
+    def report(rate):
+        reports.append(rate)
+        send.receive([0, CODEC_LINK, rate], [])
+
+    receive._report = report
+    assert send.encoding() == (None, None)
+    size = lossless.MIN_BYTES
+
+    def sample(rate):
+        receive.observe(size, size / (rate * 1e6))
+
+    for rate in (50, 50, 120, 51, 51):
+        sample(rate)
+    assert reports == []
+    sample(50)
+    assert send.encoding() == (LOSSLESS_CODEC, 55_000_000)
+    for rate in (74, 78, 74, 78):
+        sample(rate)
+    assert len(reports) == 1  # no flapping around the exit threshold
+    sample(78)
+    assert reports[-1] == 0 and send.encoding() == (None, None)
+    for _ in range(3):
+        sample(25)
+    assert send.encoding() == (LOSSLESS_CODEC, 25_000_000)
+    now += lossless._REPORT_TTL
+    assert send.encoding() == (None, None)
+    sample(25)
+    assert send.encoding() == (None, None)  # stale samples don't re-enable immediately
+    for invalid in ([0, CODEC_LINK, True], [0, CODEC_LINK, 25_000_001], [0, CODEC_LINK, -1]):
+        with pytest.raises(WireError, match="Invalid codec link report"):
+            send.receive(invalid, [])
+
+
+def test_link_prediction_rejects_unprofitable_candidate(monkeypatch):
+    from unienv_interface.remote import lossless
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    array = np.zeros(lossless.MIN_BYTES, np.uint8)
+    # Savings are 24%, above the always-mode floor. At 50 MB/s that's not
+    # enough time saved to pay for the predicted codec cost; at 25 it is.
+    monkeypatch.setattr(lossless._codec, "encode", lambda *_: [bytes(array.nbytes * 76 // 100)])
+    for rate, compressed in [(None, True), (50_000_000, False), (25_000_000, True)]:
+        parts, _ = wire.encode(array, lossless=LOSSLESS_CODEC, lossless_rate=rate)
+        assert (wire.parse(parts[1]).get("c") == LOSSLESS_CODEC) is compressed
+
+
+@pytest.mark.parametrize("transport", ["tcp", "ws"])
+def test_adaptive_feedback_controls_only_the_receivers_direction(transport, monkeypatch):
+    pytest.importorskip("zstandard")
+    if transport == "ws":
+        pytest.importorskip("websockets")
+    from unienv_interface.remote.lossless import MIN_BYTES
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+    from time import monotonic, sleep
+
+    def until(condition):
+        deadline = monotonic() + 3
+        while not condition() and monotonic() < deadline:
+            sleep(0.001)
+        assert condition()
+
+    data = np.zeros(512 * 1024, np.uint8)
+    with RemoteServer() as server:
+        server.register("camera", EchoArrays())
+        with connect(server, transport, lossless="auto") as client:
+            host = server._connections[0]
+            peer = client._codec_link
+            assert peer is not None and host.codec_link is not None
+            actual_link_receive = peer.observe
+            server_link_receive = host.codec_link.observe
+            # Deterministic delivery speeds; the actual receivers must still
+            # supply a size and send reports across the negotiated wire.
+            speed = 25e6
+            observed = []
+
+            def observe(size, elapsed):
+                if size >= MIN_BYTES:
+                    observed.append(size)
+                actual_link_receive(size, size / speed)
+
+            monkeypatch.setattr(peer, "observe", observe)
+            monkeypatch.setattr(host.codec_link, "observe", lambda size, elapsed: server_link_receive(size, size / 250e6))
+            results = []
+            decode = client._restore
+
+            def track(message, buffers, **kwargs):
+                if isinstance(message[0], dict) and message[0].get(wire.TAG) == "tuple":
+                    results.append(message[0]["v"][0].get("c"))
+                return decode(message, buffers, **kwargs)
+
+            monkeypatch.setattr(client, "_restore", track)
+            env = client.env("camera")
+            for _ in range(3):
+                np.testing.assert_array_equal(env.step(data)[0], data)
+            assert results == [None, None, None] and len(observed) == 3
+            until(lambda: host.encoding()[0] == LOSSLESS_CODEC)
+            assert peer.encoding() == (None, None)
+            np.testing.assert_array_equal(env.step(data)[0], data)
+            assert results[-1] == LOSSLESS_CODEC
+            # Supply two reliable fast samples (the zero-filled compressed
+            # reply is now too small); the sender must go back to raw.
+            speed = 250e6
+            for _ in range(2):
+                peer.observe(MIN_BYTES, 0)
+            until(lambda: host.encoding() == (None, None))
+            env.step(data)
+            assert results[-1] is None
+        for link in (host.codec_link, peer):
+            if link._writer is not None:
+                link._writer.join(3)
+                assert not link._writer.is_alive()
+
+
+def test_adaptive_hello_does_not_enable_pre_adaptive_peers():
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote.protocol import ADAPTIVE_CODEC, LOSSLESS_CODEC, PROTOCOL_VERSION
+    from unienv_interface.remote import RemoteClient
+    from unienv_interface.remote.transport import MemoryTransport
+    from threading import Thread
+
+    with RemoteServer() as server:
+        side, peer = MemoryTransport.pair()
+        server._accept(side)
+        try:
+            # A capable old client offers only the existing forced codec.
+            peer.send(*wire.encode([1, "", "hello", [], {
+                "version": PROTOCOL_VERSION, "features": {"codecs": [LOSSLESS_CODEC]},
+            }]))
+            reply, _ = peer.recv()
+            assert wire.parse(reply)[2]["features"]["codecs"] == [LOSSLESS_CODEC]
+            assert server._connections[0].codec_link is None
+        finally:
+            peer.close()
+
+    seen = []
+    left, right = MemoryTransport.pair()
+
+    def legacy_server():
+        document, _ = right.recv()
+        request_id, _, _, _, options = wire.parse(document)
+        offer = options["features"]["codecs"]
+        seen.extend(offer)
+        features = {"codecs": [LOSSLESS_CODEC]} if LOSSLESS_CODEC in offer else {}
+        right.send(*wire.encode([request_id, 0, {"resources": {}, "features": features}]))
+
+    thread = Thread(target=legacy_server)
+    thread.start()
+    try:
+        with RemoteClient(left, timeout=2, lossless="auto") as client:
+            assert seen == [ADAPTIVE_CODEC]
+            assert client._lossless is None and client._codec_link is None
+    finally:
+        left.close()
+        thread.join(3)

@@ -178,12 +178,12 @@ def _copy_planar_image(array: np.ndarray) -> np.ndarray:
 
 
 class _Encoder:
-    __slots__ = ("buffers", "sizes", "copy", "lossless", "saved", "stdlib_json")
+    __slots__ = ("buffers", "sizes", "copy", "lossless", "lossless_rate", "saved", "stdlib_json")
 
-    def __init__(self, copy: bool, lossless: Optional[str] = None) -> None:
+    def __init__(self, copy: bool, lossless: Optional[str], lossless_rate: Optional[int]) -> None:
         self.buffers: List[Any] = []
         self.sizes: List[int] = []
-        self.copy, self.lossless = copy, lossless
+        self.copy, self.lossless, self.lossless_rate = copy, lossless, lossless_rate
         self.saved = 0
         self.stdlib_json = False
 
@@ -197,15 +197,14 @@ class _Encoder:
         if not _wire_dtype(dtype):
             raise TypeError(f"Cannot send arrays of dtype {dtype}")
         if self.lossless == LOSSLESS_CODEC:
-            from .lossless import MIN_BYTES, try_encode
-            if array.nbytes >= MIN_BYTES:
-                encoded = try_encode(array)
-                if encoded is not None:
-                    blob, options = encoded
-                    size = len(blob)
-                    self.saved += array.nbytes - size
-                    return {TAG: "nd", "d": dtype.str, "s": list(array.shape), "c": self.lossless,
-                            "o": options, "b": [self.attach(blob, size)]}
+            from .lossless import try_encode
+            encoded = try_encode(array, self.lossless_rate)
+            if encoded is not None:
+                blob, options = encoded
+                size = len(blob)
+                self.saved += array.nbytes - size
+                return {TAG: "nd", "d": dtype.str, "s": list(array.shape), "c": self.lossless,
+                        "o": options, "b": [self.attach(blob, size)]}
         if not array.flags.c_contiguous and _planar_image(array):
             data = _copy_planar_image(array).reshape(-1).view(np.uint8)
         elif self.copy or array.nbytes < _SMALL_ARRAY_BYTES:
@@ -285,15 +284,15 @@ def _json_bytes(value: Any, stdlib: bool) -> bytes:
 
 
 def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
-           lossless: Optional[str] = None) -> Tuple[List[Any], int]:
+           lossless: Optional[str] = None, lossless_rate: Optional[int] = None) -> Tuple[List[Any], int]:
     """Encode ``value`` into frame parts ``[header, json, *buffers]`` and the frame size.
 
     Large arrays are attached zero-copy unless ``copy`` is set, so the parts must be
     sent before those arrays change. ``lossless`` selects a negotiated codec for
     eligible attachments without increasing the frame budget. Raises ``TypeError``
-    for unsupported values.
+    for unsupported values. ``lossless_rate`` supplies an adaptive bandwidth estimate.
     """
-    encoder = _Encoder(copy, lossless)
+    encoder = _Encoder(copy, lossless, lossless_rate)
     node = encoder.value(value, 0)
     document = _json_bytes(node, encoder.stdlib_json)
     sizes = encoder.sizes

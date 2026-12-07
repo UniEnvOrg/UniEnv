@@ -19,7 +19,8 @@ from unienv_interface.world.node import WorldNode
 from unienv_interface.world.world import World
 
 from . import wire
-from .protocol import (ATTRIBUTES, BATCH_END, BATCH_VERSION, ERROR, EVENT, LOSSLESS_CODEC, MAX_BATCH_CALLS,
+from .protocol import (ADAPTIVE_CODEC, ATTRIBUTES, BATCH_END, BATCH_VERSION, CODEC_LINK, ERROR, EVENT,
+                       LOSSLESS_CODEC, MAX_BATCH_CALLS,
                        METHODS, MISSING_ELAPSED_TIME, OK, OPTIONAL_METHODS,
                        PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES)
 from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
@@ -28,6 +29,7 @@ from .transport import (Listener, MemoryTransport, Transport, _check_send_timeou
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
     from .client import RemoteClient
+    from .lossless import LinkTuner
 
 __all__ = ["RemoteServer"]
 
@@ -183,6 +185,7 @@ class _Connection:
         self.compress: Dict[str, Any] = {}
         self.compress_key: Any = None
         self.lossless: Optional[str] = None
+        self.codec_link: Optional[LinkTuner] = None
         self.batch = False
         self.batch_lock = Lock()
         self.batch_limits: Dict[int, int] = {}  # live request ID -> last entry allowed to start
@@ -200,6 +203,9 @@ class _Connection:
         # or other codecs registered in the hosting process.
         return wire.restore(message[3:], buffers, backend, device, allow_codecs=False,
                             lossless=self.lossless, max_size=self.max_frame_size)
+
+    def encoding(self) -> Tuple[Optional[str], Optional[int]]:
+        return self.codec_link.encoding() if self.codec_link is not None else (self.lossless, None)
 
     def send(self, frame: Tuple[List[Any], int]) -> None:
         try:
@@ -244,6 +250,9 @@ class _Connection:
             self.closed = True
             self._events.clear()
             self._condition.notify_all()
+        if self.codec_link is not None:
+            self.codec_link.close()
+            self.transport._codec_link = None
         self.transport.close()
         # ``subscribe`` and ``_open`` check ``closed`` and register this connection under the
         # server lock, so this snapshot cannot miss one that saw the connection still open.
@@ -599,7 +608,13 @@ class RemoteServer:
         try:
             while not connection.closed:
                 document, buffers = transport.recv()
-                self._dispatch(connection, wire.parse(document), buffers)
+                message = wire.parse(document)
+                if type(message) is list and len(message) >= 2 and message[1] == CODEC_LINK:
+                    if connection.codec_link is None:
+                        raise wire.WireError("Adaptive compression was not negotiated")
+                    connection.codec_link.receive(message, buffers)
+                    continue
+                self._dispatch(connection, message, buffers)
         except wire.WireError as exc:
             _log.warning("Closing a connection that sent a malformed frame: %s", exc)
         except (ConnectionError, OSError):
@@ -640,7 +655,7 @@ class RemoteServer:
                     if connection.batch:
                         negotiated["batch"] = BATCH_VERSION
                     if connection.lossless is not None:
-                        negotiated["codecs"] = [connection.lossless]
+                        negotiated["codecs"] = [ADAPTIVE_CODEC if connection.codec_link is not None else LOSSLESS_CODEC]
                     if negotiated:
                         value["features"] = negotiated
                 connection.send(wire.encode([request_id, OK, value], max_size=connection.max_frame_size))
@@ -690,11 +705,18 @@ class RemoteServer:
             features = kwargs.get("features")
             versions = features.get("batch") if isinstance(features, dict) else None
             codecs = features.get("codecs") if isinstance(features, dict) else None
+            if connection.codec_link is not None:
+                connection.codec_link.close()
+                connection.codec_link = connection.transport._codec_link = None
             connection.lossless = None
-            if self.lossless and isinstance(codecs, list) and LOSSLESS_CODEC in codecs:
-                from .lossless import available
-                if available():
-                    connection.lossless = LOSSLESS_CODEC
+            if self.lossless and isinstance(codecs, list):
+                adaptive = ADAPTIVE_CODEC in codecs
+                if adaptive or LOSSLESS_CODEC in codecs:
+                    from .lossless import available, LinkTuner
+                    if available():
+                        connection.lossless = LOSSLESS_CODEC
+                        if adaptive:
+                            connection.codec_link = connection.transport._codec_link = LinkTuner(connection.transport)
             connection.batch = (isinstance(versions, list)
                                 and any(type(v) is int and v == BATCH_VERSION for v in versions))
             resources = {}
@@ -826,8 +848,9 @@ class RemoteServer:
             result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0))
             if stop_on_none and result[0] is None:
                 return None, [MISSING_ELAPSED_TIME]
+            codec, rate = connection.encoding()
             frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size,
-                                lossless=connection.lossless)
+                                lossless=codec, lossless_rate=rate)
             connection.seen[group] = group.version
             return frame, None
         except BaseException as exc:  # e.g. SystemExit from the hosted object: still answer, keep the worker
@@ -917,14 +940,14 @@ class RemoteServer:
         resource.sequence += 1
         frames: Dict[Any, Optional[Tuple[List[Any], int]]] = {}  # by compression: None if it failed
         for connection in resource.subscribers:
-            key = (connection.compress_key, connection.lossless,
-                   connection.max_frame_size if connection.lossless else None)
+            codec, rate = connection.encoding()
+            key = (connection.compress_key, codec, rate, connection.max_frame_size if codec else None)
             if key not in frames:
                 try:
                     payload = self._compress(connection, resource, method, value)
                     frames[key] = wire.encode([resource.name, EVENT, [method, resource.sequence, payload]], copy=True,
-                                              lossless=connection.lossless,
-                                              max_size=connection.max_frame_size if connection.lossless else None)
+                                              lossless=codec, lossless_rate=rate,
+                                              max_size=connection.max_frame_size if codec else None)
                 except Exception as exc:  # never fails the call that produced the result
                     _log.warning("Cannot publish %s of %r: %s", method, resource.name, exc)
                     frames[key] = None
