@@ -634,14 +634,7 @@ class RemoteServer:
                         raise wire.WireError("Adaptive compression was not negotiated")
                     connection.codec_link.receive(message, buffers)
                     continue
-                reservation = (connection.decode_budget.reservation(connection.max_frame_size)
-                               if connection.lossless is not None else None)
-                queued = False
-                try:
-                    queued = self._dispatch(connection, message, buffers, reservation)
-                finally:
-                    if reservation is not None and not queued:
-                        reservation.close()
+                self._dispatch(connection, message, buffers)
         except wire.WireError as exc:
             _log.warning("Closing a connection that sent a malformed frame: %s", exc)
         except (ConnectionError, OSError):
@@ -654,8 +647,18 @@ class RemoteServer:
                 if connection in self._connections:
                     self._connections.remove(connection)
 
-    def _dispatch(self, connection: _Connection, message: Any, buffers: List[Any],
-                  reservation: Optional[wire._DecodeReservation]) -> Optional[bool]:
+    def _dispatch(self, connection: _Connection, message: Any, buffers: List[Any]) -> None:
+        reservation = (connection.decode_budget.reservation(connection.max_frame_size)
+                       if connection.lossless is not None else None)
+        queued = False
+        try:
+            queued = self._dispatch_request(connection, message, buffers, reservation)
+        finally:
+            if reservation is not None and not queued:
+                reservation.close()
+
+    def _dispatch_request(self, connection: _Connection, message: Any, buffers: List[Any],
+                          reservation: Optional[wire._DecodeReservation]) -> Optional[bool]:
         if (type(message) is not list or len(message) != 5 or type(message[0]) is not int
                 or type(message[1]) is not str or type(message[2]) is not str):
             raise wire.WireError("Requests must be [id, target, method, args, kwargs]")
