@@ -981,6 +981,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#frame-size-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Frame size limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#image-compression" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6582,6 +6593,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#frame-size-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Frame size limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#image-compression" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6641,6 +6663,10 @@ implement the same interfaces. Each proxy method is one remote call.</p>
 <p>Transports: TCP and Unix domain sockets (standard library), WebSocket
 (<code>pip install 'unienv[network]'</code>), and an in-memory pair for tests.</p>
 <h2 id="hosting-an-environment">Hosting an environment<a class="headerlink" href="#hosting-an-environment" title="Permanent link">&para;</a></h2>
+<p>Prefer hosting the whole env as a <code>RemoteEnv</code> whenever it can live on the
+host. Each <code>step</code>, <code>reset</code>, <code>reload</code> (if supported) and <code>render</code> is already one
+RPC, with the hosted env's wrappers and lifecycle intact. Use components mode
+when some world/node composition needs to stay local or span hosts.</p>
 <div class="language-python highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_interface.remote</span><span class="w"> </span><span class="kn">import</span> <span class="n">RemoteServer</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">with</span> <span class="n">RemoteServer</span><span class="p">()</span> <span class="k">as</span> <span class="n">server</span><span class="p">:</span>
@@ -6760,12 +6786,19 @@ never close those; it releases objects hosted with <code>register_factory</code>
 <li>If the connection is lost, every pending and later call raises
   <code>ConnectionError</code>. <strong>A call interrupted by a disconnect may or may not have run on
   the server</strong>: nothing is retried, so check the state (or reset) after reconnecting.</li>
-<li><code>RemoteClient.connect(address, timeout=5.0)</code> bounds every call; a timed-out call
-  raises <code>TimeoutError</code> but keeps running on the server (the late reply is dropped).</li>
+<li><code>RemoteClient.connect(address, timeout=5.0)</code> bounds the wait for each call. A
+  timed-out single call raises <code>TimeoutError</code> but may keep running on the server;
+  see Components mode below for what happens on a batch timeout.</li>
 <li>A client that stops reading its replies would block the worker it shares with
-  others. <code>RemoteServer(send_timeout=60.0)</code> closes a TCP or Unix connection whose
-  sends make no progress for that long (<code>None</code>: wait forever; WebSocket connections
-  have no send timeout).</li>
+  others. <code>RemoteServer(send_timeout=60.0)</code> closes only the affected connection
+  (<code>None</code> or positive infinity: wait forever). The timeout bounds time without
+  write progress, not the total duration of a send, on TCP, Unix and plain
+  WebSocket sockets on platforms with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>poll</code>.
+  This includes WebSocket control writes, such as automatic pong replies. An
+  unsupported socket or platform logs a warning once if a timeout is set.
+  Clients can set <code>client.transport.send_timeout</code> too; if their send times out it
+  raises <code>TimeoutError</code> and the connection cannot be reused. A timed-out send
+  may or may not have been delivered, so don't blindly retry the call.</li>
 <li>A malformed or hostile request closes only its own connection; the server and its
   other clients keep running. Hosted code that raises anything, even <code>SystemExit</code>,
   is reported to the caller and the worker keeps serving.</li>
@@ -6783,8 +6816,9 @@ built from, use <code>server.register_recursive(name, env)</code>: for an env bu
 and every child node as <code>&lt;node name&gt;/&lt;child name&gt;</code> (for example
 <code>robot/node/camera</code>). You can also register individual worlds and nodes yourself
 with <code>register</code>; objects that share a world always run on the same worker.
-Compose them with a plain local <code>WorldEnv</code> (or a local combination of remote child
-nodes); each lifecycle hook is then one remote call:</p>
+Compose them with a local <code>WorldEnv</code>. This mode is useful if, for example, the
+physics world and an action node are remote but a task node lives on the client.
+Step calls to eligible components are batched by default:</p>
 <div class="language-python highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_interface.world</span><span class="w"> </span><span class="kn">import</span> <span class="n">WorldEnv</span>
 <a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>
 <a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="n">server</span><span class="o">.</span><span class="n">register_recursive</span><span class="p">(</span><span class="s2">"robot"</span><span class="p">,</span> <span class="n">make_env</span><span class="p">())</span>   <span class="c1"># on the server</span>
@@ -6792,7 +6826,32 @@ nodes); each lifecycle hook is then one remote call:</p>
 <a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="n">world</span> <span class="o">=</span> <span class="n">client</span><span class="o">.</span><span class="n">world</span><span class="p">(</span><span class="s2">"robot/world"</span><span class="p">)</span>
 <a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a><span class="n">env</span> <span class="o">=</span> <span class="n">WorldEnv</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">client</span><span class="o">.</span><span class="n">node</span><span class="p">(</span><span class="s2">"robot/node"</span><span class="p">))</span>   <span class="c1"># the whole node tree</span>
 <a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="n">env</span> <span class="o">=</span> <span class="n">WorldEnv</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="p">[</span><span class="n">client</span><span class="o">.</span><span class="n">node</span><span class="p">(</span><span class="s2">"robot/node/arm"</span><span class="p">),</span> <span class="n">client</span><span class="o">.</span><span class="n">node</span><span class="p">(</span><span class="s2">"robot/node/camera"</span><span class="p">)])</span>
+<a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="c1"># LocalTaskNode is defined in your application; its hooks still run here.</span>
+<a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a><span class="n">env</span> <span class="o">=</span> <span class="n">WorldEnv</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="p">[</span><span class="n">client</span><span class="o">.</span><span class="n">node</span><span class="p">(</span><span class="s2">"robot/node/arm"</span><span class="p">),</span> <span class="n">LocalTaskNode</span><span class="p">(</span><span class="n">world</span><span class="p">)])</span>
 </code></pre></div>
+<p><code>WorldEnv</code> groups adjacent step calls on the same
+connection and server worker. Priority and tie order are unchanged: any local
+hook, different worker/connection, or value dependency ends the pending batch.
+For example, an asynchronous post-step hook needs the tick's actual elapsed
+time. A wholly remote world/root in components mode can fit in one batch; mixed
+steps may take several RPCs. Reset, reload and render are not batched. Older
+peers and local-only environments use the usual per-call path. Set
+<code>remote_batching=False</code> to keep each remote call separate on a newer peer.</p>
+<p>The client's response timeout applies to the wait for each entry, not to the
+whole batch. Each result is a separate frame with the usual frame limit and
+send timeout. Calls run in order without another request on that worker
+interleaving. Use the opt-out if another client needs to interleave work on that
+worker (for example, between physics ticks), or if the composition depends on
+concurrent changes to spaces or client-side rejection of intermediate values.
+On a host error the batch stops; <code>RemoteError.batch_index</code> and
+<code>RemoteError.batch_results</code> give the failing entry and its completed prefix.
+On a timeout, interrupt or reply-decoding error, the client drops the batch's
+late replies and asks the server to skip entries after the one it was waiting
+for. The connection, unrelated calls and subscriptions stay open. Cancellation
+is best effort: the entry the client was waiting for may still run, and later
+entries can start before the server receives the cancel. An actual disconnect
+still stops the batch between entries. Check the host state before taking another
+action; never retry an unacknowledged mutation automatically.</p>
 <p><code>client.resources</code> lists every hosted resource with its descriptor (kind, callable
 methods, and links to its world, root node and children when those are hosted too;
 a node proxy's <code>world</code>, <code>nodes</code> and <code>get_node</code> only see hosted objects). A node whose <code>world</code> is <code>None</code> runs on its own
@@ -6812,6 +6871,18 @@ viewers attached, calls <code>server.publish(name, "step", result)</code> (or <c
 object with <code>register(name, env, publish_results=False)</code> when it publishes every event itself, including those of
 remote clients' calls, so those are not published twice and all events keep the order the steps happened in (this
 is how <code>unienv_mcp</code> hosts its instances).</p>
+<h2 id="frame-size-limits">Frame size limits<a class="headerlink" href="#frame-size-limits" title="Permanent link">&para;</a></h2>
+<p><code>unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE</code> is 256 MiB. Override the local
+limit with <code>RemoteServer(max_frame_size=...)</code> or
+<code>RemoteClient.connect(address, max_frame_size=...)</code>. Once connected,
+<code>client.max_frame_size</code> is the negotiated ceiling in bytes including headers,
+or the local limit if an older server does not advertise its limit.</p>
+<p>Size bulk operations against this ceiling, leaving room for frame headers and
+other fields. The transport preserves one message per frame and does not
+fragment oversized RPC results across frames. Split requests at the application
+level when the operation supports it (e.g. render selected environments in
+batches). An oversized reply is an error for that call; an oversized event is
+skipped for that subscriber.</p>
 <h2 id="image-compression">Image compression<a class="headerlink" href="#image-compression" title="Permanent link">&para;</a></h2>
 <p>Over a slow network, a client can ask for lossy compression of camera images:</p>
 <div class="language-python highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">client</span> <span class="o">=</span> <span class="n">RemoteClient</span><span class="o">.</span><span class="n">connect</span><span class="p">(</span><span class="n">address</span><span class="p">,</span> <span class="n">compress</span><span class="o">=</span><span class="p">{</span><span class="s2">"image"</span><span class="p">:</span> <span class="s2">"jpeg:90"</span><span class="p">})</span>  <span class="c1"># quality 1-100</span>

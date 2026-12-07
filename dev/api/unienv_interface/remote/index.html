@@ -6339,6 +6339,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;DEFAULT_MAX_FRAME_SIZE
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#unienv_interface.remote.RemoteClient" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6366,6 +6377,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;resources
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.remote.RemoteClient.max_frame_size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;max_frame_size
       
     </span>
   </a>
@@ -8104,6 +8126,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.RemoteServer.send_timeout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;send_timeout
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.RemoteServer.resources" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -8317,7 +8350,7 @@
   <a href="#unienv_interface.remote.StreamTransport.send_timeout" class="md-nav__link">
     <span class="md-ellipsis">
       
-        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;send_timeout
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;send_timeout
       
     </span>
   </a>
@@ -8461,7 +8494,7 @@
   <a href="#unienv_interface.remote.WebSocketTransport.send_timeout" class="md-nav__link">
     <span class="md-ellipsis">
       
-        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;send_timeout
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;send_timeout
       
     </span>
   </a>
@@ -8802,6 +8835,22 @@
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            DEFAULT_MAX_FRAME_SIZE
+
+
+  
+      module-attribute
+   (unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE)" href="#unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE">DEFAULT_MAX_FRAME_SIZE</a></code></td>
+            <td>
+                  <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -8829,6 +8878,28 @@
 
 <a href="#unienv_interface.remote.PROTOCOL_VERSION" class="headerlink" title="Permanent link">&para;</a></h2>
 <div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">PROTOCOL_VERSION</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">2</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h2 id="unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">DEFAULT_MAX_FRAME_SIZE</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">DEFAULT_MAX_FRAME_SIZE</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">256</span> <span class="o">*</span> <span class="mi">1024</span> <span class="o">*</span> <span class="mi">1024</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -8872,7 +8943,9 @@
 is re-raised as :class:<code>RemoteError</code>; a lost connection raises
 <code>ConnectionError</code>, in which case a call that was in flight may or may not
 have run on the server. <code>timeout</code> (seconds, <code>None</code> = wait forever) bounds
-each call; a timed-out call keeps running on the server.</p>
+each call (or the wait for the next entry reply in a batch). A timed-out
+call may keep running. On a batch timeout or interruption the client asks
+the server to skip later entries without closing this connection.</p>
 <p>Objects the server hosts through <code>register_factory</code> are opened (built on the
 server if needed) the first time this client gets their proxy or calls them, and
 released by :meth:<code>release</code>, <code>close()</code> on their proxy, or closing the client.</p>
@@ -9037,6 +9110,22 @@ released by :meth:<code>release</code>, <code>close()</code> on their proxy, or 
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            max_frame_size
+
+
+  
+      property
+   (unienv_interface.remote.RemoteClient.max_frame_size)" href="#unienv_interface.remote.RemoteClient.max_frame_size">max_frame_size</a></code></td>
+            <td>
+                  <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Maximum frame size in bytes (including headers), for sizing requests and replies.</p>
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -9099,6 +9188,32 @@ entry (the reason); getting its proxy raises <code>TypeError</code>.</p>
 
 </div>
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.RemoteClient.max_frame_size" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">max_frame_size</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.RemoteClient.max_frame_size" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">max_frame_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Maximum frame size in bytes (including headers), for sizing requests and replies.</p>
+<p>The lesser of the configured client and server limits, or the local limit
+alone if an older server doesn't advertise its limit.</p>
+
+    </div>
+
+</div>
+
 
 
 
@@ -9141,7 +9256,9 @@ entry (the reason); getting its proxy raises <code>TypeError</code>.</p>
         <p>Connect to <code>tcp://host:port</code>, <code>unix:///path</code> or <code>ws://host:port</code>.</p>
 <p><code>compress</code> opts into lossy compression of server-to-client data, e.g.
 <code>{"image": "jpeg:90"}</code> JPEG-encodes uint8 image leaves (spaces whose
-<code>metadata["kind"] == "image"</code>) at quality 90.</p>
+<code>metadata["kind"] == "image"</code>) at quality 90. <code>max_frame_size</code> sets the
+local limit; inspect the connected client's :attr:<code>max_frame_size</code> for
+the effective limit after the handshake.</p>
 
 
     </div>
@@ -9731,7 +9848,14 @@ raises <code>TimeoutError</code> if no new result arrives in time.</p>
 
 
 <a href="#unienv_interface.remote.RemoteError" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">RemoteError</span><span class="p">(</span><span class="nb">type</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">message</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">remote_traceback</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">RemoteError</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">type</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">message</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">remote_traceback</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">batch_index</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">batch_results</span><span class="p">:</span> <span class="n"><span title="typing.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span> <span class="o">=</span> <span class="p">(),</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -9742,7 +9866,9 @@ raises <code>TimeoutError</code> if no new result arrives in time.</p>
 
         <p>An exception raised by the hosted object (or the server) while handling a call.</p>
 <p><code>type</code> is the remote exception's class name and <code>remote_traceback</code> its
-formatted traceback; exception objects themselves never cross the wire.</p>
+formatted traceback; exception objects themselves never cross the wire. On a
+failed batch, <code>batch_index</code> is the zero-based entry index and
+<code>batch_results</code> contains the results completed before it (empty on preflight rejection).</p>
 
 
 
@@ -14624,8 +14750,9 @@ order, whichever client sent them. Only the methods in <code>protocol.METHODS</c
 called. :meth:<code>register_factory</code> hosts an object that is built when a client first
 opens it and closed once no client uses it.</p>
 <p>Replies are sent from the worker, so a client that stops reading would stall every
-client of that worker: a connection whose send makes no progress for <code>send_timeout</code>
-seconds is closed (TCP and Unix sockets; <code>None</code> waits forever).</p>
+client of that worker. <code>send_timeout</code> bounds time without write progress on TCP,
+Unix and plain WebSocket sockets where supported (see :class:<code>Transport</code>). On
+expiry only that connection is closed. <code>None</code> or positive infinity disables it.</p>
 
 
 
@@ -14728,6 +14855,23 @@ seconds is closed (TCP and Unix sockets; <code>None</code> waits forever).</p>
       </thead>
       <tbody>
           <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            send_timeout
+
+
+  
+      property
+      writable
+   (unienv_interface.remote.RemoteServer.send_timeout)" href="#unienv_interface.remote.RemoteServer.send_timeout">send_timeout</a></code></td>
+            <td>
+                  <code><span title="typing.Optional">Optional</span>[<span title="float">float</span>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Write-idle timeout for new connections; <code>None</code> disables it.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
             <td><code><a class="autorefs autorefs-internal" title="            resources
 
 
@@ -14756,6 +14900,31 @@ seconds is closed (TCP and Unix sockets; <code>None</code> waits forever).</p>
 
 
 
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.RemoteServer.send_timeout" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">send_timeout</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+      <small class="doc doc-label doc-label-writable"><code>writable</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.RemoteServer.send_timeout" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Write-idle timeout for new connections; <code>None</code> disables it.</p>
+
+    </div>
+
+</div>
 
 <div class="doc doc-object doc-attribute">
 
@@ -15134,15 +15303,15 @@ server does not publish their remote calls a second time.</p>
 
 
   
-      class-attribute
-      instance-attribute
+      property
+      writable
    (unienv_interface.remote.MemoryTransport.send_timeout)" href="#unienv_interface.remote.MemoryTransport.send_timeout">send_timeout</a></code></td>
             <td>
                   <code><span title="typing.Optional">Optional</span>[<span title="float">float</span>]</code>
             </td>
             <td>
               <div class="doc-md-description">
-                
+                <p>Seconds without write progress before <code>send</code> closes the connection and raises</p>
               </div>
             </td>
           </tr>
@@ -15197,15 +15366,19 @@ server does not publish their remote calls a second time.</p>
 
 
   <span class="doc doc-labels">
-      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
-      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+      <small class="doc doc-label doc-label-writable"><code>writable</code></small>
   </span>
 
 <a href="#unienv_interface.remote.MemoryTransport.send_timeout" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
+
+        <p>Seconds without write progress before <code>send</code> closes the connection and raises
+<code>TimeoutError</code>. <code>None</code> or positive infinity disables the timeout. Supported on
+plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>poll</code> (Linux, macOS).</p>
 
     </div>
 
@@ -15356,6 +15529,14 @@ server does not publish their remote calls a second time.</p>
       </thead>
       <tbody>
             <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            send_timeout (unienv_interface.remote.StreamTransport.send_timeout)" href="#unienv_interface.remote.StreamTransport.send_timeout">send_timeout</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
               <td><code><a class="autorefs autorefs-internal" title="            send (unienv_interface.remote.StreamTransport.send)" href="#unienv_interface.remote.StreamTransport.send">send</a></code></td>
               <td>
                 <div class="doc-md-description">
@@ -15412,23 +15593,6 @@ server does not publish their remote calls a second time.</p>
               </div>
             </td>
           </tr>
-          <tr class="doc-section-item">
-            <td><code><a class="autorefs autorefs-internal" title="            send_timeout
-
-
-  
-      class-attribute
-      instance-attribute
-   (unienv_interface.remote.StreamTransport.send_timeout)" href="#unienv_interface.remote.StreamTransport.send_timeout">send_timeout</a></code></td>
-            <td>
-                  <code><span title="typing.Optional">Optional</span>[<span title="float">float</span>]</code>
-            </td>
-            <td>
-              <div class="doc-md-description">
-                
-              </div>
-            </td>
-          </tr>
       </tbody>
     </table>
 
@@ -15471,31 +15635,26 @@ server does not publish their remote calls a second time.</p>
 
 </div>
 
-<div class="doc doc-object doc-attribute">
 
+
+
+<div class="doc doc-object doc-function">
 
 
 <h3 id="unienv_interface.remote.StreamTransport.send_timeout" class="doc doc-heading">
-<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">send_timeout</span>
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">send_timeout</span>
 
-
-  <span class="doc doc-labels">
-      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
-      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
-  </span>
 
 <a href="#unienv_interface.remote.StreamTransport.send_timeout" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">send_timeout</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
 
+
     </div>
 
 </div>
-
-
-
 
 <div class="doc doc-object doc-function">
 
@@ -15663,15 +15822,15 @@ server does not publish their remote calls a second time.</p>
 
 
   
-      class-attribute
-      instance-attribute
+      property
+      writable
    (unienv_interface.remote.Transport.send_timeout)" href="#unienv_interface.remote.Transport.send_timeout">send_timeout</a></code></td>
             <td>
                   <code><span title="typing.Optional">Optional</span>[<span title="float">float</span>]</code>
             </td>
             <td>
               <div class="doc-md-description">
-                
+                <p>Seconds without write progress before <code>send</code> closes the connection and raises</p>
               </div>
             </td>
           </tr>
@@ -15726,15 +15885,19 @@ server does not publish their remote calls a second time.</p>
 
 
   <span class="doc doc-labels">
-      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
-      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+      <small class="doc doc-label doc-label-writable"><code>writable</code></small>
   </span>
 
 <a href="#unienv_interface.remote.Transport.send_timeout" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
+
+        <p>Seconds without write progress before <code>send</code> closes the connection and raises
+<code>TimeoutError</code>. <code>None</code> or positive infinity disables the timeout. Supported on
+plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>poll</code> (Linux, macOS).</p>
 
     </div>
 
@@ -15862,6 +16025,14 @@ server does not publish their remote calls a second time.</p>
       </thead>
       <tbody>
             <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            send_timeout (unienv_interface.remote.WebSocketTransport.send_timeout)" href="#unienv_interface.remote.WebSocketTransport.send_timeout">send_timeout</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
               <td><code><a class="autorefs autorefs-internal" title="            send (unienv_interface.remote.WebSocketTransport.send)" href="#unienv_interface.remote.WebSocketTransport.send">send</a></code></td>
               <td>
                 <div class="doc-md-description">
@@ -15918,23 +16089,6 @@ server does not publish their remote calls a second time.</p>
               </div>
             </td>
           </tr>
-          <tr class="doc-section-item">
-            <td><code><a class="autorefs autorefs-internal" title="            send_timeout
-
-
-  
-      class-attribute
-      instance-attribute
-   (unienv_interface.remote.WebSocketTransport.send_timeout)" href="#unienv_interface.remote.WebSocketTransport.send_timeout">send_timeout</a></code></td>
-            <td>
-                  <code><span title="typing.Optional">Optional</span>[<span title="float">float</span>]</code>
-            </td>
-            <td>
-              <div class="doc-md-description">
-                
-              </div>
-            </td>
-          </tr>
       </tbody>
     </table>
 
@@ -15977,31 +16131,26 @@ server does not publish their remote calls a second time.</p>
 
 </div>
 
-<div class="doc doc-object doc-attribute">
 
+
+
+<div class="doc doc-object doc-function">
 
 
 <h3 id="unienv_interface.remote.WebSocketTransport.send_timeout" class="doc doc-heading">
-<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">send_timeout</span>
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">send_timeout</span>
 
-
-  <span class="doc doc-labels">
-      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
-      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
-  </span>
 
 <a href="#unienv_interface.remote.WebSocketTransport.send_timeout" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">send_timeout</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
 
+
     </div>
 
 </div>
-
-
-
 
 <div class="doc doc-object doc-function">
 

@@ -2165,6 +2165,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.client.RemoteClient.max_frame_size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;max_frame_size
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.client.RemoteClient.connect" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6780,6 +6791,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.client.RemoteClient.max_frame_size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;max_frame_size
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.client.RemoteClient.connect" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7388,7 +7410,9 @@ raises <code>TimeoutError</code> if no new result arrives in time.</p>
 is re-raised as :class:<code>RemoteError</code>; a lost connection raises
 <code>ConnectionError</code>, in which case a call that was in flight may or may not
 have run on the server. <code>timeout</code> (seconds, <code>None</code> = wait forever) bounds
-each call; a timed-out call keeps running on the server.</p>
+each call (or the wait for the next entry reply in a batch). A timed-out
+call may keep running. On a batch timeout or interruption the client asks
+the server to skip later entries without closing this connection.</p>
 <p>Objects the server hosts through <code>register_factory</code> are opened (built on the
 server if needed) the first time this client gets their proxy or calls them, and
 released by :meth:<code>release</code>, <code>close()</code> on their proxy, or closing the client.</p>
@@ -7553,6 +7577,22 @@ released by :meth:<code>release</code>, <code>close()</code> on their proxy, or 
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            max_frame_size
+
+
+  
+      property
+   (unienv_interface.remote.client.RemoteClient.max_frame_size)" href="#unienv_interface.remote.client.RemoteClient.max_frame_size">max_frame_size</a></code></td>
+            <td>
+                  <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Maximum frame size in bytes (including headers), for sizing requests and replies.</p>
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -7615,6 +7655,32 @@ entry (the reason); getting its proxy raises <code>TypeError</code>.</p>
 
 </div>
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.client.RemoteClient.max_frame_size" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">max_frame_size</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.client.RemoteClient.max_frame_size" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">max_frame_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Maximum frame size in bytes (including headers), for sizing requests and replies.</p>
+<p>The lesser of the configured client and server limits, or the local limit
+alone if an older server doesn't advertise its limit.</p>
+
+    </div>
+
+</div>
+
 
 
 
@@ -7657,7 +7723,9 @@ entry (the reason); getting its proxy raises <code>TypeError</code>.</p>
         <p>Connect to <code>tcp://host:port</code>, <code>unix:///path</code> or <code>ws://host:port</code>.</p>
 <p><code>compress</code> opts into lossy compression of server-to-client data, e.g.
 <code>{"image": "jpeg:90"}</code> JPEG-encodes uint8 image leaves (spaces whose
-<code>metadata["kind"] == "image"</code>) at quality 90.</p>
+<code>metadata["kind"] == "image"</code>) at quality 90. <code>max_frame_size</code> sets the
+local limit; inspect the connected client's :attr:<code>max_frame_size</code> for
+the effective limit after the handshake.</p>
 
 
     </div>
