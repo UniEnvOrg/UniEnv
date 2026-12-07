@@ -393,6 +393,9 @@ def test_batch_snapshots_large_live_values_before_later_calls():
             first, second = client._batch(calls)
             assert first[0]['image'].dtype == second[0]['image'].dtype == np.uint8
             assert np.all(first[0]['image'] == 1) and np.all(second[0]['image'] == 2)
+            # The client can receive the last result before the worker cleans up.
+            client.env('probe').render()  # fence the same worker
+            assert server._connections and not any(c.batch_limits for c in server._connections)
 
 
 def test_legacy_client_sees_no_batch_descriptors_or_permissions():
@@ -786,4 +789,5 @@ def test_cancel_keeps_the_timed_out_entry_even_if_it_is_queued(monkeypatch):
             client.timeout = 2
             client.env('probe').render()
             assert host.count == 2  # original call plus the late entry, no suffix
+            assert server._connections and not any(c.batch_limits for c in server._connections)
             assert client._request('', 'batch_cancel', cancels[0], {}) is None  # completed: no-op
