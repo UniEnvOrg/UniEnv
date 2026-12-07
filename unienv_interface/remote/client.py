@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import count
+from queue import Empty, SimpleQueue
 from threading import Condition, Lock, RLock, Thread, current_thread
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
@@ -10,7 +11,7 @@ from unienv_interface.backends.numpy import NumpyComputeBackend
 
 from . import wire
 from .errors import RemoteError
-from .protocol import BATCH_VERSION, ERROR, EVENT, PROTOCOL_VERSION
+from .protocol import BATCH_END, BATCH_VERSION, ELAPSED_TIME_ERROR, ERROR, EVENT, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION
 from .transport import Transport, connect
 
 if TYPE_CHECKING:
@@ -46,6 +47,11 @@ class _Pending:
         self.message: Any = None
         self.buffers: List[Any] = []
         self.error: Optional[BaseException] = None
+
+
+class _PendingBatch:
+    def __init__(self) -> None:
+        self.replies: SimpleQueue = SimpleQueue()
 
 
 class SubscriptionEvent(NamedTuple):
@@ -128,7 +134,8 @@ class RemoteClient:
     is re-raised as :class:`RemoteError`; a lost connection raises
     ``ConnectionError``, in which case a call that was in flight may or may not
     have run on the server. ``timeout`` (seconds, ``None`` = wait forever) bounds
-    each call; a timed-out call keeps running on the server.
+    each call (or the wait for the next entry reply in a batch); a timed-out
+    call may keep running on the server.
 
     Objects the server hosts through ``register_factory`` are opened (built on the
     server if needed) the first time this client gets their proxy or calls them, and
@@ -147,7 +154,7 @@ class RemoteClient:
         self._max_frame_size = transport.max_frame_size
         self.closed = False
         self._ids = count(1)
-        self._pending: Dict[int, _Pending] = {}
+        self._pending: Dict[int, Union[_Pending, _PendingBatch]] = {}
         self._subscriptions: Dict[str, List[Subscription]] = {}
         self._proxies: Dict[str, Any] = {}
         self._lock = Lock()
@@ -218,8 +225,13 @@ class RemoteClient:
                     for subscription in self._subscriptions.get(message[0], ()):
                         subscription._push(message[2], buffers)
                     continue
-                pending = self._pending.pop(message[0], None)
-                if pending is not None:
+                with self._lock:
+                    pending = self._pending.get(message[0])
+                    if not isinstance(pending, _PendingBatch) or message[1] != OK:
+                        self._pending.pop(message[0], None)
+                if isinstance(pending, _PendingBatch):
+                    pending.replies.put((message, buffers))
+                elif pending is not None:
                     pending.message, pending.buffers = message, buffers
                     pending.lock.release()
         except wire.WireError as exc:
@@ -235,70 +247,132 @@ class RemoteClient:
             pending, self._pending = self._pending, {}
             subscriptions = [s for group in self._subscriptions.values() for s in group]
         for item in pending.values():
-            item.error = error
-            item.lock.release()
+            if isinstance(item, _PendingBatch):
+                item.replies.put(error)
+            else:
+                item.error = error
+                item.lock.release()
         for subscription in subscriptions:
             subscription._fail(error)
         self.transport.close()
 
-    def _request(self, target: str, method: str, args: List[Any], kwargs: Dict[str, Any],
-                 timeout: Union[float, None, str] = "default", lenient_spaces: bool = False) -> Any:
-        request_id = next(self._ids)
-        parts, size = wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size)
-        pending = _Pending()
+    def _send_request(self, request_id: int, pending: Union[_Pending, _PendingBatch],
+                      frame: Tuple[List[Any], int]) -> None:
         with self._lock:
             if self.closed:
                 raise ConnectionError(str(self._error))
             self._pending[request_id] = pending
         try:
-            self.transport.send(parts, size)
+            self.transport.send(*frame)
         except TimeoutError:
             self._shutdown(ConnectionError(_LOST))
             raise
         except (ConnectionError, OSError):
             self._shutdown(ConnectionError(_LOST))
+
+    def _request_frame(self, request_id: int, target: str, method: str, args: List[Any], kwargs: Dict[str, Any]):
+        return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size)
+
+    @staticmethod
+    def _response_timeout(target: str, method: str, timeout: Optional[float]) -> TimeoutError:
+        return TimeoutError(f"{target or 'server'}.{method} did not answer within {timeout} s "
+                            "(the call may still run on the server)")
+
+    def _request(self, target: str, method: str, args: List[Any], kwargs: Dict[str, Any],
+                 timeout: Union[float, None, str] = "default", lenient_spaces: bool = False) -> Any:
+        if target == "" and method == "batch":
+            return self._request_batch(args[0])
+        request_id = next(self._ids)
+        frame = self._request_frame(request_id, target, method, args, kwargs)
+        pending = _Pending()
+        self._send_request(request_id, pending, frame)
         timeout = self.timeout if timeout == "default" else timeout
         if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
-            self._pending.pop(request_id, None)
-            raise TimeoutError(f"{target or 'server'}.{method} did not answer within {timeout} s "
-                               "(the call may still run on the server)")
+            with self._lock:
+                self._pending.pop(request_id, None)
+            raise self._response_timeout(target, method, timeout)
         if pending.error is not None:
             raise ConnectionError(str(pending.error))
-        message = pending.message
+        return self._decode_response(pending.message, pending.buffers, lenient_spaces)
+
+    def _decode_response(self, message: List[Any], buffers: List[Any], lenient_spaces: bool = False) -> Any:
         if message[1] == ERROR:
             error = message[2]
             if type(error) is not list or len(error) != 3 or not all(type(e) is str for e in error):
                 raise ConnectionError("Malformed error response")
             raise RemoteError(*error)
-        result = wire.restore(message[2:], pending.buffers, self.backend, self.device, lenient_spaces=lenient_spaces)
+        result = wire.restore(message[2:], buffers, self.backend, self.device, lenient_spaces=lenient_spaces)
         if len(result) > 1:
             self._apply_updates(result[1])
         return result[0]
 
-    def _batch(self, calls: Sequence[Tuple[str, str, List[Any], Dict[str, Any]]]) -> List[Any]:
-        """Issue same-group calls once; on an old peer issue those calls individually."""
-        results = []
+    def _batch(self, calls: Sequence[Tuple]) -> List[Any]:
+        """Issue ordered same-group calls; an optional fifth field marks elapsed-time checks."""
         if not calls:
-            return results
+            return []
         if not self._supports_batch:
-            for index, (target, method, args, kwargs) in enumerate(calls):
-                try:
-                    results.append(self._request(target, method, args, kwargs))
-                except RemoteError as exc:
-                    exc.batch_index, exc.batch_results = index, tuple(results)
-                    raise
-            return results
-        entries, error = self._request("", "batch", [[list(call) for call in calls]], {})
-        for entry in entries:
-            results.append(entry[0])
-            if len(entry) > 1:
-                self._apply_updates(entry[1])
-        if error is not None:
-            index, *fields = error
-            raise RemoteError(*fields, batch_index=index, batch_results=results)
-        if len(results) != len(calls):
-            raise ConnectionError("Incomplete batch response")
+            return self._batch_individually(calls)
+        return self._request("", "batch", [[list(call) for call in calls]], {})
+
+    def _batch_individually(self, calls: Sequence) -> List[Any]:
+        results = []
+        for index, (target, method, args, kwargs, *tick) in enumerate(calls):
+            try:
+                value = self._request(target, method, args, kwargs)
+                if tick and value is None:
+                    raise AssertionError(ELAPSED_TIME_ERROR)
+                results.append(value)
+            except RemoteError as exc:
+                exc.batch_index, exc.batch_results = index, tuple(results)
+                raise
         return results
+
+    def _request_batch(self, calls: Sequence) -> List[Any]:
+        request_id = next(self._ids)
+        try:
+            frame = self._request_frame(request_id, "", "batch", [calls], {})
+        except (TypeError, ValueError):
+            # Nothing has been sent. A request can be too large/deep when combined
+            # even though the calls work individually. Never fall back after send.
+            return self._batch_individually(calls)
+        if len(frame[0]) - 2 > wire.MAX_BUFFERS:
+            return self._batch_individually(calls)
+        pending = _PendingBatch()
+        results = []
+        try:
+            self._send_request(request_id, pending, frame)
+            for index, (target, method, *_) in enumerate(calls):
+                timeout = self.timeout
+                try:
+                    reply = pending.replies.get(timeout=timeout)
+                except Empty:
+                    error = self._response_timeout(target, method, timeout)
+                    error.batch_index = index
+                    raise error from None
+                if isinstance(reply, BaseException):
+                    raise ConnectionError(str(reply))
+                message, buffers = reply
+                if message[1] == BATCH_END:
+                    failure = message[2]
+                    if (type(failure) is not list or len(failure) not in (2, 4)
+                            or type(failure[0]) is not int or not index <= failure[0] < len(calls)
+                            or not all(type(x) is str for x in failure[1:]) or buffers):
+                        raise ConnectionError("Malformed batch status")
+                    failed, *fields = failure
+                    if fields == [MISSING_ELAPSED_TIME] and failed == index:
+                        raise AssertionError(ELAPSED_TIME_ERROR)
+                    if len(fields) != 3:
+                        raise ConnectionError("Malformed batch error response")
+                    raise RemoteError(*fields, batch_index=failed, batch_results=results)
+                if message[1] not in (OK, ERROR):
+                    raise ConnectionError("Malformed batch reply")
+                results.append(self._decode_response(message, buffers))
+            # N successful entry frames already establish success; no additional
+            # response deadline for the trailing success status.
+            return results
+        finally:
+            with self._lock:
+                self._pending.pop(request_id, None)
 
     def _apply_updates(self, updates: Dict[str, Any]) -> None:
         with self._lock:

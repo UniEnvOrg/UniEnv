@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from time import sleep
 
 import numpy as np
 import pytest
@@ -115,7 +116,8 @@ def _remote_root(monkeypatch, *, batching=False, old_peer=False, asynchronous=Fa
         server.register('sim/world', world)
         server.register('sim/node', node)
         with connect(server, transport) as client:
-            env = WorldEnv(client.world('sim/world'), client.node('sim/node'), remote_batching=batching)
+            options = {} if batching is None else {'remote_batching': batching}
+            env = WorldEnv(client.world('sim/world'), client.node('sim/node'), **options)
             requests = _requests(client, monkeypatch)
             env.reset()
             assert all(method != 'batch' for _, method, _ in requests)
@@ -136,7 +138,7 @@ def test_wholly_remote_step_trace_dtypes_and_count(monkeypatch, transport):
     if transport == 'websocket':
         pytest.importorskip('websockets')
     legacy, trace, calls = _remote_root(monkeypatch, transport=transport)
-    fused, fused_trace, fused_calls = _remote_root(monkeypatch, batching=True, transport=transport)
+    fused, fused_trace, fused_calls = _remote_root(monkeypatch, batching=None, transport=transport)
     _same_results(legacy, fused)
     assert trace == fused_trace
     assert trace[:7] == [('action', 'float32', [[.25], [.5]]), ('pre', 20, .02), ('pre', 0, .02),
@@ -241,6 +243,7 @@ def test_error_position_prefix_and_no_later_calls(index):
             exc = error.value
             assert (exc.type, exc.message, exc.batch_index) == ('ValueError', 'step failed on purpose', index)
             assert 'Traceback' in exc.remote_traceback
+            assert str(exc).startswith('ValueError: step failed on purpose\n')
             assert len(exc.batch_results) == host.count == index
             for i, result in enumerate(exc.batch_results, 1):
                 np.testing.assert_array_equal(result[0], np.full(2, i, np.float32))
@@ -261,43 +264,115 @@ def test_batch_preflight_checks_all_groups_allowlist_and_lease():
                 assert first.count == second.count == 0
 
 
-def test_batch_applies_earlier_space_updates_on_error():
+def test_batch_applies_earlier_space_updates_on_error(monkeypatch):
     with RemoteServer() as server:
         server.register('probe', ProbeEnv())
         with server.connect() as client:
             env = client.env('probe')
+            updates = []
+            apply = client._apply_updates
+
+            def track(update):
+                updates.append(update)
+                apply(update)
+
+            monkeypatch.setattr(client, '_apply_updates', track)
             with pytest.raises(RemoteError) as error:
-                client._batch([('probe', 'reset', [], {'size': 4}), _step(action='fail')])
+                client._batch([('probe', 'reset', [], {'size': 4}), ('probe', 'render', [], {}),
+                               _step(action='fail')])
             assert env.observation_space.shape == (4,)
             assert error.value.batch_results[0][1].shape == (4,)
+            assert len(updates) == 1 and 'probe' in updates[0]
 
 
-def test_batch_timeout_is_one_wait_and_never_replays():
-    host = ProbeEnv()
+def test_timeout_names_the_pending_entry_and_does_not_replay():
+    class Delayed(ProbeEnv):
+        def step(self, action):
+            if action == 'slow':
+                sleep(.10)
+            return super().step(action)
+
+    host = Delayed()
     with RemoteServer() as server:
         server.register('probe', host)
         with server.connect() as client:
             client.timeout = .05
-            try:
-                with pytest.raises(TimeoutError, match='server.batch'):
-                    client._batch([_step(action='block'), _step()])
-                assert host.entered.wait(1)
-            finally:
-                host.release.set()
-            client.timeout = 2
-            client.env('probe').render()  # same worker: drains the earlier batch first
-            assert host.count == 2
+            with pytest.raises(TimeoutError) as single:
+                client.env('probe').step('slow')
+            # Drain the timed-out call, then test a slow *second* batch entry.
+            client.timeout = None
+            client.env('probe').render()
+            client.timeout = .05
+            with pytest.raises(TimeoutError) as batch:
+                client._batch([_step(), _step(action='slow')])
+            assert str(batch.value) == str(single.value)
+            assert batch.value.batch_index == 1
+            client.timeout = None
+            client.env('probe').render()
+            assert host.count == 3
 
 
-def test_oversize_batch_reply_errors_before_running_another_entry():
+def test_slow_control_step_gets_a_fresh_timeout_for_each_entry(monkeypatch):
+    class SlowWorld(_TraceWorld):
+        def step(self):
+            sleep(.15)
+            return super().step()
+
+    def run(batching):
+        world = SlowWorld()
+        node = _TraceNode(world)
+        with RemoteServer() as server:
+            server.register('world', world)
+            server.register('node', node)
+            with server.connect(timeout=.4) as client:
+                env = WorldEnv(client.world('world'), client.node('node'), remote_batching=batching)
+                calls = _requests(client, monkeypatch)
+                value = env.step(np.ones((2, 1), np.float32))
+                assert world.steps == 4
+                assert len(calls) == (1 if batching else 18)
+                return value, world.trace
+
+    single, trace = run(False)
+    batch, batch_trace = run(True)
+    _same_results(single, batch)
+    assert trace == batch_trace
+
+
+def test_two_32kb_step_results_fit_individual_40kb_frames(monkeypatch):
+    class LargerNode(_TraceNode):
+        def get_observation(self):
+            return np.full(8000, self.world.steps, np.float32)
+
+        def get_info(self):
+            return {'large': np.full(8000, -self.world.steps, np.float32)}
+
+    def run(batching):
+        world = _TraceWorld()
+        with RemoteServer() as server:
+            server.register('world', world)
+            server.register('node', LargerNode(world))
+            with connect(server, 'tcp', max_frame_size=40000) as client:
+                env = WorldEnv(client.world('world'), client.node('node'), remote_batching=batching)
+                calls = _requests(client, monkeypatch)
+                result = env.step(np.ones((2, 1), np.float32))
+                assert len(calls) == (1 if batching else 18)
+                assert result[0].nbytes == result[4]['large'].nbytes == 32000
+                return result
+
+    _same_results(run(False), run(True))
+
+
+def test_oversize_single_entry_errors_before_running_the_suffix():
     host = ProbeEnv(size=1800)
     with RemoteServer(max_frame_size=12000) as server:
         server.register('probe', host)
         with server.connect() as client:
-            with pytest.raises(RemoteError, match='Batch reply exceeds the frame limit at entry 1'):
-                client._batch([_step()] * 3)
-            assert host.count == 2
-            assert client.env('probe').step(None)[0].shape == (1800,)
+            before, after = client._batch([_step(), _step()])
+            assert before[0].nbytes + after[0].nbytes > 12000
+            with pytest.raises(RemoteError, match='Frame .* exceeds') as error:
+                client._batch([_step(), ('probe', 'reset', [], {'size': 4000}), _step()])
+            assert error.value.batch_index == 1 and len(error.value.batch_results) == 1
+            assert host.count == 3
 
 
 def test_batch_snapshots_large_live_values_before_later_calls():
@@ -360,3 +435,144 @@ def test_same_group_worker_does_not_interleave_another_request(monkeypatch):
             batch.result(timeout=2)
             single.result(timeout=2)
             assert trace == ['block', 'inside', 'other']
+
+
+def test_host_error_has_identical_traceback_and_text_in_a_batch():
+    with RemoteServer() as server:
+        server.register('probe', ProbeEnv())
+        with server.connect() as client:
+            with pytest.raises(RemoteError) as single:
+                client.env('probe').step('fail')
+            with pytest.raises(RemoteError) as batch:
+                client._batch([_step(), _step(action='fail')])
+            assert str(batch.value) == str(single.value)
+            assert batch.value.batch_index == 1 and single.value.batch_index is None
+
+
+def test_disconnect_stops_the_batch_at_the_inflight_entry(monkeypatch):
+    from unienv_interface.remote.server import _Connection
+
+    host, disconnected = ProbeEnv(), Event()
+    close = _Connection.close
+
+    def observed(connection):
+        close(connection)
+        disconnected.set()
+
+    monkeypatch.setattr(_Connection, 'close', observed)
+    with RemoteServer() as server:
+        server.register('probe', host)
+        with server.connect() as client, ThreadPoolExecutor() as pool:
+            future = pool.submit(client._batch, [_step(action='block'), _step(), _step()])
+            try:
+                assert host.entered.wait(2)
+                client.close()
+                assert disconnected.wait(2)
+            finally:
+                host.release.set()
+            with pytest.raises(ConnectionError):
+                future.result(timeout=2)
+        with server.connect() as verifier:
+            verifier.env('probe').render()
+            assert host.count == 1
+
+
+def test_missing_elapsed_time_stops_before_next_tick_and_hooks(monkeypatch):
+    class BadWorld(_TraceWorld):
+        def step(self):
+            dt = super().step()
+            return None if self.steps == 3 else dt
+
+    def run(batching):
+        world = BadWorld()
+        with RemoteServer() as server:
+            server.register('world', world)
+            server.register('node', _TraceNode(world))
+            with server.connect() as client:
+                env = WorldEnv(client.world('world'), client.node('node'), remote_batching=batching)
+                requests = _requests(client, monkeypatch)
+                with pytest.raises(AssertionError, match=r'World.step\(\) must return the elapsed time, not None.'):
+                    env.step(np.ones((2, 1), np.float32))
+                assert world.steps == 3
+                assert world.trace[-1] == ('tick', 3)
+                if batching:
+                    assert [method for _, method, _ in requests] == ['batch']
+                return world.trace
+
+    assert run(True) == run(False)
+
+
+def test_failed_pending_call_does_not_advance_the_next_local_counter(monkeypatch):
+    for batching in (False, True):
+        world = _TraceWorld()
+        world.fail = 1
+        with RemoteServer() as server:
+            server.register('world', world)
+            for name, ratio in [('a', 1), ('b', 2)]:
+                server.register(name, _HookNode(world, world.trace, name, ratio))
+            with server.connect() as client:
+                env = WorldEnv(client.world('world'), [client.node('a'), client.node('b')], remote_batching=batching)
+                requests = _requests(client, monkeypatch)
+                with pytest.raises(RemoteError, match='tick failed'):
+                    env.step(None)
+                assert env.node._update_substeps == 1
+                if batching:
+                    assert [method for _, method, _ in requests] == ['batch']
+
+
+def test_elapsed_results_are_saved_in_tick_order():
+    class NonAssociativeWorld(_TraceWorld):
+        def step(self):
+            dt = super().step()
+            dt[:] = 2**24 if self.steps == 1 else 1
+            return dt
+
+    for batching in (False, True):
+        world = NonAssociativeWorld()
+        with RemoteServer() as server:
+            server.register('world', world)
+            server.register('node', _TraceNode(world))
+            with server.connect() as client:
+                env = WorldEnv(client.world('world'), client.node('node'), remote_batching=batching)
+                info = env.step(np.ones((2, 1), np.float32))[-1]
+                np.testing.assert_array_equal(info['control_step_elapsed_time'], np.full(2, 2**24, np.float32))
+
+
+def test_composer_splits_two_workers_on_one_connection(monkeypatch):
+    traces = []
+    for batching in (False, True):
+        physical, node_world = _TraceWorld(), _TraceWorld()
+        node_world.trace = physical.trace
+        with RemoteServer() as server:
+            server.register('physical', physical)
+            server.register('other', node_world)
+            server.register('node', _TraceNode(node_world))
+            with server.connect() as client:
+                env = WorldEnv(client.world('physical'), client.node('node'), remote_batching=batching)
+                requests = _requests(client, monkeypatch)
+                value = env.step(np.ones((2, 1), np.float32))
+                traces.append((physical.trace, value))
+                assert len(requests) == (5 if batching else 18)
+                if batching:
+                    assert all(method == 'batch' and len({call[0] for call in args[0]}) == 1
+                               for _, method, args in requests)
+    assert traces[0][0] == traces[1][0]
+    _same_results(traces[0][1], traces[1][1])
+
+
+def test_aggregate_request_too_large_falls_back_before_sending(monkeypatch):
+    host, seen = ProbeEnv(), []
+    with RemoteServer(max_frame_size=40000) as server:
+        server.register('probe', host)
+        original = server._dispatch
+
+        def dispatch(connection, message, buffers):
+            seen.append(message[2])
+            original(connection, message, buffers)
+
+        monkeypatch.setattr(server, '_dispatch', dispatch)
+        with server.connect() as client:
+            action = np.zeros(8000, np.float32)
+            results = client._batch([_step(action=action), _step(action=action)])
+            assert [result[1] for result in results] == [1., 2.]
+            assert seen == ['hello', 'step', 'step']

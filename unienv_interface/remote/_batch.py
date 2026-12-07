@@ -43,8 +43,12 @@ class _BatchStepCalls(_StepCalls):
             super().call(target, method, *args, _save=save, **kwargs)
             return
         try:
-            results = client._batch([(target.remote_name, method, list(args), kwargs)
-                                     for target, method, args, kwargs, _ in pending])
+            results = client._batch([
+                (target.remote_name, method, list(args), kwargs, True)
+                if type(target) is RemoteWorld and method == "step"
+                else (target.remote_name, method, list(args), kwargs)
+                for target, method, args, kwargs, _ in pending
+            ])
         except RemoteError as exc:
             self._save_results(pending, exc.batch_results)
             raise

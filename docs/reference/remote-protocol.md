@@ -107,20 +107,22 @@ opaque integer `group` in the hosted resource descriptors (and later factory
 shared workers within a server; clients batch only on the same connection.
 
 `[id, "", "batch", [calls], {}]` contains 1–1024 calls of the form
-`[target, method, args, kwargs]`. All targets must share one group and be
+`[target, method, args, kwargs]`. A `World.step` entry may append `true` to
+require a non-null elapsed time. All targets must share one group and be
 accessible to the connection. Each method must already be advertised on its
 target; no protocol methods are allowed inside a batch. The server validates
-the calls before executing them in order as one job and stops at the first error.
-It uses each target's backend/device for request arguments and the same result
-compression, space updates and event behavior as an individual call.
+the calls before executing them in order as one job and stops at the first
+error or when it detects a closed connection between entries.
 
-The reply is `[id, 0, [entries, error]]`: each completed entry is `[value]` or
-`[value, updates]`; `error` is `null` on success or
-`[index, exception type name, message, formatted traceback]` at a failure.
-Indices are zero-based. Validation errors do not run a prefix; execution errors
-can leave a completed prefix. Framing errors and oversized replies follow the
-normal frame limits; an oversized reply is reported as an error and isn't split.
-A batch is not a transaction and a timeout doesn't cancel its calls.
+Completed calls stream their normal success frames (`[id, 0, value, ...]`),
+in order, with the batch request ID. Each has the ordinary frame budget,
+compression, space updates and event behavior. The terminal status is
+`[id, 3, null]` on success or `[id, 3, [index, type, message, traceback]]`
+on failure. A marked tick returning null ends with
+`[id, 3, [index, "missing_elapsed_time"]]`. Indices are zero-based;
+validation errors run no prefix, and execution errors can leave a completed
+prefix. A client that has received all the entry results need not wait for the
+success status. A batch is not a transaction and a timeout doesn't cancel it.
 
 ## Compression
 

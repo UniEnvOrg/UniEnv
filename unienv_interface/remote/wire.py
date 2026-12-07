@@ -216,19 +216,6 @@ class _Encoder:
             raise TypeError(f"Cannot send a value of type {type(value).__module__}.{type(value).__qualname__}") from None
         return self.array(np.asarray(array))
 
-    def document(self, value: Any, depth: int = 0) -> bytes:
-        return _dumps(self.value(value, depth)).encode()
-
-    def frame(self, document: bytes, max_size: Optional[int]) -> Tuple[List[Any], int]:
-        sizes = self.sizes
-        header = _HEAD.pack(len(sizes), len(document))
-        if sizes:
-            header += struct.pack(f"<{len(sizes)}Q", *sizes)
-        total = len(header) + len(document) + sum(sizes)
-        if max_size is not None and total > max_size:
-            raise ValueError(f"Frame of {total} bytes exceeds the {max_size}-byte limit")
-        return [header, document, *self.buffers], total
-
 
 def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None) -> Tuple[List[Any], int]:
     """Encode ``value`` into frame parts ``[header, json, *buffers]`` and the frame size.
@@ -237,7 +224,15 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None) ->
     sent before those arrays change. Raises ``TypeError`` for unsupported values.
     """
     encoder = _Encoder(copy)
-    return encoder.frame(encoder.document(value), max_size)
+    document = _dumps(encoder.value(value, 0)).encode()
+    sizes = encoder.sizes
+    header = _HEAD.pack(len(sizes), len(document))
+    if sizes:
+        header += struct.pack(f"<{len(sizes)}Q", *sizes)
+    total = len(header) + len(document) + sum(sizes)
+    if max_size is not None and total > max_size:
+        raise ValueError(f"Frame of {total} bytes exceeds the {max_size}-byte limit")
+    return [header, document, *encoder.buffers], total
 
 
 def dumps(value: Any) -> bytes:

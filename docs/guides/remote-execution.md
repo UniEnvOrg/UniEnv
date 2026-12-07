@@ -198,7 +198,7 @@ and every child node as `<node name>/<child name>` (for example
 with `register`; objects that share a world always run on the same worker.
 Compose them with a local `WorldEnv`. This mode is useful if, for example, the
 physics world and an action node are remote but a task node lives on the client.
-By default each component method is a separate RPC:
+Step calls to eligible components are batched by default:
 
 ```python
 from unienv_interface.world import WorldEnv
@@ -209,26 +209,29 @@ world = client.world("robot/world")
 env = WorldEnv(world, client.node("robot/node"))   # the whole node tree
 env = WorldEnv(world, [client.node("robot/node/arm"), client.node("robot/node/camera")])
 # LocalTaskNode is defined in your application; its hooks still run here.
-env = WorldEnv(world, [client.node("robot/node/arm"), LocalTaskNode(world)], remote_batching=True)
+env = WorldEnv(world, [client.node("robot/node/arm"), LocalTaskNode(world)])
 ```
 
-`WorldEnv(..., remote_batching=True)` groups adjacent step calls on the same
+`WorldEnv` groups adjacent step calls on the same
 connection and server worker. Priority and tie order are unchanged: any local
 hook, different worker/connection, or value dependency ends the pending batch.
 For example, an asynchronous post-step hook needs the tick's actual elapsed
 time. A wholly remote world/root in components mode can fit in one batch; mixed
 steps may take several RPCs. Reset, reload and render are not batched. Older
-peers use the usual per-call path; the default `False` also keeps that path.
+peers and local-only environments use the usual per-call path. Set
+`remote_batching=False` to keep each remote call separate on a newer peer.
 
-The client's response timeout applies to each batch. Its calls run in order
-without another request on that worker interleaving, but are not transactional.
-On a host error the batch stops, and `RemoteError.batch_index` and
+The client's response timeout applies to the wait for each entry, not to the
+whole batch. Each result is a separate frame with the usual frame limit and
+send timeout. Calls run in order without another request on that worker
+interleaving. Use the opt-out if another client needs to interleave work on that
+worker (for example, between physics ticks), or if the composition depends on
+concurrent changes to spaces or client-side rejection of intermediate values.
+On a host error the batch stops; `RemoteError.batch_index` and
 `RemoteError.batch_results` give the failing entry and its completed prefix.
-Never retry a batch automatically after a timeout or lost reply; it can still
-run on the host. A reply over the frame limit is also an error, not an invitation
-to reissue the calls. Use the default per-call path for compositions that depend
-on inter-RPC timing, concurrent changes to spaces, or the client rejecting an
-intermediate result before the next call has run.
+If the server detects a disconnect, it does not start another entry, but it
+cannot undo or interrupt one already running. A response timeout does not
+cancel the batch: never retry an unacknowledged mutation automatically.
 
 `client.resources` lists every hosted resource with its descriptor (kind, callable
 methods, and links to its world, root node and children when those are hosted too;

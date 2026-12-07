@@ -9,7 +9,7 @@ class RemoteError(RuntimeError):
     ``type`` is the remote exception's class name and ``remote_traceback`` its
     formatted traceback; exception objects themselves never cross the wire. On a
     failed batch, ``batch_index`` is the zero-based entry index and
-    ``batch_results`` contains the results completed before it.
+    ``batch_results`` contains the results completed before it (empty on preflight rejection).
     """
 
     def __init__(self, type: str, message: str, remote_traceback: Optional[str] = None, *,
@@ -20,6 +20,4 @@ class RemoteError(RuntimeError):
 
     def __str__(self) -> str:
         text = super().__str__()
-        if self.batch_index is not None:
-            text = f"Batch entry {self.batch_index}: {text}"
         return f"{text}\n\nRemote traceback:\n{self.remote_traceback}" if self.remote_traceback else text
