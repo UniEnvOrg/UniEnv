@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.2/api/unienv_interface/world/funcnode/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.3/api/unienv_interface/world/funcnode/">
       
       
         <link rel="prev" href="../funcenv_composer/">
@@ -8960,7 +8960,7 @@ spaces purely from their configuration parameters.</p>
               <td><code><a class="autorefs autorefs-internal" title="            reload (unienv_interface.world.funcnode.FuncWorldNode.reload)" href="#unienv_interface.world.funcnode.FuncWorldNode.reload">reload</a></code></td>
               <td>
                 <div class="doc-md-description">
-                  <p>Reload the node. By default, this just calls <code>initial</code> with the same parameters.</p>
+                  <p>Reload the node and return its new state.</p>
                 </div>
               </td>
             </tr>
@@ -10301,8 +10301,19 @@ spaces purely from their configuration parameters.</p>
 
   
       module-attribute
-   (unienv_interface.world.funcworld.WorldStateT)" href="../funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
+   (unienv_interface.world.funcworld.WorldStateT)" href="../funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">node_state</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            NodeStateT
+
+
+  
+      module-attribute
+   (unienv_interface.world.funcnode.NodeStateT)" href="#unienv_interface.world.funcnode.NodeStateT">NodeStateT</a></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
 
 
   
@@ -10317,7 +10328,14 @@ spaces purely from their configuration parameters.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Reload the node. By default, this just calls <code>initial</code> with the same parameters.
+        <p>Reload the node and return its new state.</p>
+<p><code>mask</code> selects the environments to reload (None: all of them). For a
+masked reload the node also gets its current <code>node_state</code>, so it can keep
+the state of the other environments. The composers pass <code>node_state</code> and
+<code>mask</code> only for a masked reload, so an override that does not support one
+can leave them out of its signature.</p>
+<p>By default, a full reload calls <code>initial</code>, and a masked one calls <code>reset</code>
+on the selected environments (as the stateful <code>WorldNode.reload</code> default does).
 Simulation environments can override this to completely re-read assets and reload the node.</p>
 
 
@@ -11198,8 +11216,9 @@ nodes, stateful or adapted), the world state is threaded through the nodes in
 the composer's priority order, as <code>FuncWorldEnv</code> does.</p>
 <p>Name, spaces, timesteps, signal flags, render attributes and priority sets
 are read from the functional node, so spaces it finalizes in
-<code>after_reload</code> show through. A reload starts the node's state afresh; the
-states returned at the successive reload priorities are merged the way
+<code>after_reload</code> show through. A full reload starts the node's state afresh;
+a masked one passes the current state and the mask to <code>FuncWorldNode.reload</code>.
+The states returned at the successive reload priorities are merged the way
 <code>FuncWorldEnv</code> merges them.</p>
 
 

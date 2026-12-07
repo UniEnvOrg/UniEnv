@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.2/api/unienv_interface/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.3/api/unienv_interface/">
       
       
         <link rel="prev" href="../">
@@ -10290,6 +10290,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;reload_generation
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.FuncWorldBasedWorld.reload_mask" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;reload_mask
       
     </span>
   </a>
@@ -33296,12 +33307,18 @@ Note that the state input and output should be with the full batch size</p>
 
 
 <a href="#unienv_interface.FuncWorld.reload" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reload</span><span class="p">(</span><span class="n">state</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reload</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">state</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
 
 
   
       module-attribute
-   (unienv_interface.world.funcworld.WorldStateT)" href="world/funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
+   (unienv_interface.world.funcworld.WorldStateT)" href="world/funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
 
 
   
@@ -33312,13 +33329,17 @@ Note that the state input and output should be with the full batch size</p>
     <div class="doc doc-contents ">
 
         <p>Prepare the world for reloading. This is called BEFORE nodes add entities.</p>
+<p><code>mask</code> selects the environments to reload (None: all of them). The
+composers pass it only for a masked reload, so an override that does not
+support one can leave it out of its signature.</p>
 <p>Use this hook to:
 - Clear old scene data
 - Load asset definitions
 - Prepare for entities to be added by nodes</p>
 <p>DO NOT compile the scene here. Compilation happens in <code>after_reload()</code> after
 all nodes have had a chance to add their entities.</p>
-<p>By default, this just calls <code>initial</code> with the same parameters.
+<p>By default, a full reload calls <code>initial</code>, and a masked one calls <code>reset</code>
+on the selected environments (as the stateful <code>World.reload</code> default does).
 Simulation environments should override this to prepare for entity addition.</p>
 
 
@@ -33549,8 +33570,9 @@ nodes with <code>FuncWorldNodeBasedNode</code> to use them on this world; they r
 and write <code>world_state</code> in the order the composer calls them, which is the
 order <code>FuncWorldEnv</code> threads the world state through its nodes. Stateful
 nodes written for this world can use <code>world_state</code> directly.</p>
-<p>A functional world reloads every environment at once (<code>FuncWorld.reload</code>
-has no mask), so <code>reload</code> raises if given a mask.</p>
+<p>A masked <code>reload</code> is passed on to <code>FuncWorld.reload</code> with its mask, and
+the node adapters then reload only those environments, keeping the others'
+node state.</p>
 
 
 
@@ -33696,6 +33718,22 @@ has no mask), so <code>reload</code> raises if given a mask.</p>
       instance-attribute
    (unienv_interface.FuncWorldBasedWorld.reload_generation)" href="#unienv_interface.FuncWorldBasedWorld.reload_generation">reload_generation</a></code></td>
             <td>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            reload_mask
+
+
+  
+      instance-attribute
+   (unienv_interface.FuncWorldBasedWorld.reload_mask)" href="#unienv_interface.FuncWorldBasedWorld.reload_mask">reload_mask</a></code></td>
+            <td>
+                  <code><span title="typing.Optional">Optional</span>[<span title="unienv_interface.backends.BArrayType">BArrayType</span>]</code>
             </td>
             <td>
               <div class="doc-md-description">
@@ -33860,6 +33898,28 @@ has no mask), so <code>reload</code> raises if given a mask.</p>
 
 <a href="#unienv_interface.FuncWorldBasedWorld.reload_generation" class="headerlink" title="Permanent link">&para;</a></h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">reload_generation</span> <span class="o">=</span> <span class="mi">0</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.FuncWorldBasedWorld.reload_mask" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">reload_mask</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+<a href="#unienv_interface.FuncWorldBasedWorld.reload_mask" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">reload_mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -34296,7 +34356,7 @@ spaces purely from their configuration parameters.</p>
               <td><code><a class="autorefs autorefs-internal" title="            reload (unienv_interface.FuncWorldNode.reload)" href="#unienv_interface.FuncWorldNode.reload">reload</a></code></td>
               <td>
                 <div class="doc-md-description">
-                  <p>Reload the node. By default, this just calls <code>initial</code> with the same parameters.</p>
+                  <p>Reload the node and return its new state.</p>
                 </div>
               </td>
             </tr>
@@ -35637,8 +35697,19 @@ spaces purely from their configuration parameters.</p>
 
   
       module-attribute
-   (unienv_interface.world.funcworld.WorldStateT)" href="world/funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
+   (unienv_interface.world.funcworld.WorldStateT)" href="world/funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">node_state</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            NodeStateT
+
+
+  
+      module-attribute
+   (unienv_interface.world.funcnode.NodeStateT)" href="world/funcnode/#unienv_interface.world.funcnode.NodeStateT">NodeStateT</a></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
 
 
   
@@ -35653,7 +35724,14 @@ spaces purely from their configuration parameters.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Reload the node. By default, this just calls <code>initial</code> with the same parameters.
+        <p>Reload the node and return its new state.</p>
+<p><code>mask</code> selects the environments to reload (None: all of them). For a
+masked reload the node also gets its current <code>node_state</code>, so it can keep
+the state of the other environments. The composers pass <code>node_state</code> and
+<code>mask</code> only for a masked reload, so an override that does not support one
+can leave them out of its signature.</p>
+<p>By default, a full reload calls <code>initial</code>, and a masked one calls <code>reset</code>
+on the selected environments (as the stateful <code>WorldNode.reload</code> default does).
 Simulation environments can override this to completely re-read assets and reload the node.</p>
 
 
@@ -36534,8 +36612,9 @@ nodes, stateful or adapted), the world state is threaded through the nodes in
 the composer's priority order, as <code>FuncWorldEnv</code> does.</p>
 <p>Name, spaces, timesteps, signal flags, render attributes and priority sets
 are read from the functional node, so spaces it finalizes in
-<code>after_reload</code> show through. A reload starts the node's state afresh; the
-states returned at the successive reload priorities are merged the way
+<code>after_reload</code> show through. A full reload starts the node's state afresh;
+a masked one passes the current state and the mask to <code>FuncWorldNode.reload</code>.
+The states returned at the successive reload priorities are merged the way
 <code>FuncWorldEnv</code> merges them.</p>
 
 
@@ -40707,8 +40786,12 @@ world).</p>
 
   
       dataclass
-   (unienv_interface.world.funcenv_composer.WorldFuncEnvState)" href="world/funcenv_composer/#unienv_interface.world.funcenv_composer.WorldFuncEnvState">WorldFuncEnvState</a></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldFuncEnvState
+   (unienv_interface.world.funcenv_composer.WorldFuncEnvState)" href="world/funcenv_composer/#unienv_interface.world.funcenv_composer.WorldFuncEnvState">WorldFuncEnvState</a></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldFuncEnvState
 
 
   
@@ -40729,6 +40812,11 @@ world).</p>
     <div class="doc doc-contents ">
 
         <p>Rebuild the world and recreate node state through the reload lifecycle.</p>
+<p><code>mask</code> selects the environments to reload (None: all of them); for a masked
+reload the nodes get their current state and keep the other environments',
+and the context and observation returned are the selected rows. The mask (and
+the nodes' current state) is passed on only for a masked reload, so worlds and
+nodes that don't support one are called as before.</p>
 
 
     </div>
@@ -42968,7 +43056,8 @@ self-paced, so it advances by exactly one of its own steps per call.</p>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">root_node</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>        <span class="n"><a class="autorefs autorefs-internal" title="            WorldNode (unienv_interface.world.node.WorldNode)" href="world/node/#unienv_interface.world.node.WorldNode">WorldNode</a></span><span class="p">[</span><span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BDeviceType">BDeviceType</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BDtypeType">BDtypeType</span></span><span class="p">,</span> <span class="n"><span title="unienv_interface.backends.BRNGType">BRNGType</span></span><span class="p">]</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">promote_keys</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -42996,6 +43085,9 @@ self-paced, so it advances by exactly one of its own steps per call.</p>
 The observation, reward, termination, truncation, and info are combined from all child nodes.
 The keys in the dictionary are the names of the child nodes.
 If there is only one child node that supports value and <code>direct_return</code> is set to True, the value is returned directly instead of a dictionary.</p>
+<p><code>promote_keys</code> moves selected context, observation, or info keys from a
+child's mapping to the aggregate's top level. Actual promotions override
+<code>direct_return</code> on that channel; keys with no provider are ignored.</p>
 <h4 id="unienv_interface.CombinedWorldNode--root-node">Root node<a class="headerlink" href="#unienv_interface.CombinedWorldNode--root-node" title="Permanent link">&para;</a></h4>
 <p>An optional <code>root_node</code> may be passed next to <code>nodes</code>. It is a regular
 node (sharing the same :class:<code>~unienv_interface.world.world.World</code>) that is
@@ -47068,7 +47160,8 @@ Similar to after_reset but for the reload flow.</p>
 <a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a>            <span class="n"><span title="unienv_interface.backends.BRNGType">BRNGType</span></span><span class="p">,</span>
 <a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a>        <span class="p">]</span>
 <a id="__codelineno-0-30" name="__codelineno-0-30" href="#__codelineno-0-30"></a>    <span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a><span class="p">)</span>
+<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a>    <span class="n">promote_keys</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-32" name="__codelineno-0-32" href="#__codelineno-0-32"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -47110,6 +47203,9 @@ Similar to after_reset but for the reload flow.</p>
         <p>A functional counterpart to <code>CombinedWorldNode</code> that composes multiple <code>FuncWorldNode</code>s.</p>
 <p>It aggregates spaces (context, observation, action) and runtime data (context, observation, info, reward, termination, truncation)
 across child nodes. If only one child exposes a given interface and <code>direct_return=True</code>, the value is passed through directly.</p>
+<p><code>promote_keys</code> moves selected context, observation, or info keys from a
+child's mapping to the aggregate's top level. Actual promotions override
+<code>direct_return</code> on that channel; keys with no provider are ignored.</p>
 <h4 id="unienv_interface.CombinedFuncWorldNode--root-node">Root node<a class="headerlink" href="#unienv_interface.CombinedFuncWorldNode--root-node" title="Permanent link">&para;</a></h4>
 <p>An optional <code>root_node</code> may be passed next to <code>nodes</code>. It is a regular
 <code>FuncWorldNode</code> (sharing the same <code>FuncWorld</code>) that is NOT part of the
@@ -48828,11 +48924,18 @@ Returns a new dictionary; the inputs are not modified.</p>
       module-attribute
    (unienv_interface.world.funcworld.WorldStateT)" href="world/funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">pernode_kwargs</span><span class="p">:</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]]</span> <span class="o">=</span> <span class="p">{},</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">node_state</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            CombinedNodeStateT
+
+
+  
+      module-attribute
+   (unienv_interface.world.funcnodes.combined_funcnode.CombinedNodeStateT)" href="world/funcnodes/combined_funcnode/#unienv_interface.world.funcnodes.combined_funcnode.CombinedNodeStateT">CombinedNodeStateT</a></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">pernode_kwargs</span><span class="p">:</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]]</span> <span class="o">=</span> <span class="p">{},</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
 
 
   
@@ -48848,6 +48951,8 @@ Returns a new dictionary; the inputs are not modified.</p>
     <div class="doc doc-contents ">
 
         <p>Recreate node states (children and the optional root node) for the current reload priority.</p>
+<p>For a masked reload each child gets its own current state and the mask; as
+with the composers, they are passed only for a masked reload.</p>
 
 
     </div>
@@ -51104,11 +51209,18 @@ stored under the reserved key) for the current initialization priority.</p>
       module-attribute
    (unienv_interface.world.funcworld.WorldStateT)" href="world/funcworld/#unienv_interface.world.funcworld.WorldStateT">WorldStateT</a></span><span class="p">,</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">pernode_kwargs</span><span class="p">:</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]]</span> <span class="o">=</span> <span class="p">{},</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">node_state</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            CombinedNodeStateT
+
+
+  
+      module-attribute
+   (unienv_interface.world.funcnodes.combined_funcnode.CombinedNodeStateT)" href="world/funcnodes/combined_funcnode/#unienv_interface.world.funcnodes.combined_funcnode.CombinedNodeStateT">CombinedNodeStateT</a></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">priority</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">seed</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">mask</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_interface.backends.BArrayType">BArrayType</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">pernode_kwargs</span><span class="p">:</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]]</span> <span class="o">=</span> <span class="p">{},</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="            WorldStateT
 
 
   
@@ -51124,6 +51236,8 @@ stored under the reserved key) for the current initialization priority.</p>
     <div class="doc doc-contents ">
 
         <p>Recreate node states (children and the optional root node) for the current reload priority.</p>
+<p>For a masked reload each child gets its own current state and the mask; as
+with the composers, they are passed only for a masked reload.</p>
 
 
     </div>
