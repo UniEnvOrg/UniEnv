@@ -189,6 +189,8 @@ class _Connection:
         self.compress: Dict[str, Any] = {}
         self.compress_key: Any = None
         self.batch = False
+        self.batch_lock = Lock()
+        self.batch_limits: Dict[int, int] = {}  # live request ID -> last entry allowed to start
         self.seen: Dict[_Group, int] = {}
         self.subscriptions: Dict[str, _Resource] = {}
         self.factories: Set[_Factory] = set()  # factory-built objects this connection opened
@@ -690,6 +692,17 @@ class RemoteServer:
                 for name in list(self._factories):
                     resources[name] = {"kind": None, "factory": True}
             return {"version": PROTOCOL_VERSION, "resources": resources, "max_frame_size": connection.max_frame_size}
+        if method == "batch_cancel":
+            if not connection.batch:
+                raise ValueError("The batch feature was not negotiated")
+            if (type(args) is not list or len(args) != 2 or not all(type(arg) is int for arg in args)
+                    or not 0 <= args[1] < MAX_BATCH_CALLS or kwargs != {}):
+                raise ValueError("batch_cancel needs [batch request ID, last entry index] and no kwargs")
+            request_id, last_index = args
+            with connection.batch_lock:
+                if request_id in connection.batch_limits:
+                    connection.batch_limits[request_id] = min(connection.batch_limits[request_id], last_index)
+            return None
         if method in ("subscribe", "unsubscribe"):
             name = args[0]
             if method == "unsubscribe" and (name in connection.subscriptions or name in self._factories):
@@ -758,6 +771,10 @@ class RemoteServer:
                     self._end_batch(connection, request_id, [index, *_error_fields(exc)])
                     return
             decoder.finish()
+            with connection.batch_lock:
+                if request_id in connection.batch_limits:
+                    raise ValueError("Batch request ID already in use")
+                connection.batch_limits[request_id] = len(calls) - 1
             group.queue.put((self._execute_batch, (connection, request_id, calls)))
         except wire.WireError:
             raise
@@ -810,26 +827,31 @@ class RemoteServer:
 
     def _execute_batch(self, connection: _Connection, request_id: int,
                        calls: List[Tuple[_Resource, str, List[Any], Dict[str, Any], bool]]) -> None:
-        if connection.closed:
-            return
-        # Factory access can change while the job is queued. Do not start a partial batch.
-        for index, (resource, *_) in enumerate(calls):
-            try:
-                self._check_batch_access(connection, resource)
-            except Exception as exc:
-                self._end_batch(connection, request_id, [index, *_error_fields(exc)])
-                return
-        for index, (resource, method, args, kwargs, stop_on_none) in enumerate(calls):
+        try:
             if connection.closed:
                 return
-            frame, error = self._entry_reply(connection, resource, request_id, method, args, kwargs, stop_on_none)
-            if error is not None:
-                self._end_batch(connection, request_id, [index, *error])
-                return
-            # Send before the next hook/tick can reuse the value's buffers, just as
-            # for a single call. No aggregate frame or extra copy is needed.
-            connection.send(frame)
-        self._end_batch(connection, request_id, None)
+            # Factory access can change while the job is queued. Do not start a partial batch.
+            for index, (resource, *_) in enumerate(calls):
+                try:
+                    self._check_batch_access(connection, resource)
+                except Exception as exc:
+                    self._end_batch(connection, request_id, [index, *_error_fields(exc)])
+                    return
+            for index, (resource, method, args, kwargs, stop_on_none) in enumerate(calls):
+                with connection.batch_lock:
+                    if connection.closed or index > connection.batch_limits[request_id]:
+                        return
+                frame, error = self._entry_reply(connection, resource, request_id, method, args, kwargs, stop_on_none)
+                if error is not None:
+                    self._end_batch(connection, request_id, [index, *error])
+                    return
+                # Send before the next hook/tick can reuse the value's buffers, just as
+                # for a single call. No aggregate frame or extra copy is needed.
+                connection.send(frame)
+            self._end_batch(connection, request_id, None)
+        finally:
+            with connection.batch_lock:
+                del connection.batch_limits[request_id]
 
     def _check_spaces(self, group: _Group) -> None:
         """Bump the version of resources whose spaces changed (cheap identity check first)."""

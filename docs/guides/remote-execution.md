@@ -230,12 +230,13 @@ worker (for example, between physics ticks), or if the composition depends on
 concurrent changes to spaces or client-side rejection of intermediate values.
 On a host error the batch stops; `RemoteError.batch_index` and
 `RemoteError.batch_results` give the failing entry and its completed prefix.
-If a batch times out or the client cannot consume its replies, the client closes
-that connection. Once the server detects the disconnect, it does not start
-another entry, but it cannot undo or interrupt one already running. This also
-ends other calls and subscriptions on that connection. Reconnect and check the
-host state before taking another action; never retry an unacknowledged mutation
-automatically.
+On a timeout, interrupt or reply-decoding error, the client drops the batch's
+late replies and asks the server to skip entries after the one it was waiting
+for. The connection, unrelated calls and subscriptions stay open. Cancellation
+is best effort: the entry the client was waiting for may still run, and later
+entries can start before the server receives the cancel. An actual disconnect
+still stops the batch between entries. Check the host state before taking another
+action; never retry an unacknowledged mutation automatically.
 
 `client.resources` lists every hosted resource with its descriptor (kind, callable
 methods, and links to its world, root node and children when those are hosted too;

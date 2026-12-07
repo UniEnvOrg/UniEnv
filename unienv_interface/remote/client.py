@@ -135,8 +135,8 @@ class RemoteClient:
     ``ConnectionError``, in which case a call that was in flight may or may not
     have run on the server. ``timeout`` (seconds, ``None`` = wait forever) bounds
     each call (or the wait for the next entry reply in a batch). A timed-out
-    single call may keep running. A batch timeout closes this connection so the
-    server stops starting entries once it detects the disconnect.
+    call may keep running. On a batch timeout or interruption the client asks
+    the server to skip later entries without closing this connection.
 
     Objects the server hosts through ``register_factory`` are opened (built on the
     server if needed) the first time this client gets their proxy or calls them, and
@@ -328,6 +328,17 @@ class RemoteClient:
                 raise
         return results
 
+    def _cancel_batch(self, request_id: int, last_index: int) -> None:
+        if self.closed or not self._supports_batch:
+            return
+        frame = self._request_frame(next(self._ids), "", "batch_cancel", [request_id, last_index], {})
+        try:
+            # Don't wait for the ack or register it as pending. The outstanding
+            # batch replies and this frame's ack are both ignored by the reader.
+            self.transport.send(*frame)
+        except OSError:
+            self._shutdown(ConnectionError(_LOST))
+
     def _request_batch(self, calls: Sequence) -> List[Any]:
         request_id = next(self._ids)
         try:
@@ -340,9 +351,11 @@ class RemoteClient:
             return self._batch_individually(calls)
         pending = _PendingBatch()
         results = []
-        finished = False
+        sent = finished = False
+        index = 0
         try:
             self._send_request(request_id, pending, frame)
+            sent = True
             for index, (target, method, *_) in enumerate(calls):
                 timeout = self.timeout
                 try:
@@ -380,10 +393,8 @@ class RemoteClient:
         finally:
             with self._lock:
                 self._pending.pop(request_id, None)
-            if not finished:
-                # Do not leave an unacknowledged batch running after a timeout or
-                # local reply error. The worker checks disconnects between entries.
-                self._shutdown(ConnectionError("Connection closed after an interrupted batch; reconnect before continuing"))
+            if sent and not finished:
+                self._cancel_batch(request_id, index)
 
     def _apply_updates(self, updates: Dict[str, Any]) -> None:
         with self._lock:

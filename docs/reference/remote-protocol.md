@@ -122,9 +122,17 @@ on failure. A marked tick returning null ends with
 `[id, 3, [index, "missing_elapsed_time"]]`. Indices are zero-based;
 validation errors run no prefix, and execution errors can leave a completed
 prefix. A client that has received all the entry results need not wait for the
-success status. If a batch times out, the client closes the connection so the
-server can skip unstarted entries. Disconnect detection is not instantaneous
-and cannot interrupt an entry in flight. A batch is not a transaction.
+success status. A batch is not a transaction.
+
+A client that stops waiting retires the batch request ID, then sends
+`[id, "", "batch_cancel", [batch_request_id, last_index], {}]`, using a separate
+request ID for the cancel. The server handles it on the reader thread, returns
+`[id, 0, null]`, and skips any unstarted entry whose index is greater than
+`last_index`. The entry at `last_index` may still run, even if it is queued. The
+cancel is a no-op for an unknown or completed batch on that connection. The
+client does not wait for the acknowledgement and discards late batch replies.
+Cancellation does not close the connection and cannot stop work that started
+before the cancel reached the server. `batch_cancel` requires the batch feature.
 
 ## Compression
 

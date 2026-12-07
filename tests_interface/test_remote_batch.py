@@ -1,7 +1,9 @@
 """Batch negotiation, same-worker execution, and composed-step order."""
 
+import signal
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from queue import SimpleQueue
+from threading import Event, get_ident
 from time import sleep
 
 import numpy as np
@@ -311,11 +313,9 @@ def test_timeout_names_the_pending_entry_and_does_not_replay():
                 client._batch([_step(), _step(action='slow')])
             assert str(batch.value) == str(single.value)
             assert batch.value.batch_index == 1
-            assert client.closed
-            with pytest.raises(ConnectionError):
-                client.env('probe').render()
-        with server.connect() as verifier:
-            verifier.env('probe').render()  # fence the old worker queue
+            assert not client.closed
+            client.timeout = 2
+            client.env('probe').render()  # fence the old worker queue on the same connection
             assert host.count == 3
 
 
@@ -406,10 +406,11 @@ def test_legacy_client_sees_no_batch_descriptors_or_permissions():
             _, status, hello = wire.restore(wire.parse(document), buffers)
             assert status == 0
             assert 'features' not in hello and 'group' not in hello['resources']['probe']
-            client.send(*wire.encode([2, '', 'batch', [[list(_step())]], {}]))
-            document, buffers = client.recv()
-            _, status, error = wire.restore(wire.parse(document), buffers)
-            assert status == 1 and 'not negotiated' in error[1]
+            for command in ([2, '', 'batch', [[list(_step())]], {}], [3, '', 'batch_cancel', [2, 0], {}]):
+                client.send(*wire.encode(command))
+                document, buffers = client.recv()
+                _, status, error = wire.restore(wire.parse(document), buffers)
+                assert status == 1 and 'not negotiated' in error[1]
         finally:
             client.close()
 
@@ -629,21 +630,22 @@ def test_combined_proxy_alone_enables_batching_with_a_local_world(monkeypatch, p
             ) * 2 + ['get_info']
 
 
-@pytest.mark.parametrize('transport', ['memory', 'tcp', 'websocket'])
-def test_timeout_during_third_tick_stops_before_tick_four_and_its_hooks(monkeypatch, transport):
-    if transport == 'websocket':
-        pytest.importorskip('websockets')
-    from unienv_interface.remote.server import _Connection
+def _observe_cancels(server, monkeypatch):
+    handled, cancels = Event(), []
+    protocol_call = server._protocol_call
 
-    disconnected = Event()
-    close = _Connection.close
+    def observe(connection, method, args, kwargs):
+        result = protocol_call(connection, method, args, kwargs)
+        if method == 'batch_cancel':
+            cancels.append(args)
+            handled.set()
+        return result
 
-    def observe_close(connection):
-        close(connection)
-        disconnected.set()
+    monkeypatch.setattr(server, '_protocol_call', observe)
+    return handled, cancels
 
-    monkeypatch.setattr(_Connection, 'close', observe_close)
 
+def _aborted_step_trace(monkeypatch, transport, *, batching, interrupt=False):
     class SlowWorld(_TraceWorld):
         def __init__(self):
             super().__init__()
@@ -656,57 +658,132 @@ def test_timeout_during_third_tick_stops_before_tick_four_and_its_hooks(monkeypa
                 assert self.resume.wait(5)
             return dt
 
-    def run(batching):
-        disconnected.clear()
-        world = SlowWorld()
-        with RemoteServer() as server:
-            server.register_recursive('sim', WorldEnv(world, _TraceNode(world)))
-            with connect(server, transport, timeout=.15) as client:
-                env = WorldEnv(client.world('sim/world'), client.node('sim/node'), remote_batching=batching)
-                try:
-                    with pytest.raises(TimeoutError) as error:
-                        env.step(np.ones((2, 1), np.float32))
-                    assert world.entered.is_set(), 'the timeout must occur while tick three is in flight'
-                    assert client.closed is batching
-                    if batching:
-                        assert disconnected.wait(2)
-                        assert error.value.batch_index == 9
-                finally:
-                    world.resume.set()
-                with connect(server, transport) as verifier:
-                    verifier.env('sim').render()  # finish the in-flight tick on the same worker
-                assert world.steps == 3 and world.trace[-1] == ('tick', 3)
-                return str(error.value), world.trace
+    world, other, waiting = SlowWorld(), ProbeEnv(), Event()
+    if interrupt and batching:
+        # The worker can already be on tick three while earlier entry frames
+        # are still in transit. Deliver SIGINT when the client waits for it.
+        from unienv_interface.remote import client as client_module
 
-    assert run(True) == run(False)
+        class ObserveReplies(SimpleQueue):
+            waits = 0
+
+            def get(self, *args, **kwargs):
+                self.waits += 1
+                if self.waits == 10:  # zero-based entry 9: the third tick
+                    waiting.set()
+                return super().get(*args, **kwargs)
+
+        monkeypatch.setattr(client_module, 'SimpleQueue', ObserveReplies)
+
+    with RemoteServer() as server:
+        server.register_recursive('sim', WorldEnv(world, _TraceNode(world)))
+        server.register('other', other)
+        handled, cancels = _observe_cancels(server, monkeypatch)
+        with connect(server, transport) as client, client.subscribe('other') as events, ThreadPoolExecutor() as pool:
+            env = WorldEnv(client.world('sim/world'), client.node('sim/node'), remote_batching=batching)
+            client.timeout = 3 if interrupt else .15
+            action = np.ones((2, 1), np.float32)
+            unrelated = pool.submit(client._request, 'other', 'step', ['block'], {}, timeout=4)
+            try:
+                assert other.entered.wait(2)
+                if interrupt:
+                    caller = get_ident()
+
+                    def interrupt_wait():
+                        assert world.entered.wait(2)
+                        if batching:
+                            assert waiting.wait(2)
+                        signal.pthread_kill(caller, signal.SIGINT)
+
+                    signal_fut = pool.submit(interrupt_wait)
+                with pytest.raises(KeyboardInterrupt if interrupt else TimeoutError) as error:
+                    env.step(action)
+                if interrupt:
+                    signal_fut.result(timeout=2)
+                assert world.entered.is_set() and not client.closed
+                if batching:
+                    assert handled.wait(2)  # let the reader record the cancel before releasing the tick
+                    assert len(cancels) == 1 and cancels[0][1] == 9
+                    assert cancels[0][0] not in client._pending
+                    if not interrupt:
+                        assert error.value.batch_index == 9
+                else:
+                    assert not cancels
+            finally:
+                world.resume.set()
+                other.release.set()
+
+            client.timeout = 2
+            assert unrelated.result(timeout=2)[1] == 1.0
+            assert events.next(timeout=2).value[1] == 1.0
+            client.env('sim').render()  # fence the cancelled worker on the same connection
+            assert world.steps == 3 and world.trace[-1] == ('tick', 3)
+            result = env.step(action)
+            assert world.steps == 7
+            client.env('other').step(None)
+            assert events.next(timeout=2).value[1] == 2.0
+            return str(error.value), world.trace, result
+
+
+@pytest.mark.parametrize('transport', ['memory', 'tcp', 'websocket'])
+def test_timeout_during_third_tick_stops_before_tick_four_and_its_hooks(monkeypatch, transport):
+    if transport == 'websocket':
+        pytest.importorskip('websockets')
+    single = _aborted_step_trace(monkeypatch, transport, batching=False)
+    batch = _aborted_step_trace(monkeypatch, transport, batching=True)
+    assert single[:2] == batch[:2]
+    _same_results(single[2], batch[2])
+
+
+@pytest.mark.skipif(not hasattr(signal, 'pthread_kill'), reason='needs a signal sent to the calling thread')
+def test_ctrl_c_during_third_tick_matches_per_call_and_leaves_client_usable(monkeypatch):
+    single = _aborted_step_trace(monkeypatch, 'memory', batching=False, interrupt=True)
+    batch = _aborted_step_trace(monkeypatch, 'memory', batching=True, interrupt=True)
+    assert single[:2] == batch[:2]
+    _same_results(single[2], batch[2])
 
 
 def test_local_reply_decode_failure_abandons_unstarted_entries(monkeypatch):
-    from unienv_interface.remote.server import _Connection
-
-    disconnected, host = Event(), ProbeEnv()
-    close = _Connection.close
-
-    def observe_close(connection):
-        close(connection)
-        disconnected.set()
-
-    monkeypatch.setattr(_Connection, 'close', observe_close)
+    host = ProbeEnv()
     with RemoteServer() as server:
         server.register('probe', host)
+        handled, cancels = _observe_cancels(server, monkeypatch)
         with server.connect() as client:
             def refuse(*args):
                 # Let the worker enter the second call before rejecting the first result.
                 assert host.entered.wait(2)
                 raise TypeError('client could not decode the result')
 
-            monkeypatch.setattr(client, '_decode_response', refuse)
+            with monkeypatch.context() as patch:
+                patch.setattr(client, '_decode_response', refuse)
+                try:
+                    with pytest.raises(TypeError, match='client could not decode'):
+                        client._batch([_step(), _step(action='block'), _step()])
+                    assert not client.closed and handled.wait(2)
+                    assert cancels[0][1] == 0
+                finally:
+                    host.release.set()
+            client.env('probe').render()
+            assert host.count == 2
+
+
+def test_cancel_keeps_the_timed_out_entry_even_if_it_is_queued(monkeypatch):
+    host = ProbeEnv()
+    with RemoteServer() as server:
+        server.register('probe', host)
+        handled, cancels = _observe_cancels(server, monkeypatch)
+        with server.connect(timeout=.15) as client, ThreadPoolExecutor() as pool:
+            blocked = pool.submit(client._request, 'probe', 'step', ['block'], {}, timeout=4)
             try:
-                with pytest.raises(TypeError, match='client could not decode'):
-                    client._batch([_step(), _step(action='block'), _step()])
-                assert client.closed and disconnected.wait(2)
+                assert host.entered.wait(2)
+                with pytest.raises(TimeoutError) as error:
+                    client._batch([_step(), _step(), _step()])
+                assert error.value.batch_index == 0 and handled.wait(2)
+                assert cancels[0][1] == 0 and host.count == 0
             finally:
                 host.release.set()
-        with server.connect() as verifier:
-            verifier.env('probe').render()
-            assert host.count == 2
+            assert blocked.result(timeout=2)[1] == 1.0
+            client.timeout = 2
+            client.env('probe').render()
+            assert host.count == 2  # original call plus the late entry, no suffix
+            assert client._request('', 'batch_cancel', cancels[0], {}) is None  # completed: no-op
