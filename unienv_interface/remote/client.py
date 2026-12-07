@@ -234,6 +234,9 @@ class RemoteClient:
             self._pending[request_id] = pending
         try:
             self.transport.send(parts, size)
+        except TimeoutError:
+            self._shutdown(ConnectionError(_LOST))
+            raise
         except (ConnectionError, OSError):
             self._shutdown(ConnectionError(_LOST))
         timeout = self.timeout if timeout == "default" else timeout

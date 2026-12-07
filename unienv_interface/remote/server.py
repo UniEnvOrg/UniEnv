@@ -257,8 +257,9 @@ class RemoteServer:
     opens it and closed once no client uses it.
 
     Replies are sent from the worker, so a client that stops reading would stall every
-    client of that worker: a connection whose send makes no progress for ``send_timeout``
-    seconds is closed (TCP and Unix sockets; ``None`` waits forever).
+    client of that worker. ``send_timeout`` bounds time without write progress for TCP
+    and Unix sockets (where supported), or the duration of each WebSocket send. On
+    expiry only that connection is closed. ``None`` disables the timeout.
     """
 
     def __init__(self, *, max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,

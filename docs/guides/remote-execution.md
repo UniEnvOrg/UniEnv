@@ -162,9 +162,12 @@ never close those; it releases objects hosted with `register_factory`.
 - `RemoteClient.connect(address, timeout=5.0)` bounds every call; a timed-out call
   raises `TimeoutError` but keeps running on the server (the late reply is dropped).
 - A client that stops reading its replies would block the worker it shares with
-  others. `RemoteServer(send_timeout=60.0)` closes a TCP or Unix connection whose
-  sends make no progress for that long (`None`: wait forever; WebSocket connections
-  have no send timeout).
+  others. `RemoteServer(send_timeout=60.0)` closes only the affected connection
+  (`None`: wait forever). The timeout bounds time without write progress for TCP
+  and Unix streams where supported, or the duration of a whole WebSocket send.
+  Clients can set `client.transport.send_timeout` too; if their send times out it
+  raises `TimeoutError` and the connection cannot be reused. A timed-out send may
+  have partially reached the peer, so don't blindly retry the call.
 - A malformed or hostile request closes only its own connection; the server and its
   other clients keep running. Hosted code that raises anything, even `SystemExit`,
   is reported to the caller and the worker keeps serving.

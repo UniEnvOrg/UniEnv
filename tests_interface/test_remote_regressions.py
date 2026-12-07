@@ -210,25 +210,45 @@ def test_subscribe_processed_after_the_connection_closed_is_ignored():
 
 # ---------------------------------------------------------------------------- 5: a peer that stops reading
 
-def test_a_peer_that_stops_reading_does_not_stall_the_other_clients():
+@pytest.mark.parametrize("scheme", ["tcp", "ws"])
+def test_a_peer_that_stops_reading_does_not_stall_the_other_clients(scheme, caplog):
     from unienv_interface.remote.transport import connect as transport_connect
     from tests_common.remote_envs import LiveImageEnv
 
+    if scheme == "ws":
+        pytest.importorskip("websockets")
     with RemoteServer(send_timeout=0.5) as server:
         server.register("cam", LiveImageEnv(image_shape=(512, 512, 3)))
-        address = server.listen("tcp://127.0.0.1:0")
+        address = server.listen(f"{scheme}://127.0.0.1:0")
         with RemoteClient.connect(address, timeout=10) as client:
             env = client.env("cam")
             env.reset(seed=0)
             stalled = transport_connect(address)  # sends ~30 MB of replies' worth of requests, reads nothing
-            for request_id in range(1, 40):
-                stalled.send(*wire.encode([request_id, "cam", "step", [np.zeros(3, np.float32)], {}]))
-            wait_for(lambda: len(server._connections) == 2)
-            started = time.monotonic()
-            env.step(np.zeros(3, np.float32))  # used to wait until the stalled peer disconnected
-            assert time.monotonic() - started < 8
-            wait_for(lambda: len(server._connections) == 1)  # the stalled connection was closed
-            stalled.close()
+            try:
+                wait_for(lambda: len(server._connections) == 2)
+                for request_id in range(1, 40):
+                    stalled.send(*wire.encode([request_id, "cam", "step", [np.zeros(3, np.float32)], {}]))
+                started = time.monotonic()
+                env.step(np.zeros(3, np.float32))  # used to wait until the stalled peer disconnected
+                assert time.monotonic() - started < 8
+                wait_for(lambda: len(server._connections) == 1)
+                if scheme == "ws":
+                    assert "WebSocket send exceeded" in caplog.text  # typed TimeoutError, not peer disconnect
+            finally:
+                stalled.close()
+
+
+def test_rpc_preserves_local_send_timeout(monkeypatch):
+    with RemoteServer() as server:
+        server.register("sim", ProbeEnv())
+        with server.connect() as client:
+            def stalled_send(parts, size):
+                raise TimeoutError("local send timed out")
+
+            monkeypatch.setattr(client.transport, "send", stalled_send)
+            with pytest.raises(TimeoutError, match="local send timed out"):
+                client.env("sim").reset()
+            assert client.closed
 
 
 def test_send_timeout_validation():

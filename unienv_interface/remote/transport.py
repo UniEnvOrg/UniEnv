@@ -9,6 +9,7 @@ frame per :meth:`Transport.send` (thread-safe) and returns
 from __future__ import annotations
 
 import logging
+import math
 import os
 import select
 import socket
@@ -16,7 +17,7 @@ import stat
 import struct
 import time
 from queue import SimpleQueue
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
@@ -38,9 +39,10 @@ class Transport:
     """A reliable, ordered connection carrying whole frames."""
 
     max_frame_size: int = DEFAULT_MAX_FRAME_SIZE
-    #: Seconds a :meth:`send` may make no progress (the peer reads nothing) before it raises
-    #: ``TimeoutError``; ``None`` waits forever. Honoured by :class:`StreamTransport` on
-    #: platforms with ``MSG_DONTWAIT`` and ``poll`` (Linux, macOS).
+    #: Send timeout in seconds; ``None`` waits forever. On expiry the connection is closed
+    #: and :meth:`send` raises ``TimeoutError``. For streams (on platforms with ``MSG_DONTWAIT``
+    #: and ``poll``) this bounds time without progress; for WebSockets it bounds the entire send,
+    #: excluding time waiting for another send on the same transport.
     send_timeout: Optional[float] = None
 
     def send(self, parts: Sequence[Any], size: int) -> None:
@@ -74,7 +76,11 @@ class StreamTransport(Transport):
             if self._closed:
                 raise ConnectionError("Connection closed")
             if self.send_timeout is not None and _NONBLOCKING_SEND:
-                self._send_with_timeout(parts, self.send_timeout)
+                try:
+                    self._send_with_timeout(parts, self.send_timeout)
+                except TimeoutError:
+                    self.close()
+                    raise
                 return
             sent = self.sock.sendmsg(parts)
             if sent < size:  # partial write: send the rest part by part
@@ -195,14 +201,58 @@ class WebSocketTransport(Transport):
     def __init__(self, connection: Any, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self.connection, self.max_frame_size = connection, max_frame_size
         self._send_lock = Lock()
+        self._send_condition = Condition()
+        self._send_deadline: Optional[float] = None
+        self._send_expired = False
+        self._watching = False
+        self._closed = False
+
+    def _watch_sends(self) -> None:
+        # websockets.sync.send has no timeout. Don't set a socket timeout: the
+        # library's independent reader (including its control frames) shares it.
+        with self._send_condition:
+            while not self._closed:
+                if self._send_deadline is None:
+                    self._send_condition.wait()
+                    continue
+                remaining = self._send_deadline - time.monotonic()
+                if remaining > 0:
+                    self._send_condition.wait(remaining)
+                    continue
+                self._send_expired = self._closed = True
+                try:
+                    # A graceful close would need the lock held by the blocked send.
+                    # Shutdown interrupts both I/O directions; websockets then cleans up.
+                    self.connection.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def send(self, parts: Sequence[Any], size: int) -> None:
         from websockets.exceptions import ConnectionClosed
         with self._send_lock:
+            timeout = self.send_timeout
+            if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+                raise ValueError("send_timeout must be finite and positive or None")
+            with self._send_condition:
+                if self._closed:
+                    raise ConnectionError("Connection closed")
+                if timeout is not None:
+                    if not self._watching:
+                        Thread(target=self._watch_sends, name="unienv-remote-ws-send", daemon=True).start()
+                        self._watching = True
+                    self._send_deadline = time.monotonic() + timeout
+                    self._send_condition.notify()
             try:
                 self.connection.send([memoryview(p).cast("B") for p in parts] if size > 65536 else b"".join(parts))
             except ConnectionClosed as exc:
                 raise ConnectionError(str(exc)) from None
+            finally:
+                if timeout is not None:
+                    with self._send_condition:
+                        self._send_deadline = None
+                        self._send_condition.notify()
+                        if self._send_expired:
+                            raise TimeoutError(f"WebSocket send exceeded {timeout} s") from None
 
     def recv(self) -> Frame:
         from websockets.exceptions import ConnectionClosed
@@ -215,7 +265,12 @@ class WebSocketTransport(Transport):
         return split(bytearray(message), self.max_frame_size)
 
     def close(self) -> None:
-        self.connection.close()
+        try:
+            self.connection.close()
+        finally:
+            with self._send_condition:
+                self._closed = True
+                self._send_condition.notify()
 
 
 def parse_address(address: str) -> Tuple[str, str, Optional[int]]:
