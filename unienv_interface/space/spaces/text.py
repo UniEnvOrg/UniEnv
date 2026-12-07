@@ -21,7 +21,7 @@ class TextSpace(Space[str, BDeviceType, BDtypeType, BRNGType]):
         min_length: int = 0,
         charset: Optional[FrozenSet[str] | str] = None,
         device : Optional[BDeviceType] = None,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
     ):
         assert min_length >= 0 and min_length <= max_length
         self.min_length: int = min_length

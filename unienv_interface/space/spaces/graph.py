@@ -43,7 +43,7 @@ class GraphSpace(Space[GraphInstance[BArrayType], BDeviceType, BDtypeType, BRNGT
         max_edges : Optional[int] = None,
         batch_shape : Sequence[int] = (),
         device : Optional[BDeviceType] = None,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
     ):
         device = device or node_feature_space.device
 

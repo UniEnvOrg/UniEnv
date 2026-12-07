@@ -211,7 +211,7 @@ class BoxSpace(Space[BArrayType, BDeviceType, BDtypeType, BRNGType]):
         dtype: BDtypeType,
         device : Optional[BDeviceType] = None,
         shape: Optional[Sequence[int]] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
+        metadata: Optional[Mapping[Any, Any]] = None,
     ):
         """Create a box with broadcastable ``low`` and ``high`` bounds.
 
@@ -369,7 +369,7 @@ class BoxSpace(Space[BArrayType, BDeviceType, BDtypeType, BRNGType]):
         dtype : BDtypeType,
         shape : Sequence[int],
         device : Optional[BDeviceType] = None,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
     ) -> "BoxSpace[BArrayType, BDeviceType, BDtypeType, BRNGType]":
         """Internal constructor that skips validation.
 

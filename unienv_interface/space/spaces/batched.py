@@ -12,7 +12,7 @@ class BatchedSpace(Space[np.ndarray, BDeviceType, BDtypeType, BRNGType]):
         self, 
         single_space : Space[SpaceDataT, BDeviceType, BDtypeType, BRNGType],
         batch_shape: Sequence[int],
-        metadata: Optional[Mapping[str, Any]] = None,
+        metadata: Optional[Mapping[Any, Any]] = None,
     ):
         assert len(batch_shape) > 0, "Batch shape must be a non-empty sequence"
         batch_shape = tuple(int(dim) for dim in batch_shape)  # This changes any np types to int

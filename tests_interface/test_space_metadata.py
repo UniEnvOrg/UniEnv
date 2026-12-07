@@ -100,8 +100,10 @@ def test_metadata_is_read_only_and_copied():
     {"kind": object()},
     {"kind": {1, 2}},
     {"array": np.zeros(3)},
-    {1: "integer key"},
-    {"nested": {2: "integer key"}},
+    {True: "boolean key"},
+    {"nested": {np.bool_(False): "boolean key"}},
+    {"nested": {2.0: "float key"}},
+    {"nested": {(2,): "tuple key"}},
     {"bytes": b"raw"},
 ])
 def test_non_json_metadata_is_rejected(bad):
@@ -382,3 +384,37 @@ def test_spaces_equal_with_metadata_checks_nested_spaces():
     assert not spaces_equal_with_metadata(a, b)
     assert spaces_equal_with_metadata(a, DictSpace(B, {"x": box(metadata={"kind": "proprio"})}))
     assert not spaces_equal_with_metadata(a, box())
+
+
+def test_metadata_integer_keys_roundtrip_without_coercing_numeric_strings():
+    source = {"labels": {0: "floor", "0": "text", np.int64(1): "box"},
+              "items": [{"entries": [[1, "not a map"]]}, {"entries": {2**63: "large"}}],
+              -1: {}}
+    original = DictSpace(B, {"seg": box(metadata=source)}, metadata={"family": "camera"})
+    document = space_to_json(original)
+    assert document["metadata"] == {"family": "camera"}  # string-only format is unchanged
+    loaded = json_to_space(json.loads(json.dumps(document)), B, None)
+    assert spaces_equal_with_metadata(loaded, original)
+    metadata = loaded["seg"].metadata
+    assert metadata.to_dict() == source
+    assert list(metadata["labels"]) == [0, "0", 1]
+    assert [type(k) for k in metadata["labels"]] == [int, str, int]
+    assert hash(metadata) == hash(SpaceMetadata(dict(reversed(list(source.items())))))
+    assert SpaceMetadata.from_json(json.loads(json.dumps(metadata.to_json()))) == metadata
+    assert pickle.loads(pickle.dumps(metadata)) == metadata
+
+
+def test_old_metadata_objects_do_not_interpret_tag_looking_keys():
+    source = {"labels": {"0": "legacy"}, "metadata_entries": [[1, "also legacy"]],
+              "map": {"entries": [[1, "still a normal key"]]}}
+    document = space_to_json(box())
+    document["metadata"] = source  # legacy JSON document
+    assert json_to_space(json.loads(json.dumps(document)), B, None).metadata == source
+
+
+@pytest.mark.parametrize("entries", [[[True, 1]], [[1, "a"], [1, "b"]], [["map", {"bad": []}]]])
+def test_invalid_typed_metadata_is_rejected(entries):
+    document = space_to_json(box())
+    document["metadata_entries"] = entries
+    with pytest.raises(ValueError, match="metadata"):
+        json_to_space(document, B, None)

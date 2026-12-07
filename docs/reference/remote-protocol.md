@@ -40,6 +40,13 @@ at most 32 non-negative integers; `product(shape) * itemsize` must equal the buf
 length. Scalars of a dtype are 0-d arrays. Nesting is limited to 64 levels. Other
 values (objects, strings arrays, structured dtypes, ...) cannot be sent.
 
+In a `space_to_json` document, space metadata remains a `metadata` object if
+all keys are strings. If any key is an integer, the space instead has a
+`metadata_entries` list of `[key, value]` pairs. Nested maps in that list are
+`{"entries": [...]}` objects; lists remain lists. Keys must be strings or
+integers (not booleans). Older peers ignore the optional `metadata_entries`
+field and can still use the space without those annotations.
+
 ## Messages
 
 | Message | Layout |

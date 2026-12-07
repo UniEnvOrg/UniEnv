@@ -601,3 +601,15 @@ def test_listen_on_an_ipv6_address():
         assert address.startswith("tcp://[::1]:")
         with RemoteClient.connect(address) as client:
             assert client.env("sim").step(ACTION)[1] == 1.0
+
+
+def test_integer_key_space_metadata_in_remote_descriptors():
+    env = ProbeEnv()
+    labels = {0: "floor", "0": "string label", 1: "box"}
+    env.observation_space = env.observation_space.with_metadata(labels=labels)
+    with RemoteServer() as server:
+        server.register("sim", env)
+        with server.connect() as client:
+            remote_labels = client.env("sim").observation_space.metadata["labels"]
+            assert remote_labels == labels
+            assert list(remote_labels) == [0, "0", 1]

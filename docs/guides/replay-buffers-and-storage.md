@@ -211,7 +211,7 @@ rb = ReplayBuffer.create(
 
 Storages per kind (`kind_storage_cls`, e.g. `{"image": VideoStorage}`, which then also receives the leaf's declared `fps`), per key (`key_storage_cls`) and the default storage (`default_storage_cls`) are all configurable, as are their keyword arguments. Channel-first or non-uint8 images stay in the default storage. `create_dict_storage_from_space` creates the `DictStorage` directly.
 
-Storages keep the metadata of the space they are given, and `ReplayBuffer.dumps` / `load_from` persist it with the rest of the space.
+Storages keep the metadata of the space they are given, and `ReplayBuffer.dumps` / `load_from` persist it with the rest of the space. When `HDF5Storage.create` writes a file, it also stores nonempty space metadata in the `unienv_space_metadata` attribute of the corresponding groups and datasets, encoded as JSON with key types preserved. The raw HDF5 loader restores these annotations when present and still reads older files without them.
 
 ## Publishing Already-Written Storage
 

@@ -11,7 +11,7 @@ class BinarySpace(Space[BArrayType, BDeviceType, BDtypeType, BRNGType]):
         shape: Sequence[int],
         dtype: Optional[BDtypeType] = None,
         device : Optional[BDeviceType] = None,
-        metadata: Optional[Mapping[str, Any]] = None,
+        metadata: Optional[Mapping[Any, Any]] = None,
     ):
         assert dtype is None or backend.dtype_is_boolean(dtype), f"Invalid dtype {dtype}"
         

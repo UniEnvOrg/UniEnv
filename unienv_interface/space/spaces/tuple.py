@@ -12,7 +12,7 @@ class TupleSpace(Space[Tuple[Any, ...], BDeviceType, BDtypeType, BRNGType]):
         backend : ComputeBackend[Any, BDeviceType, BDtypeType, BRNGType],
         spaces: Iterable[Space[Any, BDeviceType, BDtypeType, BRNGType]],
         device : Optional[BDeviceType] = None,
-        metadata : Optional[Mapping[str, Any]] = None,
+        metadata : Optional[Mapping[Any, Any]] = None,
     ):
         new_spaces = []
         for space in spaces:

@@ -1,6 +1,6 @@
 from typing import Generic, TypeVar, Generic, Optional, Any, Dict, Tuple, Sequence, Union, List, Iterable, Type, Literal, Mapping, Callable
 
-from unienv_interface.space import Space, BoxSpace, DictSpace, TextSpace, BinarySpace
+from unienv_interface.space import Space, BoxSpace, DictSpace, TextSpace, BinarySpace, SpaceMetadata
 from unienv_interface.space.space_utils import batch_utils as sbu, flatten_utils as sfu
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.backends.numpy import NumpyComputeBackend, NumpyArrayType, NumpyDeviceType, NumpyDtypeType, NumpyRNGType
@@ -16,6 +16,9 @@ import os
 import json
 import copy
 import functools
+
+_SPACE_METADATA_ATTR = "unienv_space_metadata"
+
 
 def is_fancy_index(
     index : Any
@@ -295,7 +298,7 @@ class HDF5Storage(SpaceStorage[
             else:
                 raise ValueError(f"Unsupported dataset dtype: {root.dtype}")
         elif isinstance(root, h5py.Group):
-            if __class__.DEFAULT_KEY in root:
+            if __class__.DEFAULT_KEY in root and _SPACE_METADATA_ATTR not in root.attrs:
                 assert len(root) == 1, \
                     f"If key '{__class__.DEFAULT_KEY}' is present in a group, it must be the only key. Found keys: {list(root.keys())}"
                 return __class__.build_space_from_hdf5_file(root[__class__.DEFAULT_KEY])
@@ -325,6 +328,9 @@ class HDF5Storage(SpaceStorage[
             )
         else:
             raise ValueError(f"Unsupported HDF5 item type: {type(root)}")
+        metadata = root.attrs.get(_SPACE_METADATA_ATTR)
+        if metadata is not None:
+            space = space.with_metadata(SpaceMetadata.from_json(json.loads(metadata)))
         return count, capacity, space
 
     @staticmethod
@@ -445,6 +451,8 @@ class HDF5Storage(SpaceStorage[
 
         # `initial_capacity=0` is valid (an empty, growable dataset), so only fall back when it is None.
         initial_capacity = capacity if initial_capacity is None else initial_capacity
+        if single_instance_space.metadata:
+            root.attrs[_SPACE_METADATA_ATTR] = json.dumps(single_instance_space.metadata.to_json())
         for key, space in single_instance_space.spaces.items():
             assert key not in root, f"Key '{key}' already exists in group"
             if not isinstance(space, DictSpace):
@@ -483,7 +491,7 @@ class HDF5Storage(SpaceStorage[
                     # images), so every row access touches dozens of chunks; use whole-row chunks instead.
                     current_chunks = __class__._row_aligned_chunks(shape, dtype, capacity)
 
-                root.create_dataset(
+                dataset = root.create_dataset(
                     key,
                     shape=shape,
                     maxshape=maxshape,
@@ -492,6 +500,8 @@ class HDF5Storage(SpaceStorage[
                     compression_opts=current_compression_level,
                     chunks=current_chunks,
                 )
+                if space.metadata:
+                    dataset.attrs[_SPACE_METADATA_ATTR] = json.dumps(space.metadata.to_json())
             else:
                 sub_group = root.create_group(key)
                 __class__._construct_hdf5_file(
@@ -1017,6 +1027,8 @@ class HDF5Storage(SpaceStorage[
             else:
                 for key in root.keys():
                     root.copy(root[key], target_file, name=key)
+                if _SPACE_METADATA_ATTR in root.attrs:
+                    target_file.attrs[_SPACE_METADATA_ATTR] = root.attrs[_SPACE_METADATA_ATTR]
             target_file.flush()
 
     def close(self):
