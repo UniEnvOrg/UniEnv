@@ -16,7 +16,7 @@ import os
 import json
 import copy
 import functools
-from threading import Lock
+from threading import RLock
 
 _SPACE_METADATA_ATTR = "unienv_space_metadata"
 _BLOSC2_FILTER = 32026  # HDF5 registered Blosc2 filter ID (inspect file before importing the plugin).
@@ -176,12 +176,15 @@ def _consecutive_runs(sorted_unique : np.ndarray) -> List[Tuple[int, int]]:
 _BBOX_EXTRA_BYTES_PER_SAVED_CALL = 64 * 1024
 #: ... or at most this many extra bytes in total.
 _BBOX_READ_MIN_BYTES = 1 << 20
+#: Limit speculative bounding reads to this many row chunks per useful contiguous run.
+_BBOX_CHUNKS_PER_RUN = 4
 
 def read_sorted_unique_rows(dataset : h5py.Dataset, index : np.ndarray) -> np.ndarray:
     """
     `dataset[index]` for a sorted, duplicate-free integer array, without h5py point / fancy selections
     (which build one hyperslab per element and are 10-100x slower than plain slices).
-    Dense or small spans are read as one bounding slice; otherwise every run of consecutive rows is one slice read.
+    Use one bounding slice when it avoids calls without reading too many extra bytes or chunks; otherwise read
+    each run of consecutive rows separately.
     """
     n = int(index.shape[0])
     row_shape = dataset.shape[1:]
@@ -194,7 +197,11 @@ def read_sorted_unique_rows(dataset : h5py.Dataset, index : np.ndarray) -> np.nd
     row_bytes = max(1, int(np.prod(row_shape, dtype=np.int64)) * dataset.dtype.itemsize)
     extra_bytes = (hi - lo - n) * row_bytes
     if extra_bytes <= max(_BBOX_READ_MIN_BYTES, (len(runs) - 1) * _BBOX_EXTRA_BYTES_PER_SAVED_CALL):
-        return dataset[lo:hi][index - lo]
+        chunks = dataset.chunks
+        # Filter/metadata overhead also scales with the number of chunks, even
+        # when reading every row between lo and hi would copy very few bytes.
+        if chunks is None or (hi - 1) // chunks[0] - lo // chunks[0] + 1 <= _BBOX_CHUNKS_PER_RUN * len(runs):
+            return dataset[lo:hi][index - lo]
     out = np.empty((n, *row_shape), dtype=dataset.dtype)
     for start, end in runs:
         first = int(index[start])
@@ -209,13 +216,14 @@ class _RowWritePlan:
 
     def __init__(self, dataset: h5py.Dataset):
         self.dtype = dataset.dtype
-        self.file_space = dataset.id.get_space()
+        self.dataset_id = dataset.id
+        self.file_space = self.dataset_id.get_space()
         self.shape = self.file_space.shape
         self.row_shape = self.shape[1:]
         self.zero = (0,) * len(self.shape)
         self.offset = self.zero[1:]
         self.block_count = (1,) * len(self.shape)
-        self.write = dataset.id.write
+        self.write = self.dataset_id.write
         self.input_shape = self.input_dtype = None
         self.memory_space = self.memory_type = None
         self.start = 0
@@ -235,15 +243,14 @@ class _RowWritePlan:
         if start != self.start:
             self.file_space.offset_simple((start,) + self.offset)
             self.start = start
-        self.write(self.memory_space, self.file_space, array, mtype=self.memory_type)
-
-
-class _WriteState:
-    """Serialize mutable selections and share resize invalidation with column views."""
-
-    def __init__(self):
-        self.lock = Lock()
-        self.extent_version = 0
+        try:
+            self.write(self.memory_space, self.file_space, array, mtype=self.memory_type)
+        except ValueError:
+            # The file can be closed externally or by a signal handler or
+            # array conversion. Preserve the uncached path's h5py error.
+            if not self.dataset_id.valid:
+                self.dataset_id.get_space()
+            raise
 
 
 def write_rows(dataset : h5py.Dataset, start : int, value : Any, num_rows : Optional[int] = None,
@@ -332,8 +339,9 @@ class HDF5Storage(SpaceStorage[
 
     - Fixed capacity, no compression, `chunks=None` (the default): contiguous datasets, the fastest layout for
       per-step appends and random reads.
-    - With compression, `chunks=None` puts one whole row per chunk in new files. This avoids recompressing other
-      rows on per-step writes. It can increase the file size.
+    - With compression, `chunks=None` targets about 4 KiB per chunk of whole rows in new files (or one row when
+      the row itself exceeds 4 KiB). Smaller chunks reduce the work to update part of a chunk at the cost of more
+      chunk metadata, and can increase file size.
     - Unbounded uncompressed storage and `chunks=True` use the whole-row, approximately 64 KiB layout
       (`CHUNK_TARGET_BYTES`). A tuple is padded with the row shape: `chunks=(16,)` groups 16 rows,
       for example. Existing files retain their layout when opened for reading or appending.
@@ -505,7 +513,7 @@ class HDF5Storage(SpaceStorage[
         compression : Union[
             Dict[str, Any],
             Optional[str]
-        ] = None, # 'gzip', 'lzf', etc.
+        ] = None, # 'gzip', 'lzf', 'blosc2-lz4', etc.
         compression_level : Union[
             Dict[str, Any],
             Optional[int]
@@ -574,19 +582,21 @@ class HDF5Storage(SpaceStorage[
                     # Fixed capacity, no filters: a contiguous dataset (no `maxshape`, which would make h5py
                     # auto-chunk it) gives the cheapest per-row reads / writes. `maxshape[0]` still equals the capacity.
                     maxshape = None
-                elif current_chunks is None and current_compression is not None:
-                    # One step is the smallest common write, so it can fill the chunk without
-                    # re-reading/recompressing other rows when the dataset is flushed.
-                    current_chunks = (1, *shape[1:]) if all(shape[1:]) else True
                 elif current_chunks is None or current_chunks is True:
-                    # Unfiltered data can update part of a chunk without recompression. Keep
-                    # larger chunks here to reduce chunk indexing and small writes on flush.
-                    current_chunks = __class__._row_aligned_chunks(shape, dtype, capacity)
+                    # Honor the legacy layout for chunks=True and unfiltered data.
+                    target = (__class__._COMPRESSED_CHUNK_TARGET_BYTES
+                              if current_chunks is None and current_compression is not None
+                              else __class__.CHUNK_TARGET_BYTES)
+                    current_chunks = __class__._row_aligned_chunks(shape, dtype, capacity, target)
 
                 if isinstance(current_compression, str) and current_compression == "blosc2-lz4":
+                    level = 1 if current_compression_level is None else current_compression_level
+                    if (isinstance(level, (bool, np.bool_)) or not isinstance(level, (int, np.integer))
+                            or not 0 <= level <= 9):
+                        raise ValueError("blosc2-lz4 compression_level must be an integer from 0 to 9")
                     plugin = _blosc2_plugin()
                     blosc = plugin.Blosc2(
-                        cname="lz4", clevel=1 if current_compression_level is None else current_compression_level,
+                        cname="lz4", clevel=int(level),
                         filters=plugin.Blosc2.BITSHUFFLE if np.dtype(dtype).kind in "biufc" else plugin.Blosc2.NOFILTER,
                     )
                     current_compression, current_compression_level = blosc.filter_id, blosc.filter_options
@@ -619,14 +629,16 @@ class HDF5Storage(SpaceStorage[
 
     #: Target size of one chunk with `chunks=True` or unbounded uncompressed storage.
     CHUNK_TARGET_BYTES : int = 64 * 1024
+    _COMPRESSED_CHUNK_TARGET_BYTES = 4 * 1024
 
     @staticmethod
     def _row_aligned_chunks(
         shape : Tuple[int, ...],
         dtype : Any,
         capacity : Optional[int],
+        target_bytes : int,
     ) -> Union[bool, Tuple[int, ...]]:
-        """Chunks that hold whole rows (k samples), with k chosen so a chunk is about `CHUNK_TARGET_BYTES`."""
+        """Chunks that hold whole rows, sized by the uncompressed byte target."""
         row_shape = tuple(int(s) for s in shape[1:])
         if any(s == 0 for s in row_shape):
             return True
@@ -635,7 +647,7 @@ class HDF5Storage(SpaceStorage[
         except TypeError:
             itemsize = 8
         row_bytes = max(1, int(np.prod(row_shape, dtype=np.int64)) * max(1, itemsize))
-        rows = max(1, __class__.CHUNK_TARGET_BYTES // row_bytes)
+        rows = max(1, target_bytes // row_bytes)
         if capacity is not None:
             rows = min(rows, max(1, int(capacity)))
         return (int(rows), *row_shape)
@@ -747,7 +759,7 @@ class HDF5Storage(SpaceStorage[
         compression : Union[
             Dict[str, Any],
             Optional[str]
-        ] = None, # 'gzip', 'lzf', etc.
+        ] = None, # 'gzip', 'lzf', 'blosc2-lz4', etc.
         compression_level : Union[
             Dict[str, Any],
             Optional[int]
@@ -865,8 +877,10 @@ class HDF5Storage(SpaceStorage[
         self._owns_root = owns_root
         # A column view (`get_column`) reads its length from the storage it views, which may grow / shrink later
         self._length_source = length_source
-        self._write_state = length_source._write_state if length_source is not None else _WriteState()
-        self._clear_write_cache()
+        # Column views share a lock with their parent. GC finalizers and signal
+        # handlers may close a handle while this same thread is writing.
+        self._write_lock = length_source._write_lock if length_source is not None else RLock()
+        self._row_writes = {}
         self.capacity = capacity
         self._multiprocessing = multiprocessing
         self._h5py_kwargs = dict(h5py_kwargs or {})
@@ -945,7 +959,7 @@ class HDF5Storage(SpaceStorage[
         assert self.capacity is None, \
             "Cannot extend length of a storage with fixed capacity"
         assert length > 0, "Length must be greater than 0"
-        with self._write_state.lock:
+        with self._write_lock:
             new_length = self._len + length
             self._resize_datasets(new_length)
             self._len = new_length
@@ -954,14 +968,13 @@ class HDF5Storage(SpaceStorage[
         assert self.capacity is None, \
             "Cannot shrink length of a storage with fixed capacity"
         assert length > 0, "Length must be greater than 0"
-        with self._write_state.lock:
+        with self._write_lock:
             new_length = self._len - length
             assert new_length >= 0, "New length must be non-negative"
             self._resize_datasets(new_length)
             self._len = new_length
 
     def _resize_datasets(self, new_length : int) -> None:
-        self._write_state.extent_version += 1
         # Unbounded datasets are chunked and only axis 0 changes. Cache the
         # fixed part of each extent; the public low-level call still checks HDF5 limits.
         layout = self._resize_layout
@@ -1057,26 +1070,19 @@ class HDF5Storage(SpaceStorage[
         else:
             self._active_segment_index = (current_index + 1) % self.capacity
 
-    def _clear_write_cache(self) -> None:
-        self._row_writes = {}
-        self._write_extent_version = self._write_state.extent_version
-        self._write_rows_count = self._write_end = None
-
     def _set_rows(self, index, value, leaves, start: int, count: Optional[int]) -> None:
-        rows = 1 if count is None else count
-        if (self._write_extent_version != self._write_state.extent_version or self._write_rows_count != rows
-                or (self.capacity is not None and self._write_end == self.capacity and start == 0)):
-            self._clear_write_cache()
-            self._write_rows_count = rows
-        self._write_end = start + rows
         for path, space, dataset in leaves:
             leaf_value = nested_get(value, path) if path else value
             if not isinstance(space, TextSpace):
-                plan = self._row_writes.get(path)
-                if plan is None:
-                    plan = self._row_writes[path] = _RowWritePlan(dataset)
+                plan = None
+                # Each unbounded write needs the current file extent: a different
+                # handle (including raw h5py) can resize this dataset.
+                if self.capacity is not None:
+                    plan = self._row_writes.get(path)
+                    if plan is None:
+                        plan = self._row_writes[path] = _RowWritePlan(dataset)
                 if count is not None:
-                    written = write_rows(dataset, start, leaf_value, rows, plan=plan)
+                    written = write_rows(dataset, start, leaf_value, count, plan=plan)
                 else:
                     written = write_rows(dataset, start, np.asarray(leaf_value)[None], 1, plan=plan)
                 if written:
@@ -1086,7 +1092,7 @@ class HDF5Storage(SpaceStorage[
     def set(self, index, value):
         if self._multiprocessing:
             raise RuntimeError("HDF5Storage does not support set in multiprocessing mode")
-        with self._write_state.lock:
+        with self._write_lock:
             self._set(index, value)
 
     def _set(self, index, value):
@@ -1098,9 +1104,6 @@ class HDF5Storage(SpaceStorage[
             if start is not None:
                 self._set_rows(index, value, leaves, start, num_rows)
                 return
-        # A cross-seam ring write uses fancy indices; replacing the whole ring
-        # uses Ellipsis. Neither can reuse the contiguous selection.
-        self._clear_write_cache()
         if not fancy:
             for path, _, dataset in leaves:
                 dataset[index] = nested_get(value, path) if path else value
@@ -1174,17 +1177,16 @@ class HDF5Storage(SpaceStorage[
             target_file.flush()
 
     def close(self):
-        state = getattr(self, "_write_state", None)
-        if state is None:
+        lock = getattr(self, "_write_lock", None)
+        if lock is None:
             return
-        with state.lock:
+        with lock:
             root, self.root = self.root, None
             self._leaves = None
             self._resize_layout = None
-            self._clear_write_cache()
+            self._row_writes.clear()
             if root is None or not self._owns_root:
                 return
-            state.extent_version += 1
             try:
                 if isinstance(root, h5py.File):
                     root.close()
@@ -1195,7 +1197,7 @@ class HDF5Storage(SpaceStorage[
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        for attr in ('_leaves', '_resize_layout', '_row_writes', '_write_state'):
+        for attr in ('_leaves', '_resize_layout', '_row_writes', '_write_lock'):
             state.pop(attr, None)
         root = state.pop('root', None)
         if isinstance(root, h5py.File):
@@ -1214,5 +1216,5 @@ class HDF5Storage(SpaceStorage[
         state['_resize_layout'] = None
         self.__dict__.update(state)
         source = self._length_source
-        self._write_state = source._write_state if source is not None else _WriteState()
-        self._clear_write_cache()
+        self._write_lock = source._write_lock if source is not None else RLock()
+        self._row_writes = {}

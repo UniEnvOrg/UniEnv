@@ -196,7 +196,7 @@ def test_default_layouts(tmp_path):
         storage = HDF5Storage.create(images, capacity=1000, cache_path=str(tmp_path / "c.hdf5"), **kwargs)
         datasets = _leaves(storage.root)
         assert datasets["image"].chunks == (1, 128, 128, 3)
-        assert datasets["pos"].chunks == ((1000 if kwargs.get("chunks") is True else 1), 7)
+        assert datasets["pos"].chunks == ((1000 if kwargs.get("chunks") is True else 4096 // 28), 7)
         assert datasets["image"].maxshape[0] == 1000
         storage.close()
 
@@ -309,37 +309,74 @@ def test_hdf5_contiguous_write_stays_on_low_level_path(tmp_path, monkeypatch, in
         np.testing.assert_array_equal(storage.get(index), rows)
 
 
-def test_hdf5_write_cache_resize_also_invalidates_columns(tmp_path):
+def test_hdf5_resize_updates_column_writes(tmp_path):
     from contextlib import closing
 
     space = DictSpace(B, {"x": BoxSpace(B, -100, 100, np.float32, shape=(2,))})
     with closing(HDF5Storage.create(space, capacity=None, initial_capacity=3, cache_path=tmp_path / 'rows.hdf5')) as storage:
         with closing(storage.get_column(('x',))) as column:
             column.set(slice(0, 1), [[1, 2]])
-            original = column._row_writes[()]
-            # Even resizing back to the previous length invalidates the native selection.
             storage.extend_length(2)
             storage.shrink_length(2)
             column.set(slice(1, 2), [[3, 4]])
-            assert column._row_writes[()] is not original
             storage.extend_length(1)
             column.set(slice(3, 4), [[5, 6]])
             np.testing.assert_array_equal(storage.get(slice(None))['x'], [[1, 2], [3, 4], [0, 0], [5, 6]])
             assert storage.root['x'].shape == (4, 2)
 
 
-def test_hdf5_write_cache_wrap(tmp_path):
+
+@pytest.mark.parametrize('column', [False, True])
+def test_hdf5_write_rejects_rows_shrunk_by_another_handle(tmp_path, column):
+    from contextlib import ExitStack, closing
+
+    path = tmp_path / 'rows.hdf5'
+    space = DictSpace(B, {'x': BoxSpace(B, -10, 10, np.float32, shape=(3,))})
+    with ExitStack() as stack:
+        storage = stack.enter_context(closing(HDF5Storage.create(space, capacity=None, initial_capacity=10,
+                                                                 cache_path=path)))
+        writer = stack.enter_context(closing(storage.get_column(('x',)))) if column else storage
+        first = np.ones((2, 3), np.float32)
+        writer.set(slice(0, 2), first if column else {'x': first})
+        storage.root.flush()
+        other = stack.enter_context(closing(HDF5Storage.load_from(path, space, read_only=False)))
+        other.shrink_length(6)
+        beyond = np.full((2, 3), 7, np.float32)
+        with pytest.raises(TypeError, match='broadcast'):
+            writer.set(slice(6, 8), beyond if column else {'x': beyond})
+        other.extend_length(6)
+        np.testing.assert_array_equal(other.get(slice(6, 8))['x'], np.zeros((2, 3), np.float32))
+
+
+@pytest.mark.parametrize('via', ['external', 'column'])
+def test_hdf5_cached_writer_keeps_error_after_file_is_closed(tmp_path, via):
+    from contextlib import closing
+
+    space = DictSpace(B, {'x': BoxSpace(B, -10, 10, np.float32, shape=(3,))})
+    with closing(HDF5Storage.create(space, capacity=4, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        rows = np.ones((2, 3), np.float32)
+        if via == 'external':
+            storage.set(slice(0, 2), {'x': rows})
+            storage.root.close()
+            with pytest.raises(RuntimeError, match='dataspace'):
+                storage.set(slice(2, 4), {'x': rows})
+        else:
+            with closing(storage.get_column(('x',))) as view:
+                view.set(slice(0, 2), rows)
+                storage.close()
+                with pytest.raises(RuntimeError, match='dataspace'):
+                    view.set(slice(2, 4), rows)
+
+def test_hdf5_writes_across_ring_wrap(tmp_path):
     from contextlib import closing
 
     space = BoxSpace(B, -100, 100, np.int32, shape=())
     with closing(HDF5Storage.create(space, capacity=4, cache_path=tmp_path / 'rows.hdf5')) as storage:
         storage.set(slice(2, 4), np.array([2, 3], np.int32))
-        original = storage._row_writes[()]
         storage.set(slice(0, 2), np.array([4, 5], np.int32))
-        assert storage._row_writes[()] is not original
         storage.set(np.array([3, 0]), np.array([8, 9], np.int32))
-        assert not storage._row_writes
-        np.testing.assert_array_equal(storage.get(slice(None)), [9, 5, 2, 8])
+        storage.set(slice(1, 3), np.array([10, 11], np.int32))
+        np.testing.assert_array_equal(storage.get(slice(None)), [9, 10, 11, 8])
 
 
 def test_hdf5_write_cache_schema_change_keeps_fallback_validation(tmp_path, monkeypatch):
@@ -380,11 +417,8 @@ def test_hdf5_write_cache_reopen(tmp_path):
     space = BoxSpace(B, -100, 100, np.int32, shape=(2,))
     with closing(HDF5Storage.create(space, capacity=3, cache_path=tmp_path / 'rows.hdf5')) as storage:
         storage.set(slice(0, 1), np.array([[1, 2]], np.int32))
-        old = storage._row_writes[()]
         storage.close()
-        assert not storage._row_writes  # release the closed handle and its selections immediately
         storage.set(slice(1, 2), np.array([[3, 4]], np.int32))
-        assert storage._row_writes[()] is not old
         storage.root.flush()
         with closing(pickle.loads(pickle.dumps(storage))) as reopened:
             reopened.set(slice(2, 3), np.array([[5, 6]], np.int32))
@@ -395,23 +429,43 @@ def test_hdf5_blosc2_lz4_is_opt_in_and_roundtrips(tmp_path):
     from contextlib import closing
 
     plugin = pytest.importorskip('hdf5plugin')
-    space = DictSpace(B, {'x': BoxSpace(B, -100, 100, np.float32, shape=(16,)),
-                          'y': BoxSpace(B, 0, 100, np.uint8, shape=())})
+    space = DictSpace(B, {
+        'float': BoxSpace(B, -100, 100, np.float32, shape=(16,)),
+        'int': BoxSpace(B, -100, 100, np.int16, shape=(2,)),
+        'flag': BinarySpace(B, shape=(), dtype=np.bool_),
+        'text': TextSpace(B, max_length=16),
+        'raw': BoxSpace(B, 0, 100, np.uint8, shape=()),
+    })
     path = tmp_path / 'test.hdf5'
-    data = {'x': np.arange(32, dtype=np.float32).reshape(2, 16), 'y': np.array([3, 4], np.uint8)}
+    data = {'float': np.arange(32, dtype=np.float32).reshape(2, 16),
+            'int': np.array([[-1, 2], [3, -4]], np.int16),
+            'flag': np.array([False, True]), 'text': np.array(['箱', 'floor'], dtype=object),
+            'raw': np.array([3, 4], np.uint8)}
     with closing(HDF5Storage.create(space, capacity=None, cache_path=path, chunks=(2,),
-                                   compression={'x': 'blosc2-lz4'}, compression_level={'x': 3})) as storage:
+                                   compression={'*': 'blosc2-lz4', 'raw': None},
+                                   compression_level={'float': np.int64(3)})) as storage:
         storage.extend_length(2)
         storage.set(slice(None), data)
-        filter_id, _, options, _ = storage.root['x'].id.get_create_plist().get_filter(0)
-        assert filter_id == plugin.Blosc2.filter_id and options[4:7] == (3, plugin.Blosc2.BITSHUFFLE, 1)
-        assert storage.root['y'].id.get_create_plist().get_nfilters() == 0
+        for key, expected in [('float', plugin.Blosc2.BITSHUFFLE), ('int', plugin.Blosc2.BITSHUFFLE),
+                              ('flag', plugin.Blosc2.BITSHUFFLE), ('text', plugin.Blosc2.NOFILTER)]:
+            filter_id, _, options, _ = storage.root[key].id.get_create_plist().get_filter(0)
+            assert filter_id == plugin.Blosc2.filter_id
+            assert options[4:7] == (3 if key == 'float' else 1, expected, 1)
+        assert storage.root['raw'].id.get_create_plist().get_nfilters() == 0
     with closing(HDF5Storage.load_from(path, space, read_only=False)) as storage:
         storage.extend_length(1)
-        storage.set(2, {'x': np.array(data['x'][1]), 'y': np.uint8(5)})
+        storage.set(2, {k: v[1] for k, v in data.items()})
         actual = storage.get(slice(None))
-        np.testing.assert_array_equal(actual['x'], np.vstack([data['x'], data['x'][1:]]))
-        np.testing.assert_array_equal(actual['y'], [3, 4, 5])
+        for key, expected in data.items():
+            np.testing.assert_array_equal(actual[key], expected[[0, 1, 1]])
+
+
+@pytest.mark.parametrize('level', [1.5, '3', True, np.bool_(True), -1, 10])
+def test_hdf5_blosc2_level_requires_an_integer_from_0_to_9(tmp_path, level):
+    space = BoxSpace(B, -10, 10, np.float32, shape=(16,))
+    with pytest.raises(ValueError, match='compression_level must be an integer from 0 to 9'):
+        HDF5Storage.create(space, capacity=1, cache_path=tmp_path / 'bad.hdf5', compression='blosc2-lz4',
+                           compression_level=level)
 
 
 def test_hdf5_missing_blosc2_on_create_explains_how_to_install(tmp_path, monkeypatch):
@@ -455,11 +509,17 @@ def test_hdf5_blosc2_read_loads_plugin_in_a_fresh_process(tmp_path):
 import builtins
 import sys
 import numpy as np
+from pathlib import Path
+import h5py
 from unienv_data.replay_buffer import ReplayBuffer
+from unienv_data.storages.hdf5 import HDF5Storage
 from unienv_interface.backends.numpy import NumpyComputeBackend
+from unienv_interface.space import BoxSpace
 
+path, mode, via = sys.argv[1:]
+backing = Path(path) / 'storage.hdf5'
 assert 'hdf5plugin' not in sys.modules
-if sys.argv[2] == 'missing':
+if mode == 'missing':
     original_import = builtins.__import__
     def without_plugin(name, *args, **kwargs):
         if name == 'hdf5plugin':
@@ -467,14 +527,176 @@ if sys.argv[2] == 'missing':
         return original_import(name, *args, **kwargs)
     builtins.__import__ = without_plugin
 try:
-    rb = ReplayBuffer.load_from(sys.argv[1], backend=NumpyComputeBackend)
+    if via == 'infer':
+        with h5py.File(backing, 'r') as root:
+            count, _, _ = HDF5Storage.build_space_from_hdf5_file(root)
+        assert count == 1
+        actual = np.ones(16, np.float32)
+    elif via == 'lazy':
+        space = BoxSpace(NumpyComputeBackend, -10, 10, np.float32, shape=(16,))
+        storage = HDF5Storage(space, None, filename=backing, length=1, check_file=False)
+        try:
+            actual = storage.get(0)
+        finally:
+            storage.close()
+    else:
+        rb = (HDF5Storage.load_replay_buffer_from_raw_hdf5(backing) if via == 'raw'
+              else ReplayBuffer.load_from(path, backend=NumpyComputeBackend))
+        try:
+            assert mode == 'available' and 'hdf5plugin' in sys.modules, 'filter was not loaded at open'
+            actual = rb.get_at(0)
+        finally:
+            rb.storage.close()
 except ImportError as exc:
-    assert sys.argv[2] == 'missing' and 'unienv[hdf5-fast]' in str(exc), exc
+    assert mode == 'missing' and 'unienv[hdf5-fast]' in str(exc), exc
 else:
-    assert sys.argv[2] == 'available' and 'hdf5plugin' in sys.modules
-    np.testing.assert_array_equal(rb.get_at(0), np.ones(16, np.float32))
-    rb.storage.close()
+    assert mode == 'available' and 'hdf5plugin' in sys.modules
+    np.testing.assert_array_equal(actual, np.ones(16, np.float32))
 """
     env = {**os.environ, 'HDF5_PLUGIN_PATH': ''}  # exercise Python plugin loading, not system discovery
-    for mode in ('available', 'missing'):
-        subprocess.run([sys.executable, '-c', probe, str(tmp_path), mode], env=env, check=True, timeout=30)
+    for via in ('replay', 'raw', 'infer', 'lazy'):
+        for mode in ('available', 'missing'):
+            subprocess.run([sys.executable, '-c', probe, str(tmp_path), mode, via], env=env, check=True, timeout=30)
+
+
+@pytest.mark.parametrize('reentry', ['signal', 'gc'])
+def test_hdf5_set_allows_reentrant_close(tmp_path, reentry):
+    import signal
+    import subprocess
+    import sys
+
+    if reentry == 'signal' and not hasattr(signal, 'SIGALRM'):
+        pytest.skip('requires SIGALRM')
+    # Isolate the deadlock regression so a failed write cannot hang pytest. Trigger
+    # the signal/collection from normal array conversion while set holds its lock.
+    probe = """
+import faulthandler
+import gc
+import signal
+import sys
+from weakref import ref
+
+import numpy as np
+from unienv_data.storages.hdf5 import HDF5Storage
+from unienv_interface.backends.numpy import NumpyComputeBackend as B
+from unienv_interface.space import BoxSpace, DictSpace
+
+faulthandler.dump_traceback_later(5, exit=True)
+path, how = sys.argv[1:]
+leaf = BoxSpace(B, -10, 10, np.float32, shape=(2,))
+space = DictSpace(B, {'x': leaf})
+storage = HDF5Storage.create(space, capacity=4, cache_path=path)
+rows = np.array([[1, 2]], np.float32)
+# Warm the native write plan so the signal also closes a cached dataset.
+storage.set(slice(0, 1), {'x': rows})
+if how == 'signal':
+    signal.signal(signal.SIGALRM, lambda *_: storage.close())
+else:
+    gc.disable()
+    view = storage.get_column(('x',))
+    view.cycle = view
+    dead_view = ref(view)
+    del view
+
+class Reenter:
+    def __array__(self, dtype=None, copy=None):
+        if how == 'signal':
+            signal.raise_signal(signal.SIGALRM)
+        else:
+            gc.collect()
+        return rows
+
+try:
+    storage.set(slice(1, 2), {'x': Reenter()})
+except RuntimeError:
+    assert how == 'signal'
+else:
+    assert how == 'gc' and dead_view() is None
+    np.testing.assert_array_equal(storage.get(slice(1, 2))['x'], rows)
+finally:
+    storage.close()
+    faulthandler.cancel_dump_traceback_later()
+"""
+    subprocess.run([sys.executable, '-c', probe, str(tmp_path / 'rows.hdf5'), reentry], check=True, timeout=15)
+
+
+def test_hdf5_parent_and_column_serialize_writers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Event
+
+    space = DictSpace(B, {'x': BoxSpace(B, -10, 10, np.float32, shape=(2,))})
+    first_entered, second_started, second_entered, release = (Event() for _ in range(4))
+    first_rows, second_rows = (np.full((1, 2), value, np.float32) for value in (1, 2))
+
+    class First:
+        def __array__(self, dtype=None, copy=None):
+            first_entered.set()
+            assert release.wait(5)
+            return first_rows
+
+    class Second:
+        def __array__(self, dtype=None, copy=None):
+            second_entered.set()
+            return second_rows
+
+    with closing(HDF5Storage.create(space, capacity=2, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        with closing(storage.get_column(('x',))) as column, ThreadPoolExecutor(2) as pool:
+            def write_column():
+                second_started.set()
+                column.set(slice(1, 2), Second())
+
+            first = pool.submit(storage.set, slice(0, 1), {'x': First()})
+            try:
+                assert first_entered.wait(5)
+                second = pool.submit(write_column)
+                assert second_started.wait(5)
+                assert not second_entered.wait(0.2), 'column writer entered while parent held the writer lock'
+            finally:
+                release.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+            np.testing.assert_array_equal(storage.get(slice(None))['x'], np.concatenate((first_rows, second_rows)))
+
+
+def test_hdf5_default_lzf_small_leaves_do_not_bloat_or_scan_all_chunks(tmp_path):
+    from contextlib import closing
+    from time import perf_counter
+
+    from unienv_data.samplers import StepSampler
+
+    n = 10_000
+    space = DictSpace(B, {f'x{i}': BoxSpace(B, -10, 10, np.float32, shape=(16,)) for i in range(12)})
+    path = tmp_path / 'replay'
+    rb = ReplayBuffer.create(HDF5Storage, space, capacity=n, cache_path=path, compression='lzf')
+    with closing(rb.storage):
+        data = np.zeros((n, 16), np.float32)
+        data[::50] = 1
+        rb.extend({k: data for k in space.spaces})
+        rb.dumps(path)
+    assert (path / 'storage.hdf5').stat().st_size < 1_000_000
+    rb = ReplayBuffer.load_from(path, backend=B)
+    with closing(rb.storage):
+        sampler = StepSampler(rb, 64, seed=19)
+        started = perf_counter()
+        for _ in range(3):
+            sampler.sample()
+        # Several orders above a healthy ~5 ms sample; not a microbenchmark.
+        assert perf_counter() - started < 0.8
+
+
+def test_hdf5_sparse_reads_do_not_scan_tiny_chunks(tmp_path, monkeypatch):
+    indices = np.array([9, 1001, 1700], dtype=np.int64)
+    reads = []
+    getitem = h5py.Dataset.__getitem__
+
+    def trace(dataset, index, *args, **kwargs):
+        reads.append(index)
+        return getitem(dataset, index, *args, **kwargs)
+
+    with h5py.File(tmp_path / 'tiny-chunks.hdf5', 'w') as f:
+        data = np.arange(2000, dtype=np.int32)
+        dataset = f.create_dataset('x', data=data, chunks=(1,), compression='lzf')
+        monkeypatch.setattr(h5py.Dataset, '__getitem__', trace)
+        np.testing.assert_array_equal(read_sorted_unique_rows(dataset, indices), data[indices])
+        assert reads == indices.tolist()

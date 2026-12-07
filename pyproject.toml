@@ -44,6 +44,7 @@ dev = [
     "jax",
     "pyarrow",
     "h5py",
+    "hdf5plugin>=4.4.0",
     "av",
     "datasets",
     "huggingface_hub",
