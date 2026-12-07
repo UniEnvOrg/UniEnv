@@ -40,7 +40,7 @@ import sys
 from functools import lru_cache
 from threading import Condition
 from time import monotonic
-from typing import Callable, Any, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 import numpy as np
 
@@ -292,9 +292,11 @@ class _Encoder:
                 self.lossless_bytes += size
                 return {TAG: "nd", "d": dtype.str, "s": list(array.shape), "c": self.lossless,
                         "o": options, "b": [self.attach(blob, size)]}
-        if not array.flags.c_contiguous and _planar_image(array):
+        if array.nbytes < _SMALL_ARRAY_BYTES:
+            data = array.tobytes()
+        elif not array.flags.c_contiguous and _planar_image(array):
             data = _copy_planar_image(array).reshape(-1).view(np.uint8)
-        elif self.copy or array.nbytes < _SMALL_ARRAY_BYTES:
+        elif self.copy:
             data = array.tobytes()
         else:
             # Zero-copy: the caller sends the frame before the array can change.
@@ -309,7 +311,7 @@ class _Encoder:
             if math.isfinite(value):
                 # These four exact spellings are common in step replies. For
                 # other floats, keep the original encoder's formatting.
-                if value not in (0.0, 1.0, -1.0):
+                if _orjson is not None and value not in (0.0, 1.0, -1.0):
                     self.stdlib_json = True
                 return value
             return {TAG: "float", "v": "nan" if value != value else ("inf" if value > 0 else "-inf")}
@@ -382,7 +384,7 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
     """
     encoder = _Encoder(copy, lossless, lossless_rate, lossless_backoff)
     node = encoder.value(value, 0)
-    document = _json_bytes(node, encoder.stdlib_json)
+    document = _dumps(node).encode() if _orjson is None else _json_bytes(node, encoder.stdlib_json)
     sizes = encoder.sizes
     header = _HEAD.pack(len(sizes), len(document))
     if sizes:
@@ -618,6 +620,8 @@ class _Decoder:
             if math.prod(shape) * dtype.itemsize != len(data):
                 raise WireError("Array shape and dtype do not match the buffer length")
             array = np.frombuffer(data, dtype=dtype).reshape(shape)
+            # A transport-owned NumPy allocation is already aligned. Shared
+            # slices (or externally supplied ndarray views) still need a check.
             if dtype.alignment > 1 and not array.flags.aligned:
                 array = array.copy()
         else:
