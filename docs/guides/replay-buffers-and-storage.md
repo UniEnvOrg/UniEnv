@@ -246,3 +246,10 @@ Pick the storage backend based on the data you need to persist:
 - existing HDF5 workflows: `HDF5Storage`
 - PyTorch-heavy pipelines or memmap tensors: `PytorchTensorStorage`
 - image or video artifacts: `ImageStorage` and `VideoStorage`
+
+### HDF5 Write Performance
+
+- Set `capacity` when you know the maximum number of rows: fixed-capacity storage avoids extending every dataset on every write. Unbounded datasets still grow to the exact logical length, with no reserved rows visible to other readers.
+- Use contiguous arrays and match the chunk’s row count to your usual `extend` batch (e.g. `chunks=(16,)` for 16 rows, or a per-leaf mapping). With compression, new files default to one whole row per chunk, which helps when writing and flushing individual steps but can substantially increase small-leaf file sizes. `chunks=True` retains the approximately 64 KiB whole-row layout. Existing files keep the chunks they were created with.
+- Compression is a size/speed trade-off. On a synthetic row with two RGB cameras and float32 depth (about 3 MB total), LZF took about 31 ms per row versus a few ms uncompressed. The default compression selection is unchanged.
+- For faster lossless image compression, install `unienv[hdf5-fast]` and pass `compression="blosc2-lz4"`. This uses Blosc2 with LZ4; `compression_level` selects a level from 0 to 9 (default 1), with bit shuffle on numeric leaves. Prefer no compression or larger chunks for small vector leaves: per-chunk overhead can outweigh any savings there. The same setting can be applied to individual leaves, e.g. `compression={"camera": "blosc2-lz4"}`. Every reader of those files needs Blosc2 support. UniEnv loads the optional plugin automatically when needed; with raw h5py, import `hdf5plugin` before reading the data.

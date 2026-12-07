@@ -195,9 +195,8 @@ def test_default_layouts(tmp_path):
     for kwargs in (dict(compression="gzip"), dict(chunks=True), dict(chunks=None, compression="lzf")):
         storage = HDF5Storage.create(images, capacity=1000, cache_path=str(tmp_path / "c.hdf5"), **kwargs)
         datasets = _leaves(storage.root)
-        # whole rows per chunk, about 64 KiB: one 49 KiB image, or 1000 (the capacity) 28-byte rows
         assert datasets["image"].chunks == (1, 128, 128, 3)
-        assert datasets["pos"].chunks == (1000, 7)
+        assert datasets["pos"].chunks == ((1000 if kwargs.get("chunks") is True else 1), 7)
         assert datasets["image"].maxshape[0] == 1000
         storage.close()
 
@@ -297,9 +296,10 @@ def test_hdf5_contiguous_write_stays_on_low_level_path(tmp_path, monkeypatch, in
     write_rows = hdf5.write_rows
     seen = []
 
-    def check_write(dataset, first, value, num_rows=None):
+    def check_write(dataset, first, value, num_rows=None, *, plan=None):
         seen.append((first, num_rows))
-        assert write_rows(dataset, first, value, num_rows), 'ordinary numeric slice fell back to h5py indexing'
+        assert plan is not None
+        assert write_rows(dataset, first, value, num_rows, plan=plan), 'ordinary numeric slice fell back to h5py indexing'
         return True
 
     monkeypatch.setattr(hdf5, 'write_rows', check_write)
@@ -307,3 +307,174 @@ def test_hdf5_contiguous_write_stays_on_low_level_path(tmp_path, monkeypatch, in
         storage.set(index, rows)
         assert seen == [(start, stop - start)]
         np.testing.assert_array_equal(storage.get(index), rows)
+
+
+def test_hdf5_write_cache_resize_also_invalidates_columns(tmp_path):
+    from contextlib import closing
+
+    space = DictSpace(B, {"x": BoxSpace(B, -100, 100, np.float32, shape=(2,))})
+    with closing(HDF5Storage.create(space, capacity=None, initial_capacity=3, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        with closing(storage.get_column(('x',))) as column:
+            column.set(slice(0, 1), [[1, 2]])
+            original = column._row_writes[()]
+            # Even resizing back to the previous length invalidates the native selection.
+            storage.extend_length(2)
+            storage.shrink_length(2)
+            column.set(slice(1, 2), [[3, 4]])
+            assert column._row_writes[()] is not original
+            storage.extend_length(1)
+            column.set(slice(3, 4), [[5, 6]])
+            np.testing.assert_array_equal(storage.get(slice(None))['x'], [[1, 2], [3, 4], [0, 0], [5, 6]])
+            assert storage.root['x'].shape == (4, 2)
+
+
+def test_hdf5_write_cache_wrap(tmp_path):
+    from contextlib import closing
+
+    space = BoxSpace(B, -100, 100, np.int32, shape=())
+    with closing(HDF5Storage.create(space, capacity=4, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        storage.set(slice(2, 4), np.array([2, 3], np.int32))
+        original = storage._row_writes[()]
+        storage.set(slice(0, 2), np.array([4, 5], np.int32))
+        assert storage._row_writes[()] is not original
+        storage.set(np.array([3, 0]), np.array([8, 9], np.int32))
+        assert not storage._row_writes
+        np.testing.assert_array_equal(storage.get(slice(None)), [9, 5, 2, 8])
+
+
+def test_hdf5_write_cache_schema_change_keeps_fallback_validation(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from unienv_data.storages import hdf5
+
+    space = BoxSpace(B, -100, 100, np.float32, shape=(2,))
+    changes = []
+    reset = hdf5._RowWritePlan.reset_selection
+
+    def record(plan, shape, dtype):
+        changes.append((shape, dtype))
+        reset(plan, shape, dtype)
+
+    monkeypatch.setattr(hdf5._RowWritePlan, 'reset_selection', record)
+    with closing(HDF5Storage.create(space, capacity=5, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        storage.set(slice(0, 1), np.array([[1, 2]], np.float32))
+        original = storage._row_writes[()]
+        selection = original.memory_space
+        storage.set(slice(1, 2), np.array([[3, 4]], np.float32))
+        assert storage._row_writes[()] is original and original.memory_space is selection
+        storage.set(slice(2, 3), np.array([[5, 6]], np.int16))  # safe cast
+        storage.set(slice(3, 4), np.array([[7, 8]], np.float64))  # h5py conversion
+        assert original.memory_space is None
+        storage.set(slice(4, 5), np.array([9, 10], np.float64))  # h5py broadcasts
+        with pytest.raises(TypeError, match='broadcast'):
+            storage.set(slice(3, 4), np.zeros((1, 3), dtype=np.float64))
+        assert changes == [((1, 2), np.dtype(d)) for d in ('f4', 'i2', 'f8')] + [
+            ((2,), np.dtype('f8')), ((1, 3), np.dtype('f8'))]
+        np.testing.assert_array_equal(storage.get(slice(None)), np.arange(1, 11).reshape(5, 2))
+
+
+def test_hdf5_write_cache_reopen(tmp_path):
+    import pickle
+    from contextlib import closing
+
+    space = BoxSpace(B, -100, 100, np.int32, shape=(2,))
+    with closing(HDF5Storage.create(space, capacity=3, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        storage.set(slice(0, 1), np.array([[1, 2]], np.int32))
+        old = storage._row_writes[()]
+        storage.close()
+        assert not storage._row_writes  # release the closed handle and its selections immediately
+        storage.set(slice(1, 2), np.array([[3, 4]], np.int32))
+        assert storage._row_writes[()] is not old
+        storage.root.flush()
+        with closing(pickle.loads(pickle.dumps(storage))) as reopened:
+            reopened.set(slice(2, 3), np.array([[5, 6]], np.int32))
+            np.testing.assert_array_equal(reopened.get(slice(None)), [[1, 2], [3, 4], [5, 6]])
+
+
+def test_hdf5_blosc2_lz4_is_opt_in_and_roundtrips(tmp_path):
+    from contextlib import closing
+
+    plugin = pytest.importorskip('hdf5plugin')
+    space = DictSpace(B, {'x': BoxSpace(B, -100, 100, np.float32, shape=(16,)),
+                          'y': BoxSpace(B, 0, 100, np.uint8, shape=())})
+    path = tmp_path / 'test.hdf5'
+    data = {'x': np.arange(32, dtype=np.float32).reshape(2, 16), 'y': np.array([3, 4], np.uint8)}
+    with closing(HDF5Storage.create(space, capacity=None, cache_path=path, chunks=(2,),
+                                   compression={'x': 'blosc2-lz4'}, compression_level={'x': 3})) as storage:
+        storage.extend_length(2)
+        storage.set(slice(None), data)
+        filter_id, _, options, _ = storage.root['x'].id.get_create_plist().get_filter(0)
+        assert filter_id == plugin.Blosc2.filter_id and options[4:7] == (3, plugin.Blosc2.BITSHUFFLE, 1)
+        assert storage.root['y'].id.get_create_plist().get_nfilters() == 0
+    with closing(HDF5Storage.load_from(path, space, read_only=False)) as storage:
+        storage.extend_length(1)
+        storage.set(2, {'x': np.array(data['x'][1]), 'y': np.uint8(5)})
+        actual = storage.get(slice(None))
+        np.testing.assert_array_equal(actual['x'], np.vstack([data['x'], data['x'][1:]]))
+        np.testing.assert_array_equal(actual['y'], [3, 4, 5])
+
+
+def test_hdf5_missing_blosc2_on_create_explains_how_to_install(tmp_path, monkeypatch):
+    import builtins
+    from contextlib import closing
+
+    from unienv_data.storages import hdf5
+
+    original_import = builtins.__import__
+
+    def without_plugin(name, *args, **kwargs):
+        if name == 'hdf5plugin':
+            raise ModuleNotFoundError(name)
+        return original_import(name, *args, **kwargs)
+
+    space = BoxSpace(B, -10, 10, np.float32, shape=(16,))
+    hdf5._blosc2_plugin.cache_clear()
+    monkeypatch.setattr(builtins, '__import__', without_plugin)
+    ordinary = tmp_path / 'ordinary.hdf5'
+    with closing(HDF5Storage.create(space, capacity=2, cache_path=ordinary, compression='lzf')):
+        pass  # ordinary filters must not try to load the optional plugin
+    with closing(HDF5Storage.load_from(ordinary, space, capacity=2)):
+        pass
+    with pytest.raises(ImportError, match=r"unienv\[hdf5-fast\]"):
+        HDF5Storage.create(space, capacity=2, cache_path=tmp_path / 'missing.hdf5', compression='blosc2-lz4')
+
+
+def test_hdf5_blosc2_read_loads_plugin_in_a_fresh_process(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    pytest.importorskip('hdf5plugin')
+    space = BoxSpace(B, -10, 10, np.float32, shape=(16,))
+    buffer = ReplayBuffer.create(HDF5Storage, space, capacity=None, cache_path=tmp_path, compression='blosc2-lz4')
+    with closing(buffer.storage):
+        buffer.extend(np.ones((1, 16), np.float32))
+        buffer.dumps(tmp_path)
+    probe = """
+import builtins
+import sys
+import numpy as np
+from unienv_data.replay_buffer import ReplayBuffer
+from unienv_interface.backends.numpy import NumpyComputeBackend
+
+assert 'hdf5plugin' not in sys.modules
+if sys.argv[2] == 'missing':
+    original_import = builtins.__import__
+    def without_plugin(name, *args, **kwargs):
+        if name == 'hdf5plugin':
+            raise ModuleNotFoundError(name)
+        return original_import(name, *args, **kwargs)
+    builtins.__import__ = without_plugin
+try:
+    rb = ReplayBuffer.load_from(sys.argv[1], backend=NumpyComputeBackend)
+except ImportError as exc:
+    assert sys.argv[2] == 'missing' and 'unienv[hdf5-fast]' in str(exc), exc
+else:
+    assert sys.argv[2] == 'available' and 'hdf5plugin' in sys.modules
+    np.testing.assert_array_equal(rb.get_at(0), np.ones(16, np.float32))
+    rb.storage.close()
+"""
+    env = {**os.environ, 'HDF5_PLUGIN_PATH': ''}  # exercise Python plugin loading, not system discovery
+    for mode in ('available', 'missing'):
+        subprocess.run([sys.executable, '-c', probe, str(tmp_path), mode], env=env, check=True, timeout=30)

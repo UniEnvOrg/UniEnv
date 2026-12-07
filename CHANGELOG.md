@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- HDF5 replay writes now reuse per-leaf write setup. Newly created compressed datasets default to one row per chunk for small writes; existing files and explicit chunk layouts are unchanged.
+- Added opt-in HDF5 `compression="blosc2-lz4"` via `unienv[hdf5-fast]`. Existing codecs and the compression default are unchanged.
 - Added `ReplayBuffer.from_written_storage` to publish already-written contiguous rows and optional episode records in the standard replay format. When the storage tracks segment boundaries, adoption uses or validates them. HDF5 small appends now skip redundant resize and slice bookkeeping without changing the file format.
 - Plain WebSocket sends, including automatic control replies, now honor `send_timeout` (server default: 60 seconds without write progress, as for streams) on supported platforms. Only the stalled connection closes; local send timeouts surface as `TimeoutError`. Positive infinity disables the timeout, like `None`.
 - Exported `DEFAULT_MAX_FRAME_SIZE` and exposed the effective ceiling as `RemoteClient.max_frame_size`, using an optional handshake reply field without changing the protocol version.
