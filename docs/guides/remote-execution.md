@@ -164,8 +164,9 @@ never close those; it releases objects hosted with `register_factory`.
 - If the connection is lost, every pending and later call raises
   `ConnectionError`. **A call interrupted by a disconnect may or may not have run on
   the server**: nothing is retried, so check the state (or reset) after reconnecting.
-- `RemoteClient.connect(address, timeout=5.0)` bounds every call; a timed-out call
-  raises `TimeoutError` but keeps running on the server (the late reply is dropped).
+- `RemoteClient.connect(address, timeout=5.0)` bounds the wait for each call. A
+  timed-out single call raises `TimeoutError` but may keep running on the server;
+  see Components mode below for what happens on a batch timeout.
 - A client that stops reading its replies would block the worker it shares with
   others. `RemoteServer(send_timeout=60.0)` closes only the affected connection
   (`None` or positive infinity: wait forever). The timeout bounds time without
@@ -229,9 +230,12 @@ worker (for example, between physics ticks), or if the composition depends on
 concurrent changes to spaces or client-side rejection of intermediate values.
 On a host error the batch stops; `RemoteError.batch_index` and
 `RemoteError.batch_results` give the failing entry and its completed prefix.
-If the server detects a disconnect, it does not start another entry, but it
-cannot undo or interrupt one already running. A response timeout does not
-cancel the batch: never retry an unacknowledged mutation automatically.
+If a batch times out or the client cannot consume its replies, the client closes
+that connection. Once the server detects the disconnect, it does not start
+another entry, but it cannot undo or interrupt one already running. This also
+ends other calls and subscriptions on that connection. Reconnect and check the
+host state before taking another action; never retry an unacknowledged mutation
+automatically.
 
 `client.resources` lists every hosted resource with its descriptor (kind, callable
 methods, and links to its world, root node and children when those are hosted too;

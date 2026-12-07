@@ -134,8 +134,9 @@ class RemoteClient:
     is re-raised as :class:`RemoteError`; a lost connection raises
     ``ConnectionError``, in which case a call that was in flight may or may not
     have run on the server. ``timeout`` (seconds, ``None`` = wait forever) bounds
-    each call (or the wait for the next entry reply in a batch); a timed-out
-    call may keep running on the server.
+    each call (or the wait for the next entry reply in a batch). A timed-out
+    single call may keep running. A batch timeout closes this connection so the
+    server stops starting entries once it detects the disconnect.
 
     Objects the server hosts through ``register_factory`` are opened (built on the
     server if needed) the first time this client gets their proxy or calls them, and
@@ -339,6 +340,7 @@ class RemoteClient:
             return self._batch_individually(calls)
         pending = _PendingBatch()
         results = []
+        finished = False
         try:
             self._send_request(request_id, pending, frame)
             for index, (target, method, *_) in enumerate(calls):
@@ -360,19 +362,28 @@ class RemoteClient:
                         raise ConnectionError("Malformed batch status")
                     failed, *fields = failure
                     if fields == [MISSING_ELAPSED_TIME] and failed == index:
+                        finished = True
                         raise AssertionError(ELAPSED_TIME_ERROR)
                     if len(fields) != 3:
                         raise ConnectionError("Malformed batch error response")
+                    finished = True
                     raise RemoteError(*fields, batch_index=failed, batch_results=results)
-                if message[1] not in (OK, ERROR):
+                if message[1] == ERROR:
+                    finished = True  # request was rejected before the batch started
+                elif message[1] != OK:
                     raise ConnectionError("Malformed batch reply")
                 results.append(self._decode_response(message, buffers))
             # N successful entry frames already establish success; no additional
             # response deadline for the trailing success status.
+            finished = True
             return results
         finally:
             with self._lock:
                 self._pending.pop(request_id, None)
+            if not finished:
+                # Do not leave an unacknowledged batch running after a timeout or
+                # local reply error. The worker checks disconnects between entries.
+                self._shutdown(ConnectionError("Connection closed after an interrupted batch; reconnect before continuing"))
 
     def _apply_updates(self, updates: Dict[str, Any]) -> None:
         with self._lock:

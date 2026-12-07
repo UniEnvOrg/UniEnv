@@ -122,7 +122,9 @@ on failure. A marked tick returning null ends with
 `[id, 3, [index, "missing_elapsed_time"]]`. Indices are zero-based;
 validation errors run no prefix, and execution errors can leave a completed
 prefix. A client that has received all the entry results need not wait for the
-success status. A batch is not a transaction and a timeout doesn't cancel it.
+success status. If a batch times out, the client closes the connection so the
+server can skip unstarted entries. Disconnect detection is not instantaneous
+and cannot interrupt an entry in flight. A batch is not a transaction.
 
 ## Compression
 

@@ -118,6 +118,10 @@ def _remote_root(monkeypatch, *, batching=False, old_peer=False, asynchronous=Fa
         with connect(server, transport) as client:
             options = {} if batching is None else {'remote_batching': batching}
             env = WorldEnv(client.world('sim/world'), client.node('sim/node'), **options)
+            if old_peer:
+                # A composer that builds the executor and then falls back per entry
+                # would still have the same request count, but miss the fast path.
+                assert env._batch_calls is None
             requests = _requests(client, monkeypatch)
             env.reset()
             assert all(method != 'batch' for _, method, _ in requests)
@@ -153,7 +157,7 @@ def test_wholly_remote_step_trace_dtypes_and_count(monkeypatch, transport):
 
 def test_dynamic_dt_barrier_and_old_peer(monkeypatch):
     legacy, trace, calls = _remote_root(monkeypatch, asynchronous=True)
-    fallback, fallback_trace, fallback_calls = _remote_root(monkeypatch, batching=True, old_peer=True,
+    fallback, fallback_trace, fallback_calls = _remote_root(monkeypatch, batching=None, old_peer=True,
                                                             asynchronous=True)
     fused, fused_trace, fused_calls = _remote_root(monkeypatch, batching=True, asynchronous=True)
     _same_results(legacy, fallback)
@@ -307,8 +311,11 @@ def test_timeout_names_the_pending_entry_and_does_not_replay():
                 client._batch([_step(), _step(action='slow')])
             assert str(batch.value) == str(single.value)
             assert batch.value.batch_index == 1
-            client.timeout = None
-            client.env('probe').render()
+            assert client.closed
+            with pytest.raises(ConnectionError):
+                client.env('probe').render()
+        with server.connect() as verifier:
+            verifier.env('probe').render()  # fence the old worker queue
             assert host.count == 3
 
 
@@ -447,6 +454,7 @@ def test_host_error_has_identical_traceback_and_text_in_a_batch():
                 client._batch([_step(), _step(action='fail')])
             assert str(batch.value) == str(single.value)
             assert batch.value.batch_index == 1 and single.value.batch_index is None
+            assert not client.closed  # the host already stopped the batch
 
 
 def test_disconnect_stops_the_batch_at_the_inflight_entry(monkeypatch):
@@ -576,3 +584,129 @@ def test_aggregate_request_too_large_falls_back_before_sending(monkeypatch):
             results = client._batch([_step(action=action), _step(action=action)])
             assert [result[1] for result in results] == [1., 2.]
             assert seen == ['hello', 'step', 'step']
+
+
+def test_remote_world_alone_enables_tick_batching(monkeypatch):
+    world = _TraceWorld()
+    with RemoteServer() as server:
+        server.register('world', world)
+        with server.connect() as client:
+            proxy = client.world('world')
+            local = _HookNode(proxy, world.trace, 'local', 1)
+            requests = _requests(client, monkeypatch)
+            WorldEnv(proxy, local).step(None)
+            assert [method for _, method, _ in requests] == ['batch', 'batch']
+            assert all([entry[1] for entry in args[0]] == ['step', 'step'] for _, _, args in requests)
+            requests.clear()
+            WorldEnv(proxy, local, remote_batching=False).step(None)
+            assert [method for _, method, _ in requests] == ['step'] * 4
+
+
+@pytest.mark.parametrize('position', ['child', 'root'])
+def test_combined_proxy_alone_enables_batching_with_a_local_world(monkeypatch, position):
+    local_world, hosted_world = _TraceWorld(), _TraceWorld()
+    hosted = _HookNode(hosted_world, hosted_world.trace, 'hosted', 1)
+    hosted.pre_environment_step_priorities = {20, 10}
+    hosted.post_environment_step_priorities = {0, -5}
+    passive = WorldNode()
+    passive.name, passive.world = 'passive', local_world
+    with RemoteServer() as server:
+        server.register('node', hosted)
+        with server.connect() as client:
+            node = client.node('node')
+            node.world = local_world
+            if position == 'root':
+                combined = CombinedWorldNode('combined', [passive], root_node=node)
+            else:
+                combined = CombinedWorldNode('combined', [passive, node])
+            requests = _requests(client, monkeypatch)
+            WorldEnv(local_world, combined).step(None)
+            assert [method for _, method, _ in requests] == ['batch'] * 4 + ['get_info']
+            requests.clear()
+            WorldEnv(local_world, combined, remote_batching=False).step(None)
+            assert [method for _, method, _ in requests] == (
+                ['pre_environment_step'] * 2 + ['post_environment_step'] * 2
+            ) * 2 + ['get_info']
+
+
+@pytest.mark.parametrize('transport', ['memory', 'tcp', 'websocket'])
+def test_timeout_during_third_tick_stops_before_tick_four_and_its_hooks(monkeypatch, transport):
+    if transport == 'websocket':
+        pytest.importorskip('websockets')
+    from unienv_interface.remote.server import _Connection
+
+    disconnected = Event()
+    close = _Connection.close
+
+    def observe_close(connection):
+        close(connection)
+        disconnected.set()
+
+    monkeypatch.setattr(_Connection, 'close', observe_close)
+
+    class SlowWorld(_TraceWorld):
+        def __init__(self):
+            super().__init__()
+            self.entered, self.resume = Event(), Event()
+
+        def step(self):
+            dt = super().step()
+            if self.steps == 3:
+                self.entered.set()
+                assert self.resume.wait(5)
+            return dt
+
+    def run(batching):
+        disconnected.clear()
+        world = SlowWorld()
+        with RemoteServer() as server:
+            server.register_recursive('sim', WorldEnv(world, _TraceNode(world)))
+            with connect(server, transport, timeout=.15) as client:
+                env = WorldEnv(client.world('sim/world'), client.node('sim/node'), remote_batching=batching)
+                try:
+                    with pytest.raises(TimeoutError) as error:
+                        env.step(np.ones((2, 1), np.float32))
+                    assert world.entered.is_set(), 'the timeout must occur while tick three is in flight'
+                    assert client.closed is batching
+                    if batching:
+                        assert disconnected.wait(2)
+                        assert error.value.batch_index == 9
+                finally:
+                    world.resume.set()
+                with connect(server, transport) as verifier:
+                    verifier.env('sim').render()  # finish the in-flight tick on the same worker
+                assert world.steps == 3 and world.trace[-1] == ('tick', 3)
+                return str(error.value), world.trace
+
+    assert run(True) == run(False)
+
+
+def test_local_reply_decode_failure_abandons_unstarted_entries(monkeypatch):
+    from unienv_interface.remote.server import _Connection
+
+    disconnected, host = Event(), ProbeEnv()
+    close = _Connection.close
+
+    def observe_close(connection):
+        close(connection)
+        disconnected.set()
+
+    monkeypatch.setattr(_Connection, 'close', observe_close)
+    with RemoteServer() as server:
+        server.register('probe', host)
+        with server.connect() as client:
+            def refuse(*args):
+                # Let the worker enter the second call before rejecting the first result.
+                assert host.entered.wait(2)
+                raise TypeError('client could not decode the result')
+
+            monkeypatch.setattr(client, '_decode_response', refuse)
+            try:
+                with pytest.raises(TypeError, match='client could not decode'):
+                    client._batch([_step(), _step(action='block'), _step()])
+                assert client.closed and disconnected.wait(2)
+            finally:
+                host.release.set()
+        with server.connect() as verifier:
+            verifier.env('probe').render()
+            assert host.count == 2
