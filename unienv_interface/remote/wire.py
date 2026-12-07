@@ -216,6 +216,19 @@ class _Encoder:
             raise TypeError(f"Cannot send a value of type {type(value).__module__}.{type(value).__qualname__}") from None
         return self.array(np.asarray(array))
 
+    def document(self, value: Any, depth: int = 0) -> bytes:
+        return _dumps(self.value(value, depth)).encode()
+
+    def frame(self, document: bytes, max_size: Optional[int]) -> Tuple[List[Any], int]:
+        sizes = self.sizes
+        header = _HEAD.pack(len(sizes), len(document))
+        if sizes:
+            header += struct.pack(f"<{len(sizes)}Q", *sizes)
+        total = len(header) + len(document) + sum(sizes)
+        if max_size is not None and total > max_size:
+            raise ValueError(f"Frame of {total} bytes exceeds the {max_size}-byte limit")
+        return [header, document, *self.buffers], total
+
 
 def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None) -> Tuple[List[Any], int]:
     """Encode ``value`` into frame parts ``[header, json, *buffers]`` and the frame size.
@@ -224,15 +237,7 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None) ->
     sent before those arrays change. Raises ``TypeError`` for unsupported values.
     """
     encoder = _Encoder(copy)
-    document = _dumps(encoder.value(value, 0)).encode()
-    sizes = encoder.sizes
-    header = _HEAD.pack(len(sizes), len(document))
-    if sizes:
-        header += struct.pack(f"<{len(sizes)}Q", *sizes)
-    total = len(header) + len(document) + sum(sizes)
-    if max_size is not None and total > max_size:
-        raise ValueError(f"Frame of {total} bytes exceeds the {max_size}-byte limit")
-    return [header, document, *encoder.buffers], total
+    return encoder.frame(encoder.document(value), max_size)
 
 
 def dumps(value: Any) -> bytes:
@@ -349,9 +354,16 @@ class _Decoder:
                  allow_codecs: bool = True, lenient_spaces: bool = False) -> None:
         self.buffers = buffers
         self.used = [False] * len(buffers)
+        self.set_backend(backend, device)
+        self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
+
+    def set_backend(self, backend: Optional[ComputeBackend], device: Optional[object]) -> None:
         self.backend, self.device = backend, device
         self.convert = backend is not None and backend.simplified_name != "numpy"
-        self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
+
+    def finish(self) -> None:
+        if not all(self.used):
+            raise WireError("Frame has unreferenced buffers")
 
     def take(self, index: Any) -> Any:
         if type(index) is not int or not 0 <= index < len(self.buffers) or self.used[index]:
@@ -461,8 +473,7 @@ def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend]
     """
     decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces)
     value = decoder.value(node, 0)
-    if not all(decoder.used):
-        raise WireError("Frame has unreferenced buffers")
+    decoder.finish()
     return value
 
 

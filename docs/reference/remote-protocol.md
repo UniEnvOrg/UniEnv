@@ -98,6 +98,30 @@ execute one at a time, in arrival order. A descriptor's `world`, `node` and
 client last saw them; the server checks after `reset`, `reload`, `reload_stage2`,
 `after_reset` and `after_reload` calls. Clients ignore updates with a version not newer than theirs.
 
+### Optional batch feature (version 1)
+
+A client can offer `features={"batch": [1]}` in the version-2 `hello` kwargs.
+A supporting server selects it with `features={"batch": 1}` and includes an
+opaque integer `group` in the hosted resource descriptors (and later factory
+`open` descriptors). No selection means no batching. Group IDs only identify
+shared workers within a server; clients batch only on the same connection.
+
+`[id, "", "batch", [calls], {}]` contains 1–1024 calls of the form
+`[target, method, args, kwargs]`. All targets must share one group and be
+accessible to the connection. Each method must already be advertised on its
+target; no protocol methods are allowed inside a batch. The server validates
+the calls before executing them in order as one job and stops at the first error.
+It uses each target's backend/device for request arguments and the same result
+compression, space updates and event behavior as an individual call.
+
+The reply is `[id, 0, [entries, error]]`: each completed entry is `[value]` or
+`[value, updates]`; `error` is `null` on success or
+`[index, exception type name, message, formatted traceback]` at a failure.
+Indices are zero-based. Validation errors do not run a prefix; execution errors
+can leave a completed prefix. Framing errors and oversized replies follow the
+normal frame limits; an oversized reply is reported as an error and isn't split.
+A batch is not a transaction and a timeout doesn't cancel its calls.
+
 ## Compression
 
 `hello(compress={"image": "jpeg:90"})` asks the server to JPEG-encode (quality 90)

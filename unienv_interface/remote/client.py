@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from itertools import count
 from threading import Condition, Lock, RLock, Thread, current_thread
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
 from unienv_interface.backends.numpy import NumpyComputeBackend
 
 from . import wire
 from .errors import RemoteError
-from .protocol import ERROR, EVENT, PROTOCOL_VERSION
+from .protocol import BATCH_VERSION, ERROR, EVENT, PROTOCOL_VERSION
 from .transport import Transport, connect
 
 if TYPE_CHECKING:
@@ -158,9 +158,12 @@ class RemoteClient:
         self._reader.start()
         try:
             hello = self._request("", "hello", [], {"version": PROTOCOL_VERSION, "compress": compress,
-                                                    "factories": True,
+                                                    "factories": True, "features": {"batch": [BATCH_VERSION]},
                                                     "max_frame_size": transport.max_frame_size},
                                   timeout=30.0 if timeout is None else timeout, lenient_spaces=True)
+            features = hello.get("features")
+            batch = features.get("batch") if isinstance(features, dict) else None
+            self._supports_batch = type(batch) is int and batch == BATCH_VERSION
         except BaseException:
             self.close()
             raise
@@ -271,6 +274,31 @@ class RemoteClient:
         if len(result) > 1:
             self._apply_updates(result[1])
         return result[0]
+
+    def _batch(self, calls: Sequence[Tuple[str, str, List[Any], Dict[str, Any]]]) -> List[Any]:
+        """Issue same-group calls once; on an old peer issue those calls individually."""
+        results = []
+        if not calls:
+            return results
+        if not self._supports_batch:
+            for index, (target, method, args, kwargs) in enumerate(calls):
+                try:
+                    results.append(self._request(target, method, args, kwargs))
+                except RemoteError as exc:
+                    exc.batch_index, exc.batch_results = index, tuple(results)
+                    raise
+            return results
+        entries, error = self._request("", "batch", [[list(call) for call in calls]], {})
+        for entry in entries:
+            results.append(entry[0])
+            if len(entry) > 1:
+                self._apply_updates(entry[1])
+        if error is not None:
+            index, *fields = error
+            raise RemoteError(*fields, batch_index=index, batch_results=results)
+        if len(results) != len(calls):
+            raise ConnectionError("Incomplete batch response")
+        return results
 
     def _apply_updates(self, updates: Dict[str, Any]) -> None:
         with self._lock:

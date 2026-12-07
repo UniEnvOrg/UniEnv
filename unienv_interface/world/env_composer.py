@@ -4,6 +4,7 @@ from unienv_interface.env_base.env import Env, ContextType, ObsType, ActType, Re
 from unienv_interface.backends import BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.space.space_utils import batch_utils as sbu
 
+from ._step import STEP_HOOKS, _StepCalls
 from .world import World
 from unienv_interface.utils.control_util import is_integer_multiple
 from .node import WorldNode
@@ -38,8 +39,15 @@ class WorldEnv(Env[BArrayType, ContextType, ObsType, ActType, RenderFrame, BDevi
         ],
         *,
         render_mode: Optional[str] = 'auto',
+        remote_batching: bool = False,
     ):
-        """Bind a world and node tree into one stateful environment facade."""
+        """Bind a world and node tree into one stateful environment facade.
+
+        ``remote_batching`` groups adjacent same-worker proxy calls during a
+        step when the peer supports it. Local hooks and value dependencies
+        still run in order, and reset/reload use the normal path.
+        """
+        self._remote_batching = remote_batching
         if isinstance(node_or_nodes, WorldNode):
             self.node = node_or_nodes
         else:
@@ -250,6 +258,20 @@ class WorldEnv(Env[BArrayType, ContextType, ObsType, ActType, RenderFrame, BDevi
         # 5. Read final state
         return self._read_reset_result(mask)
 
+    def _step_phase(self, calls: _StepCalls, phase: str, dt: Any) -> None:
+        method = STEP_HOOKS[phase]
+        split_combined = (type(calls) is not _StepCalls and type(self.node) is CombinedWorldNode and method not in vars(self.node)
+                          and any(calls.key(node, method) is not None for node in self.node._all_nodes))
+        for priority in self._get_priority_order(phase):
+            if split_combined:
+                # Advancing the local counter must happen only after earlier calls succeed.
+                if self.node._advances_update_counter(phase, priority):
+                    calls.flush()
+                for node, node_dt in self.node._step_calls(phase, dt, priority):
+                    calls.call(node, method, node_dt, priority=priority)
+            else:
+                calls.call(self.node, method, dt, priority=priority)
+
     def step(
         self, action: ActType
     ) -> Tuple[
@@ -260,61 +282,63 @@ class WorldEnv(Env[BArrayType, ContextType, ObsType, ActType, RenderFrame, BDevi
         Dict[str, Any],
     ]:
         """Run one control step through the node/world composition."""
-        # 1. Set action
-        if self.node.action_space is not None:
-            self.node.set_next_action(action)
+        if self._remote_batching:
+            from unienv_interface.remote._batch import _BatchStepCalls
+            calls = _BatchStepCalls()
+        else:
+            calls = _StepCalls()
 
-        # 2. Update-level substep loop
+        if self.node.action_space is not None:
+            calls.call(self.node, 'set_next_action', action)
+
         actual_dt = None
         control_step_elapsed_time = None
+
+        def record_tick(dt):
+            nonlocal actual_dt, control_step_elapsed_time
+            assert dt is not None, "World.step() must return the elapsed time, not None."
+            actual_dt = dt
+            if control_step_elapsed_time is None:
+                control_step_elapsed_time = dt
+            else:
+                control_step_elapsed_time = control_step_elapsed_time + dt
+
         for _ in range(self._n_update_substeps):
-            for p in self._get_priority_order('pre_step'):
-                self.node.pre_environment_step(self._update_dt, priority=p)
+            self._step_phase(calls, 'pre_step', self._update_dt)
             for _ in range(self._n_world_substeps):
-                actual_dt = self.world.step()
-                assert actual_dt is not None, \
-                    "World.step() must return the elapsed time, not None."
-                if control_step_elapsed_time is None:
-                    control_step_elapsed_time = actual_dt
-                else:
-                    control_step_elapsed_time = control_step_elapsed_time + actual_dt
+                calls.call(self.world, 'step', _save=record_tick)
+            if self._update_dt is None:
+                calls.flush()  # post-step needs the last actual dt on the client
             post_dt = self._update_dt if self._update_dt is not None else actual_dt
-            for p in self._get_priority_order('post_step'):
-                self.node.post_environment_step(post_dt, priority=p)
+            self._step_phase(calls, 'post_step', post_dt)
 
-        # 3. Read results
-        obs = self.node.get_observation() if self.node.observation_space is not None else None
+        values: Dict[str, Any] = {}
+        # A local observation gate must see pending proxy updates, if any. The
+        # remote root's step metadata/spaces are otherwise stable during a step.
+        if calls.key(self.node, 'get_observation') is None:
+            calls.flush()
+        if self.node.observation_space is not None:
+            calls.call(self.node, 'get_observation', _save=lambda value: values.__setitem__('get_observation', value))
+        for method, gate, default, dtype in (
+            ('get_reward', 'has_reward', 0.0, 'default_floating_dtype'),
+            ('get_termination', 'has_termination_signal', False, 'default_boolean_dtype'),
+            ('get_truncation', 'has_truncation_signal', False, 'default_boolean_dtype'),
+        ):
+            if getattr(self.node, gate):
+                calls.call(self.node, method, _save=lambda value, m=method: values.__setitem__(m, value))
+            elif self.batch_size is not None:
+                values[method] = self.backend.zeros(
+                    (self.batch_size,), dtype=getattr(self.backend, dtype), device=self.device
+                )
+            else:
+                values[method] = default
+        calls.call(self.node, 'get_info', _save=lambda value: values.__setitem__('get_info', value))
+        calls.flush()
 
-        if self.node.has_reward:
-            reward = self.node.get_reward()
-        elif self.batch_size is not None:
-            reward = self.backend.zeros(
-                (self.batch_size,), dtype=self.backend.default_floating_dtype, device=self.device
-            )
-        else:
-            reward = 0.0
-
-        if self.node.has_termination_signal:
-            terminated = self.node.get_termination()
-        elif self.batch_size is not None:
-            terminated = self.backend.zeros(
-                (self.batch_size,), dtype=self.backend.default_boolean_dtype, device=self.device
-            )
-        else:
-            terminated = False
-
-        if self.node.has_truncation_signal:
-            truncated = self.node.get_truncation()
-        elif self.batch_size is not None:
-            truncated = self.backend.zeros(
-                (self.batch_size,), dtype=self.backend.default_boolean_dtype, device=self.device
-            )
-        else:
-            truncated = False
-
-        info = dict(self.node.get_info() or {})
+        info = dict(values['get_info'] or {})
         info['control_step_elapsed_time'] = control_step_elapsed_time
-        return obs, reward, terminated, truncated, info
+        return (values.get('get_observation'), values['get_reward'], values['get_termination'],
+                values['get_truncation'], info)
 
     def render(self) -> RenderFrame | Sequence[RenderFrame] | None:
         """Render via the root node when rendering is enabled."""

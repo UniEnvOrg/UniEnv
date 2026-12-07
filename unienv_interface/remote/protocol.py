@@ -8,6 +8,8 @@ Event:     ``[subscription, EVENT, [kind, sequence, value]]``
 from typing import Dict, FrozenSet, Tuple
 
 PROTOCOL_VERSION: int = 2
+BATCH_VERSION: int = 1
+MAX_BATCH_CALLS: int = 1024
 
 OK, ERROR, EVENT = 0, 1, 2
 

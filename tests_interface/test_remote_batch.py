@@ -1,0 +1,362 @@
+"""Batch negotiation, same-worker execution, and composed-step order."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import numpy as np
+import pytest
+
+from tests_common.env_worlds import CounterNode, SimWorld
+from tests_common.remote_envs import ProbeEnv, connect
+from unienv_interface.remote import PROTOCOL_VERSION, RemoteError, RemoteServer, wire
+from unienv_interface.remote.transport import MemoryTransport
+from unienv_interface.world import WorldEnv
+from unienv_interface.world.node import WorldNode
+from unienv_interface.world.nodes.combined_node import CombinedWorldNode
+
+
+class _TraceWorld(SimWorld):
+    def __init__(self, *, asynchronous=False):
+        super().__init__(None if asynchronous else .01, batch_size=2)
+        self.trace = []
+        self.dt = np.zeros(2, np.float32)
+        self.fail = None
+
+    def step(self):
+        self.steps += 1
+        self.trace.append(('tick', self.steps))
+        if self.steps == self.fail:
+            raise ValueError('tick failed')
+        self.dt[:] = (.0625 * self.steps, .125 * self.steps)
+        return self.dt  # same buffer each tick
+
+
+class _TraceNode(CounterNode):
+    def __init__(self, world, *, asynchronous=False):
+        super().__init__(world, control_timestep=None if asynchronous else .04,
+                         update_timestep=None if asynchronous else .02, with_signals=True)
+        self.pre_environment_step_priorities = {20, 0}
+        self.post_environment_step_priorities = {10, -5}
+
+    def set_next_action(self, action):
+        self.world.trace.append(('action', str(action.dtype), action.tolist()))
+        super().set_next_action(action)
+
+    def pre_environment_step(self, dt, *, priority=0):
+        self.world.trace.append(('pre', priority, dt))
+
+    def post_environment_step(self, dt, *, priority=0):
+        self.world.trace.append(('post', priority, dt.tolist() if isinstance(dt, np.ndarray) else dt))
+        super().post_environment_step(dt, priority=priority)
+
+    def get_observation(self):
+        self.world.trace.append(('observation',))
+        return self.value  # the next getter deliberately mutates it
+
+    def get_reward(self):
+        self.world.trace.append(('reward',))
+        self.value[:, 0] += 2
+        return super().get_reward()
+
+    def get_termination(self):
+        self.world.trace.append(('termination',))
+        return super().get_termination()
+
+    def get_truncation(self):
+        self.world.trace.append(('truncation',))
+        return super().get_truncation()
+
+    def get_info(self):
+        self.world.trace.append(('info',))
+        return {'control_step_elapsed_time': -1}
+
+
+class _LegacyServer(RemoteServer):
+    def _protocol_call(self, connection, method, args, kwargs):
+        if method == 'hello':
+            kwargs = {k: v for k, v in kwargs.items() if k != 'features'}
+        return super()._protocol_call(connection, method, args, kwargs)
+
+
+def _requests(client, monkeypatch):
+    requests = []
+    request = client._request
+
+    def counted(target, method, args, kwargs, **options):
+        requests.append((target, method, args))
+        return request(target, method, args, kwargs, **options)
+
+    monkeypatch.setattr(client, '_request', counted)
+    return requests
+
+
+def _same_results(a, b):
+    if isinstance(a, np.ndarray):
+        assert isinstance(b, np.ndarray) and a.dtype == b.dtype
+        np.testing.assert_array_equal(a, b)
+    elif isinstance(a, dict):
+        assert a.keys() == b.keys()
+        for k in a:
+            _same_results(a[k], b[k])
+    elif isinstance(a, tuple):
+        assert len(a) == len(b)
+        for x, y in zip(a, b):
+            _same_results(x, y)
+    else:
+        assert type(a) is type(b) and a == b
+
+
+def _remote_root(monkeypatch, *, batching=False, old_peer=False, asynchronous=False,
+                 transport='memory', fail=None):
+    world = _TraceWorld(asynchronous=asynchronous)
+    world.fail = fail
+    node = _TraceNode(world, asynchronous=asynchronous)
+    with (_LegacyServer if old_peer else RemoteServer)() as server:
+        server.register('sim/world', world)
+        server.register('sim/node', node)
+        with connect(server, transport) as client:
+            env = WorldEnv(client.world('sim/world'), client.node('sim/node'), remote_batching=batching)
+            requests = _requests(client, monkeypatch)
+            env.reset()
+            assert all(method != 'batch' for _, method, _ in requests)
+            requests.clear()
+            world.trace.clear()
+            action = np.array([[.25], [.5]], np.float32)
+            if fail is None:
+                value = env.step(action)
+            else:
+                with pytest.raises(RemoteError) as error:
+                    env.step(action)
+                value = (error.value.type, error.value.message, error.value.batch_index)
+            return value, world.trace.copy(), requests.copy()
+
+
+@pytest.mark.parametrize('transport', ['memory', 'tcp', 'websocket'])
+def test_wholly_remote_step_trace_dtypes_and_count(monkeypatch, transport):
+    if transport == 'websocket':
+        pytest.importorskip('websockets')
+    legacy, trace, calls = _remote_root(monkeypatch, transport=transport)
+    fused, fused_trace, fused_calls = _remote_root(monkeypatch, batching=True, transport=transport)
+    _same_results(legacy, fused)
+    assert trace == fused_trace
+    assert trace[:7] == [('action', 'float32', [[.25], [.5]]), ('pre', 20, .02), ('pre', 0, .02),
+                         ('tick', 1), ('tick', 2), ('post', 10, .02), ('post', -5, .02)]
+    assert trace[-5:] == [(x,) for x in ('observation', 'reward', 'termination', 'truncation', 'info')]
+    np.testing.assert_array_equal(fused[4]['control_step_elapsed_time'], np.array([.625, 1.25], np.float32))
+    np.testing.assert_array_equal(fused[0], np.array([[1], [2]], np.float32))
+    assert len(calls) == 18
+    assert [m for _, m, _ in fused_calls] == ['batch']
+    assert [(target, method) for target, method, *_ in fused_calls[0][2][0]] == [x[:2] for x in calls]
+
+
+def test_dynamic_dt_barrier_and_old_peer(monkeypatch):
+    legacy, trace, calls = _remote_root(monkeypatch, asynchronous=True)
+    fallback, fallback_trace, fallback_calls = _remote_root(monkeypatch, batching=True, old_peer=True,
+                                                            asynchronous=True)
+    fused, fused_trace, fused_calls = _remote_root(monkeypatch, batching=True, asynchronous=True)
+    _same_results(legacy, fallback)
+    _same_results(legacy, fused)
+    assert trace == fallback_trace == fused_trace
+    assert ('pre', 20, None) in trace and ('post', 10, [.0625, .125]) in trace
+    assert [x[:2] for x in calls] == [x[:2] for x in fallback_calls]
+    assert len(calls) == 11
+    assert [m for _, m, _ in fused_calls] == ['batch', 'batch']
+    assert fused_calls[0][2][0][-1][:2] == ['sim/world', 'step']
+
+
+def test_composed_step_stops_at_host_error(monkeypatch):
+    legacy, trace, _ = _remote_root(monkeypatch, fail=2)
+    fused, fused_trace, requests = _remote_root(monkeypatch, batching=True, fail=2)
+    assert fused[:2] == legacy[:2] == ('ValueError', 'tick failed')
+    assert fused[2] == 4
+    assert fused_trace == trace and trace[-1] == ('tick', 2)
+    assert [m for _, m, _ in requests] == ['batch']
+
+
+class _HookNode(WorldNode):
+    def __init__(self, world, trace, name, ratio):
+        self.world, self.trace, self.name = world, trace, name
+        self.control_timestep, self.update_timestep = .04, .02 * ratio
+        self.pre_environment_step_priorities = {20}
+        self.post_environment_step_priorities = {0}
+
+    def pre_environment_step(self, dt, *, priority=0):
+        self.trace.append(('pre', self.name, priority, dt))
+
+    def post_environment_step(self, dt, *, priority=0):
+        self.trace.append(('post', self.name, priority, dt))
+
+
+def _mixed_step(batching, monkeypatch):
+    world = _TraceWorld()
+    with RemoteServer() as server:
+        server.register('world', world)
+        for name, ratio in [('a', 1), ('c', 1), ('d', 2), ('e', 1)]:
+            server.register(name, _HookNode(world, world.trace, name, ratio))
+        with server.connect() as client, server.connect() as other:
+            rw = client.world('world')
+            nodes = [client.node('a'), _HookNode(rw, world.trace, 'b', 1), client.node('c'), client.node('d')]
+            other_root = other.node('e')
+            # The same hosted world, viewed through a second connection for the root's callbacks.
+            other_root.world = rw
+            root = CombinedWorldNode('root', nodes, root_node=other_root)
+            env = WorldEnv(rw, root, remote_batching=batching)
+            requests = _requests(client, monkeypatch)
+            other_requests = _requests(other, monkeypatch)
+            env.reset()
+            requests.clear()
+            other_requests.clear()
+            output = env.step(None)
+            return output, list(world.trace), requests, other_requests
+
+
+def test_mixed_ties_ratios_local_and_connection_barriers(monkeypatch):
+    legacy, trace, calls, other = _mixed_step(False, monkeypatch)
+    fused, fused_trace, fused_calls, fused_other = _mixed_step(True, monkeypatch)
+    _same_results(legacy, fused)
+    assert trace == fused_trace
+    assert trace[:7] == [('pre', 'a', 20, .02), ('pre', 'b', 20, .02), ('pre', 'c', 20, .02),
+                         ('pre', 'd', 20, .04), ('pre', 'e', 20, .02), ('tick', 1), ('tick', 2)]
+    assert [call[:2] for call in other] == [call[:2] for call in fused_other]
+    assert all(method != 'batch' for _, method, _ in fused_other)
+    batches = [args[0] for _, method, args in fused_calls if method == 'batch']
+    assert batches[0] == [['c', 'pre_environment_step', [.02], {'priority': 20}],
+                          ['d', 'pre_environment_step', [.04], {'priority': 20}]]
+    assert (len(calls) + len(other), len(fused_calls) + len(fused_other)) == (22, 16)
+
+
+def _step(name='probe', action=None):
+    return name, 'step', [action], {}
+
+
+@pytest.mark.parametrize('index', [0, 1, 2])
+def test_error_position_prefix_and_no_later_calls(index):
+    host = ProbeEnv()
+    with RemoteServer() as server:
+        server.register('probe', host)
+        with server.connect() as client:
+            calls = [_step(action='fail' if i == index else None) for i in range(3)]
+            with pytest.raises(RemoteError) as error:
+                client._batch(calls)
+            exc = error.value
+            assert (exc.type, exc.message, exc.batch_index) == ('ValueError', 'step failed on purpose', index)
+            assert 'Traceback' in exc.remote_traceback
+            assert len(exc.batch_results) == host.count == index
+            for i, result in enumerate(exc.batch_results, 1):
+                np.testing.assert_array_equal(result[0], np.full(2, i, np.float32))
+
+
+def test_batch_preflight_checks_all_groups_allowlist_and_lease():
+    with RemoteServer() as server:
+        first, second = ProbeEnv(), ProbeEnv()
+        server.register('probe', first)
+        server.register('second', second)
+        server.register_factory('factory', ProbeEnv)
+        with server.connect() as client:
+            for wrong, kind in [(_step('second'), 'ValueError'), (_step('factory'), 'PermissionError'),
+                                (('probe', 'close', [], {}), 'AttributeError')]:
+                with pytest.raises(RemoteError) as error:
+                    client._batch([_step(), wrong])
+                assert (error.value.type, error.value.batch_index, error.value.batch_results) == (kind, 1, ())
+                assert first.count == second.count == 0
+
+
+def test_batch_applies_earlier_space_updates_on_error():
+    with RemoteServer() as server:
+        server.register('probe', ProbeEnv())
+        with server.connect() as client:
+            env = client.env('probe')
+            with pytest.raises(RemoteError) as error:
+                client._batch([('probe', 'reset', [], {'size': 4}), _step(action='fail')])
+            assert env.observation_space.shape == (4,)
+            assert error.value.batch_results[0][1].shape == (4,)
+
+
+def test_batch_timeout_is_one_wait_and_never_replays():
+    host = ProbeEnv()
+    with RemoteServer() as server:
+        server.register('probe', host)
+        with server.connect() as client:
+            client.timeout = .05
+            try:
+                with pytest.raises(TimeoutError, match='server.batch'):
+                    client._batch([_step(action='block'), _step()])
+                assert host.entered.wait(1)
+            finally:
+                host.release.set()
+            client.timeout = 2
+            client.env('probe').render()  # same worker: drains the earlier batch first
+            assert host.count == 2
+
+
+def test_oversize_batch_reply_errors_before_running_another_entry():
+    host = ProbeEnv(size=1800)
+    with RemoteServer(max_frame_size=12000) as server:
+        server.register('probe', host)
+        with server.connect() as client:
+            with pytest.raises(RemoteError, match='Batch reply exceeds the frame limit at entry 1'):
+                client._batch([_step()] * 3)
+            assert host.count == 2
+            assert client.env('probe').step(None)[0].shape == (1800,)
+
+
+def test_batch_snapshots_large_live_values_before_later_calls():
+    from tests_common.remote_envs import LiveImageEnv
+
+    host = LiveImageEnv(image_shape=(64, 64, 3))
+    with RemoteServer() as server:
+        server.register('probe', host)
+        with server.connect() as client:
+            calls = [_step(action=np.ones(3, np.float32))] * 2
+            first, second = client._batch(calls)
+            assert first[0]['image'].dtype == second[0]['image'].dtype == np.uint8
+            assert np.all(first[0]['image'] == 1) and np.all(second[0]['image'] == 2)
+
+
+def test_legacy_client_sees_no_batch_descriptors_or_permissions():
+    with RemoteServer() as server:
+        server.register('probe', ProbeEnv())
+        client, transport = MemoryTransport.pair()
+        try:
+            server._accept(transport)
+            client.send(*wire.encode([1, '', 'hello', [], {'version': PROTOCOL_VERSION}]))
+            document, buffers = client.recv()
+            _, status, hello = wire.restore(wire.parse(document), buffers)
+            assert status == 0
+            assert 'features' not in hello and 'group' not in hello['resources']['probe']
+            client.send(*wire.encode([2, '', 'batch', [[list(_step())]], {}]))
+            document, buffers = client.recv()
+            _, status, error = wire.restore(wire.parse(document), buffers)
+            assert status == 1 and 'not negotiated' in error[1]
+        finally:
+            client.close()
+
+
+def test_same_group_worker_does_not_interleave_another_request(monkeypatch):
+    class TracedEnv(ProbeEnv):
+        def step(self, action):
+            trace.append(action)
+            return super().step(action)
+
+    host, trace, queued = TracedEnv(), [], Event()
+    with RemoteServer() as server:
+        server.register('probe', host)
+        dispatch = server._dispatch
+
+        def observed(connection, message, buffers):
+            dispatch(connection, message, buffers)
+            if message[1:] == ['probe', 'step', ['other'], {}]:
+                queued.set()
+
+        monkeypatch.setattr(server, '_dispatch', observed)
+        with server.connect() as first, server.connect() as second, ThreadPoolExecutor() as pool:
+            batch = pool.submit(first._batch, [_step(action='block'), _step(action='inside')])
+            try:
+                assert host.entered.wait(2)
+                single = pool.submit(second.env('probe').step, 'other')
+                assert queued.wait(2)
+            finally:
+                host.release.set()
+            batch.result(timeout=2)
+            single.result(timeout=2)
+            assert trace == ['block', 'inside', 'other']

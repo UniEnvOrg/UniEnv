@@ -9,6 +9,11 @@ Transports: TCP and Unix domain sockets (standard library), WebSocket
 
 ## Hosting an environment
 
+Prefer hosting the whole env as a `RemoteEnv` whenever it can live on the
+host. Each `step`, `reset`, `reload` (if supported) and `render` is already one
+RPC, with the hosted env's wrappers and lifecycle intact. Use components mode
+when some world/node composition needs to stay local or span hosts.
+
 ```python
 from unienv_interface.remote import RemoteServer
 
@@ -191,8 +196,9 @@ built from, use `server.register_recursive(name, env)`: for an env built on a
 and every child node as `<node name>/<child name>` (for example
 `robot/node/camera`). You can also register individual worlds and nodes yourself
 with `register`; objects that share a world always run on the same worker.
-Compose them with a plain local `WorldEnv` (or a local combination of remote child
-nodes); each lifecycle hook is then one remote call:
+Compose them with a local `WorldEnv`. This mode is useful if, for example, the
+physics world and an action node are remote but a task node lives on the client.
+By default each component method is a separate RPC:
 
 ```python
 from unienv_interface.world import WorldEnv
@@ -202,7 +208,27 @@ server.register_recursive("robot", make_env())   # on the server
 world = client.world("robot/world")
 env = WorldEnv(world, client.node("robot/node"))   # the whole node tree
 env = WorldEnv(world, [client.node("robot/node/arm"), client.node("robot/node/camera")])
+# LocalTaskNode is defined in your application; its hooks still run here.
+env = WorldEnv(world, [client.node("robot/node/arm"), LocalTaskNode(world)], remote_batching=True)
 ```
+
+`WorldEnv(..., remote_batching=True)` groups adjacent step calls on the same
+connection and server worker. Priority and tie order are unchanged: any local
+hook, different worker/connection, or value dependency ends the pending batch.
+For example, an asynchronous post-step hook needs the tick's actual elapsed
+time. A wholly remote world/root in components mode can fit in one batch; mixed
+steps may take several RPCs. Reset, reload and render are not batched. Older
+peers use the usual per-call path; the default `False` also keeps that path.
+
+The client's response timeout applies to each batch. Its calls run in order
+without another request on that worker interleaving, but are not transactional.
+On a host error the batch stops, and `RemoteError.batch_index` and
+`RemoteError.batch_results` give the failing entry and its completed prefix.
+Never retry a batch automatically after a timeout or lost reply; it can still
+run on the host. A reply over the frame limit is also an error, not an invitation
+to reissue the calls. Use the default per-call path for compositions that depend
+on inter-RPC timing, concurrent changes to spaces, or the client rejecting an
+intermediate result before the next call has run.
 
 `client.resources` lists every hosted resource with its descriptor (kind, callable
 methods, and links to its world, root node and children when those are hosted too;
