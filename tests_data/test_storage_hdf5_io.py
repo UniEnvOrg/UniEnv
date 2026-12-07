@@ -284,3 +284,26 @@ def test_read_sorted_unique_rows_matches_fancy_indexing(tmp_path, n_rows, row_sh
             np.testing.assert_array_equal(read_sorted_unique_rows(dataset, index), data[index])
         np.testing.assert_array_equal(read_sorted_unique_rows(dataset, np.arange(10, 30)), data[10:30])
         assert read_sorted_unique_rows(dataset, np.zeros(0, np.int64)).shape == (0, *row_shape)
+
+
+@pytest.mark.parametrize('index, start, stop', [(slice(1, 3), 1, 3), (slice(-3, 99), 2, 5)])
+def test_hdf5_contiguous_write_stays_on_low_level_path(tmp_path, monkeypatch, index, start, stop):
+    from contextlib import closing
+
+    from unienv_data.storages import hdf5
+
+    space = BoxSpace(B, -10.0, 10.0, np.float32, shape=(2,))
+    rows = np.ones((stop - start, 2), dtype=np.float32)
+    write_rows = hdf5.write_rows
+    seen = []
+
+    def check_write(dataset, first, value, num_rows=None):
+        seen.append((first, num_rows))
+        assert write_rows(dataset, first, value, num_rows), 'ordinary numeric slice fell back to h5py indexing'
+        return True
+
+    monkeypatch.setattr(hdf5, 'write_rows', check_write)
+    with closing(HDF5Storage.create(space, capacity=5, cache_path=tmp_path / 'rows.hdf5')) as storage:
+        storage.set(index, rows)
+        assert seen == [(start, stop - start)]
+        np.testing.assert_array_equal(storage.get(index), rows)

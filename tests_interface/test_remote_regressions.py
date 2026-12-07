@@ -13,7 +13,7 @@ import pytest
 from unienv_interface.backends.numpy import NumpyComputeBackend as B
 from unienv_interface.remote import RemoteClient, RemoteServer, wire
 from unienv_interface.remote.compression import JpegCodec
-from unienv_interface.remote.transport import MemoryTransport
+from unienv_interface.remote.transport import MemoryTransport, _NONBLOCKING_SEND
 from unienv_interface.remote.wire import WireError
 from unienv_interface.space import BoxSpace
 
@@ -210,6 +210,7 @@ def test_subscribe_processed_after_the_connection_closed_is_ignored():
 
 # ---------------------------------------------------------------------------- 5: a peer that stops reading
 
+@pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
 @pytest.mark.parametrize("scheme", ["tcp", "ws"])
 def test_a_peer_that_stops_reading_does_not_stall_the_other_clients(scheme, caplog):
     from unienv_interface.remote.transport import connect as transport_connect
@@ -233,9 +234,50 @@ def test_a_peer_that_stops_reading_does_not_stall_the_other_clients(scheme, capl
                 assert time.monotonic() - started < 8
                 wait_for(lambda: len(server._connections) == 1)
                 if scheme == "ws":
-                    assert "WebSocket send exceeded" in caplog.text  # typed TimeoutError, not peer disconnect
+                    assert "WebSocket send stalled" in caplog.text  # typed TimeoutError, not peer disconnect
             finally:
                 stalled.close()
+
+
+@pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
+def test_websocket_large_replies_survive_a_slow_but_steady_link():
+    import socket
+    from urllib.parse import urlsplit
+
+    from unienv_interface.remote import WebSocketTransport
+    from tests_common.remote_envs import LiveImageEnv
+
+    ws = pytest.importorskip("websockets.sync.client")
+    rate = 6_000_000  # bytes per second, ~3.1 seconds per reply
+    image_shape = (2500, 2500, 3)  # 18.75 MB of raw image data per step
+    timeout = 2.0
+
+    class ThrottledSocket(socket.socket):
+        def recv(self, size, flags=0):
+            data = super().recv(size, flags)
+            if data:
+                time.sleep(len(data) / rate)
+            return data
+
+    with RemoteServer(send_timeout=timeout) as server:
+        server.register("cam", LiveImageEnv(image_shape=image_shape))
+        address = server.listen("ws://127.0.0.1:0")
+        endpoint = urlsplit(address)
+        with ThrottledSocket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+            sock.connect((endpoint.hostname, endpoint.port))
+            with ws.connect(address, sock=sock, compression=None, max_size=None, close_timeout=1) as connection:
+                with RemoteClient(WebSocketTransport(connection), timeout=12) as client:
+                    # Don't let the kernel buffer the whole reply before the deadline.
+                    server._connections[0].transport.connection.socket.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+                    camera = client.env("cam")
+                    for i in (1, 2):
+                        started = time.monotonic()
+                        observation, _, _, _, info = camera.step(np.zeros(3, np.float32))
+                        assert time.monotonic() - started > timeout
+                        assert info["steps"] == i and observation["image"].shape == image_shape
+                        assert np.all(observation["image"] == i)
 
 
 def test_rpc_preserves_local_send_timeout(monkeypatch):
@@ -251,11 +293,29 @@ def test_rpc_preserves_local_send_timeout(monkeypatch):
             assert client.closed
 
 
-def test_send_timeout_validation():
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), -float("inf")])
+def test_send_timeout_validation(invalid):
+    from unienv_interface.remote import Transport
+
     with pytest.raises(ValueError, match="send_timeout"):
-        RemoteServer(send_timeout=0)
-    with RemoteServer(send_timeout=None) as server:
+        RemoteServer(send_timeout=invalid)
+    transport = Transport()
+    with pytest.raises(ValueError, match="send_timeout"):
+        transport.send_timeout = invalid
+
+
+@pytest.mark.parametrize("scheme", ["tcp", "ws"])
+def test_infinite_send_timeout_is_disabled(scheme):
+    if scheme == "ws":
+        pytest.importorskip("websockets")
+    with RemoteServer(send_timeout=float("inf")) as server:
         assert server.send_timeout is None
+        server.register("sim", ProbeEnv())
+        address = server.listen(f"{scheme}://127.0.0.1:0")
+        with RemoteClient.connect(address, timeout=5) as client:
+            client.transport.send_timeout = float("inf")
+            assert client.transport.send_timeout is None
+            assert client.env("sim").step(ACTION)[1] == 1.0
 
 
 # ---------------------------------------------------------------------------- 6: dtypes the client backend lacks

@@ -20,7 +20,7 @@ from unienv_interface.world.world import World
 from . import wire
 from .protocol import (ATTRIBUTES, ERROR, EVENT, METHODS, OK, OPTIONAL_METHODS, PRIORITIES, PROTOCOL_VERSION,
                        PUBLISHED_METHODS, RESET_METHODS, SPACES)
-from .transport import Listener, MemoryTransport, Transport, listen
+from .transport import Listener, MemoryTransport, Transport, _normalize_send_timeout, listen
 
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
@@ -257,15 +257,22 @@ class RemoteServer:
     opens it and closed once no client uses it.
 
     Replies are sent from the worker, so a client that stops reading would stall every
-    client of that worker. ``send_timeout`` bounds time without write progress for TCP
-    and Unix sockets (where supported), or the duration of each WebSocket send. On
-    expiry only that connection is closed. ``None`` disables the timeout.
+    client of that worker. ``send_timeout`` bounds time without write progress on TCP,
+    Unix and plain WebSocket sockets where supported (see :class:`Transport`). On
+    expiry only that connection is closed. ``None`` or positive infinity disables it.
     """
+
+    @property
+    def send_timeout(self) -> Optional[float]:
+        """Write-idle timeout for new connections; ``None`` disables it."""
+        return self._send_timeout
+
+    @send_timeout.setter
+    def send_timeout(self, value: Optional[float]) -> None:
+        self._send_timeout = _normalize_send_timeout(value)
 
     def __init__(self, *, max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
                  send_timeout: Optional[float] = 60.0) -> None:
-        if send_timeout is not None and not send_timeout > 0:
-            raise ValueError(f"send_timeout must be > 0 seconds or None, got {send_timeout!r}")
         self.max_frame_size, self.send_timeout = max_frame_size, send_timeout
         self._resources: Dict[str, _Resource] = {}
         self._factories: Dict[str, _Factory] = {}

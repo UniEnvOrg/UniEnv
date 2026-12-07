@@ -163,11 +163,12 @@ never close those; it releases objects hosted with `register_factory`.
   raises `TimeoutError` but keeps running on the server (the late reply is dropped).
 - A client that stops reading its replies would block the worker it shares with
   others. `RemoteServer(send_timeout=60.0)` closes only the affected connection
-  (`None`: wait forever). The timeout bounds time without write progress for TCP
-  and Unix streams where supported, or the duration of a whole WebSocket send.
+  (`None` or positive infinity: wait forever). The timeout bounds time without
+  write progress, not the total duration of a send, on TCP, Unix and plain
+  WebSocket sockets on platforms with `MSG_DONTWAIT`, `sendmsg` and `poll`.
   Clients can set `client.transport.send_timeout` too; if their send times out it
-  raises `TimeoutError` and the connection cannot be reused. A timed-out send may
-  have partially reached the peer, so don't blindly retry the call.
+  raises `TimeoutError` and the connection cannot be reused. A timed-out send
+  may or may not have been delivered, so don't blindly retry the call.
 - A malformed or hostile request closes only its own connection; the server and its
   other clients keep running. Hosted code that raises anything, even `SystemExit`,
   is reported to the caller and the worker keeps serving.

@@ -81,3 +81,31 @@ def test_cannot_adopt_inconsistent_counts_partitions_or_records(tmp_path):
         storage.extend_length(2)
         with pytest.raises(ValueError, match='unbounded storage'):
             ReplayBuffer.from_written_storage(storage, 1)
+
+
+@pytest.mark.parametrize('problem', ['same storage', 'open storage segment', 'open replay segment', 'column view'])
+def test_adoption_requires_a_separate_closed_episode_buffer(tmp_path, problem):
+    from unienv_interface.space import DictSpace
+
+    space = DictSpace(NB, {'step': STEP})
+    with closing(HDF5Storage.create(space, cache_path=tmp_path / 'rows.hdf5', capacity=2)) as rows, \
+            closing(HDF5Storage.create(space, cache_path=tmp_path / 'records.hdf5', capacity=2)) as records:
+        rows.set(0, {'step': ROWS[0]})
+        records.set(0, {'step': ROWS[0]})
+        if problem == 'same storage':
+            episodes = ReplayBuffer.from_written_storage(rows, 1)
+            message = 'separate backing storage'
+        elif problem == 'open storage segment':
+            episodes = ReplayBuffer.from_written_storage(records, 1)
+            records.mark_segment_start(1)
+            message = 'episodes has an open segment'
+        elif problem == 'open replay segment':
+            episodes = ReplayBuffer.from_written_storage(records, 0)
+            episodes.append({'step': ROWS[0]})
+            records.mark_segment_end()  # closed at the storage level only
+            message = 'episodes has an open segment'
+        else:
+            episodes = ReplayBuffer.from_written_storage(records, 1).get_column(['step'])
+            message = 'cannot adopt a column view'
+        with pytest.raises((ValueError, RuntimeError), match=f'(?i){message}'):
+            ReplayBuffer.from_written_storage(rows, 1, episodes=episodes)

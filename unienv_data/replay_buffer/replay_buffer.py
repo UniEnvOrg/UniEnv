@@ -437,11 +437,15 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         storage, ``count`` must equal its length (there is no preallocated tail). The space
         comes from the storage; the caller is responsible for having written valid data.
 
-        ``segment_lengths`` partitions those rows into closed segments in order (one segment
-        by default for nonempty storage). If ``episodes`` is supplied, it must be a separate
-        replay buffer with one record per segment in logical order. Episode IDs are assigned
-        from zero, one per segment. Do not mutate the backing storage or the episode buffer
-        independently while they are adopted.
+        ``segment_lengths`` partitions those rows into closed segments in order. If the
+        storage tracks segments, its physical ranges must partition ``[0, count)`` and
+        supply the default; explicit lengths must match them. Otherwise the default is
+        one segment for nonempty storage. Segment metadata is always maintained.
+
+        If ``episodes`` is supplied, it must be a separate replay buffer with one record
+        per segment in logical order. Episode IDs are assigned from zero, one per segment.
+        Adopt a storage into only one buffer, and do not mutate the storage or the episode
+        buffer independently while they are adopted.
 
         This does not publish anything. Use :meth:`dumps` to save in the standard replay
         format (``storage`` plus the backend's extension, and ``episodes/`` if present).
@@ -464,9 +468,25 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         if storage.has_open_segment:
             raise ValueError("storage has an open segment; close it before adopting the storage")
 
-        lengths = (() if count == 0 else (count,)) if segment_lengths is None else tuple(
-            integer(n, "segment length") for n in segment_lengths
-        )
+        storage_segments = storage.get_segments()
+        if storage_segments is not None:
+            # Storage ranges are physical and inclusive. Adoption only supports a packed,
+            # non-wrapping prefix, so don't clip or normalize inconsistent ranges away.
+            storage_segments = sorted(tuple(segment) for segment in storage_segments)
+            end = 0
+            for lo, hi in storage_segments:
+                if lo != end or hi < lo:
+                    raise ValueError("storage segments must partition [0, count) without wrapping")
+                end = hi + 1
+            if end != count:
+                raise ValueError("storage segments must partition [0, count) without wrapping")
+
+        if segment_lengths is not None:
+            lengths = tuple(integer(n, "segment length") for n in segment_lengths)
+        elif storage_segments is not None:
+            lengths = tuple(hi - lo + 1 for lo, hi in storage_segments)
+        else:
+            lengths = (count,) if count else ()
         if any(n <= 0 for n in lengths) or sum(lengths) != count:
             raise ValueError("segment_lengths must be positive and sum to count")
         segments = []
@@ -474,6 +494,8 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         for n in lengths:
             segments.append((start, start + n - 1))
             start += n
+        if storage_segments is not None and segments != storage_segments:
+            raise ValueError("segment_lengths disagree with the storage segments")
 
         step_episode_ids = None
         if episodes is not None:

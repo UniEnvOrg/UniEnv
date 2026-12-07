@@ -12,7 +12,7 @@ import pytest
 
 from unienv_interface.backends.numpy import NumpyComputeBackend as B
 from unienv_interface.remote import wire
-from unienv_interface.remote.transport import MemoryTransport, StreamTransport, parse_address
+from unienv_interface.remote.transport import MemoryTransport, StreamTransport, WebSocketTransport, _NONBLOCKING_SEND, parse_address
 from unienv_interface.remote.wire import WireError
 from unienv_interface.space import BoxSpace, DictSpace, TupleSpace
 from unienv_interface.space.spaces.graph import GraphInstance
@@ -270,3 +270,47 @@ def test_parse_address(address, expected):
 def test_parse_address_rejects(address):
     with pytest.raises(ValueError):
         parse_address(address)
+
+
+@pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
+def test_stream_timeout_closes_the_socket_and_prevents_sending_another_frame():
+    left, right = socket.socketpair()
+    transport = StreamTransport(left)
+    try:
+        transport.send_timeout = 0.05
+        left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        right.settimeout(1)
+        data = b"x" * (1024 * 1024)
+        with pytest.raises(TimeoutError, match="read nothing"):
+            transport.send([data], len(data))
+        with pytest.raises(ConnectionError, match="Connection closed"):
+            transport.send(*wire.encode("no more frames"))
+        partial = bytearray()
+        while chunk := right.recv(4096):
+            partial += chunk
+        assert partial and len(partial) < len(data) and data.startswith(partial)
+    finally:
+        transport.close()
+        right.close()
+
+
+def test_websocket_close_is_idempotent_and_guards_subsequent_sends():
+    pytest.importorskip("websockets")
+
+    class Connection:
+        socket = None  # Only exercise the transport's state; don't rely on websockets' own closed flag.
+        closes = 0
+
+        def close(self):
+            self.closes += 1
+
+        def send(self, message):
+            pytest.fail("transport called the underlying send after close")
+
+    connection = Connection()
+    transport = WebSocketTransport(connection)
+    transport.close()
+    transport.close()
+    assert connection.closes == 1
+    with pytest.raises(ConnectionError, match="Connection closed"):
+        transport.send(*wire.encode("no more frames"))

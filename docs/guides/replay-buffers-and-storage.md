@@ -223,7 +223,7 @@ rb = ReplayBuffer.from_written_storage(storage, count, cache_path=staging_direct
 rb.dumps(staging_directory)
 ```
 
-The default is one closed segment for all rows (none for an empty storage). To publish several segments, pass `segment_lengths=[...]` in order. To attach episode records, pass `episodes=records`, where `records` is a separate replay buffer with one row per segment in the same order. The step-to-episode IDs are assigned for you. `dumps()` uses the ordinary replay format; e.g. an HDF5 file already staged as `storage.hdf5` is flushed in place.
+If the storage tracks its own segments (for example, `VideoStorage`), they must cover exactly the adopted rows and are used by default. Otherwise, the default is one closed segment for all rows (none for an empty storage). To specify boundaries, pass `segment_lengths=[...]` in order; they must match the storage’s own segments, if present. Adopt each storage into only one buffer. To attach episode records, pass `episodes=records`, where `records` is a separate replay buffer with one row per segment in the same order. The step-to-episode IDs are assigned for you. `dumps()` uses the ordinary replay format; e.g. an HDF5 file already staged as `storage.hdf5` is flushed in place.
 
 ## Trajectories And Samplers
 
