@@ -6,6 +6,7 @@ from unienv_interface.env_base.env import ContextType, ObsType, ActType, RenderF
 from unienv_interface.backends import BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.space.space_utils import batch_utils as sbu
 
+from ._step import STEP_HOOKS
 from .funcworld import FuncWorld, WorldStateT
 from unienv_interface.utils.control_util import is_integer_multiple
 from .funcnode import FuncWorldNode, NodeStateT
@@ -301,6 +302,12 @@ class FuncWorldEnv(FuncEnv[
 			obs = sbu.get_at(self.node.observation_space, obs, mask)
 		return context, obs
 
+	def _step_phase(self, world_state, node_state, phase, dt):
+		method = STEP_HOOKS[phase]
+		for priority in sorted(getattr(self.node, f"{method}_priorities"), reverse=True):
+			world_state, node_state = getattr(self.node, method)(world_state, node_state, dt, priority=priority)
+		return world_state, node_state
+
 	def step(
 		self, state: WorldFuncEnvState, action: ActType
 	) -> Tuple[
@@ -323,10 +330,7 @@ class FuncWorldEnv(FuncEnv[
 		actual_dt = None
 		control_step_elapsed_time = None
 		for _ in range(self._n_update_substeps):
-			for p in sorted(self.node.pre_environment_step_priorities, reverse=True):
-				world_state, node_state = self.node.pre_environment_step(
-					world_state, node_state, self._update_dt, priority=p
-				)
+			world_state, node_state = self._step_phase(world_state, node_state, 'pre_step', self._update_dt)
 			for _ in range(self._n_world_substeps):
 				world_state, actual_dt = self.world.step(world_state)
 				assert actual_dt is not None, \
@@ -336,10 +340,7 @@ class FuncWorldEnv(FuncEnv[
 				else:
 					control_step_elapsed_time = control_step_elapsed_time + actual_dt
 			post_dt = self._update_dt if self._update_dt is not None else actual_dt
-			for p in sorted(self.node.post_environment_step_priorities, reverse=True):
-				world_state, node_state = self.node.post_environment_step(
-					world_state, node_state, post_dt, priority=p
-				)
+			world_state, node_state = self._step_phase(world_state, node_state, 'post_step', post_dt)
 
 		# 3. Read results
 		obs = self.node.get_observation(world_state, node_state) if self.node.observation_space is not None else None

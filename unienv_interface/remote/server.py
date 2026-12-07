@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import traceback
+from itertools import count
 from queue import SimpleQueue
 from threading import Condition, Event, Lock, Thread, Timer
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
@@ -18,8 +19,9 @@ from unienv_interface.world.node import WorldNode
 from unienv_interface.world.world import World
 
 from . import wire
-from .protocol import (ATTRIBUTES, ERROR, EVENT, METHODS, OK, OPTIONAL_METHODS, PRIORITIES, PROTOCOL_VERSION,
-                       PUBLISHED_METHODS, RESET_METHODS, SPACES)
+from .protocol import (ATTRIBUTES, BATCH_END, BATCH_VERSION, ERROR, EVENT, MAX_BATCH_CALLS,
+                       METHODS, MISSING_ELAPSED_TIME, OK, OPTIONAL_METHODS,
+                       PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES)
 from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
                         listen)
 
@@ -31,12 +33,14 @@ __all__ = ["RemoteServer"]
 
 Hosted = Union[Env, World, WorldNode, DataTransformation, Policy]
 _log = logging.getLogger(__name__)
+_group_ids = count(1)
 
 
 class _Group:
     """One worker thread per registered root object: all its calls run there, serially."""
 
     def __init__(self, label: str) -> None:
+        self.id = next(_group_ids)
         self.queue: SimpleQueue = SimpleQueue()
         self.resources: List[_Resource] = []
         self.owned: List[Hosted] = []  # registered objects closed with the server
@@ -165,9 +169,13 @@ def _restore(message: List[Any], buffers: List[Any], backend: Optional[ComputeBa
     return wire.restore(message[3:], buffers, backend, device, allow_codecs=False)
 
 
-def _error(request_id: Any, exc: BaseException) -> Tuple[List[Any], int]:
+def _error_fields(exc: BaseException) -> List[str]:
     text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    return wire.encode([request_id, ERROR, [type(exc).__name__, str(exc), text]])
+    return [type(exc).__name__, str(exc), text]
+
+
+def _error(request_id: Any, exc: BaseException) -> Tuple[List[Any], int]:
+    return wire.encode([request_id, ERROR, _error_fields(exc)])
 
 
 class _Connection:
@@ -180,6 +188,9 @@ class _Connection:
         self.max_frame_size: int = transport.max_frame_size
         self.compress: Dict[str, Any] = {}
         self.compress_key: Any = None
+        self.batch = False
+        self.batch_lock = Lock()
+        self.batch_limits: Dict[int, int] = {}  # live request ID -> last entry allowed to start
         self.seen: Dict[_Group, int] = {}
         self.subscriptions: Dict[str, _Resource] = {}
         self.factories: Set[_Factory] = set()  # factory-built objects this connection opened
@@ -427,7 +438,7 @@ class RemoteServer:
                 connection.factories.add(record)
                 resource = record.resource
             group = record.group
-            descriptor = dict(resource.static, **self._links(resource), spaces=resource.space_update(), factory=True)
+            descriptor = dict(self._descriptor(connection, resource), factory=True)
             frame = wire.encode([request_id, OK, descriptor], max_size=connection.max_frame_size)
             connection.seen[group] = group.version
         except BaseException as exc:  # e.g. SystemExit from the factory: still answer, keep the worker
@@ -522,6 +533,12 @@ class RemoteServer:
                                  if hosted(child) is not None}
         return links
 
+    def _descriptor(self, connection: _Connection, resource: _Resource) -> Dict[str, Any]:
+        descriptor = dict(resource.static, **self._links(resource), spaces=resource.space_update())
+        if connection.batch:
+            descriptor["group"] = resource.group.id
+        return descriptor
+
     @property
     def resources(self) -> List[str]:
         """Names of every hosted resource (factories included, built or not)."""
@@ -608,9 +625,14 @@ class RemoteServer:
                 self._release_use(connection, record)
                 connection.send(wire.encode([request_id, OK, None]))
             return
+        if target == "" and method == "batch":
+            self._dispatch_batch(connection, message, buffers)
+            return
         if target == "":
             try:
                 value = self._protocol_call(connection, method, *_restore(message, buffers))
+                if method == "hello" and connection.batch:
+                    value["features"] = {"batch": BATCH_VERSION}
                 connection.send(wire.encode([request_id, OK, value], max_size=connection.max_frame_size))
             except wire.WireError:
                 raise
@@ -655,17 +677,32 @@ class RemoteServer:
                 from .compression import parse_spec
                 connection.compress = parse_spec(kwargs["compress"])
                 connection.compress_key = repr(sorted(connection.compress.items()))
+            features = kwargs.get("features")
+            versions = features.get("batch") if isinstance(features, dict) else None
+            connection.batch = (isinstance(versions, list)
+                                and any(type(v) is int and v == BATCH_VERSION for v in versions))
             resources = {}
             for name, resource in list(self._resources.items()):
                 if resource.factory is not None:
                     continue  # listed below, opened on demand
                 group = resource.group
                 connection.seen.setdefault(group, group.version)  # read before the spaces
-                resources[name] = dict(resource.static, **self._links(resource), spaces=resource.space_update())
+                resources[name] = self._descriptor(connection, resource)
             if kwargs.get("factories"):  # clients that know how to open them
                 for name in list(self._factories):
                     resources[name] = {"kind": None, "factory": True}
             return {"version": PROTOCOL_VERSION, "resources": resources, "max_frame_size": connection.max_frame_size}
+        if method == "batch_cancel":
+            if not connection.batch:
+                raise ValueError("The batch feature was not negotiated")
+            if (type(args) is not list or len(args) != 2 or not all(type(arg) is int for arg in args)
+                    or not 0 <= args[1] < MAX_BATCH_CALLS or kwargs != {}):
+                raise ValueError("batch_cancel needs [batch request ID, last entry index] and no kwargs")
+            request_id, last_index = args
+            with connection.batch_lock:
+                if request_id in connection.batch_limits:
+                    connection.batch_limits[request_id] = min(connection.batch_limits[request_id], last_index)
+            return None
         if method in ("subscribe", "unsubscribe"):
             name = args[0]
             if method == "unsubscribe" and (name in connection.subscriptions or name in self._factories):
@@ -691,26 +728,130 @@ class RemoteServer:
 
     # ------------------------------------------------------------------ worker side
 
-    def _execute(self, connection: _Connection, resource: _Resource, request_id: int, method: str,
-                 args: List[Any], kwargs: Dict[str, Any]) -> None:
+    def _dispatch_batch(self, connection: _Connection, message: List[Any], buffers: List[Any]) -> None:
+        """Preflight one group's entire batch before queueing any of it."""
+        request_id, args, kwargs = message[0], message[3], message[4]
+        try:
+            if not connection.batch:
+                raise ValueError("The batch feature was not negotiated")
+            if (type(args) is not list or len(args) != 1 or type(args[0]) is not list or kwargs != {}
+                    or not 1 <= len(args[0]) <= MAX_BATCH_CALLS):
+                raise wire.WireError(f"A batch needs a list of 1 to {MAX_BATCH_CALLS} calls and no kwargs")
+            decoder = wire._Decoder(buffers, None, None, allow_codecs=False)
+            group, calls = None, []
+            for index, entry in enumerate(args[0]):
+                if (type(entry) is not list or len(entry) not in (4, 5) or type(entry[0]) is not str
+                        or type(entry[1]) is not str or (len(entry) == 5 and entry[4] is not True)):
+                    raise wire.WireError("Batch entries must be [target, method, args, kwargs, optional tick flag]")
+                target, method, raw_args, raw_kwargs = entry[:4]
+                stop_on_none = len(entry) == 5
+                try:
+                    resource = self._resources.get(target)
+                    if resource is None:
+                        if target in self._factories:
+                            raise _not_open(target)
+                        raise KeyError(f"No resource named {target!r}")
+                    self._check_batch_access(connection, resource)
+                    if method not in resource.methods:
+                        raise AttributeError(f"{resource.kind} {target!r} does not expose {method!r}")
+                    if stop_on_none and (resource.kind != "world" or method != "step"):
+                        raise ValueError("Only a World.step call can require elapsed time")
+                    if group is not None and resource.group is not group:
+                        raise ValueError("Batch calls must share one resource group")
+                    group = resource.group
+                    decoder.set_backend(resource.backend, resource.device)
+                    entry_args, entry_kwargs = decoder.value(raw_args, 4), decoder.value(raw_kwargs, 4)
+                    if (type(entry_args) is not list or type(entry_kwargs) is not dict
+                            or not all(type(k) is str for k in entry_kwargs)):
+                        raise wire.WireError("Batch call args must be a list and kwargs a string-keyed dict")
+                    calls.append((resource, method, entry_args, entry_kwargs, stop_on_none))
+                except wire.WireError:
+                    raise
+                except Exception as exc:
+                    self._end_batch(connection, request_id, [index, *_error_fields(exc)])
+                    return
+            decoder.finish()
+            with connection.batch_lock:
+                if request_id in connection.batch_limits:
+                    raise ValueError("Batch request ID already in use")
+                connection.batch_limits[request_id] = len(calls) - 1
+            group.queue.put((self._execute_batch, (connection, request_id, calls)))
+        except wire.WireError:
+            raise
+        except Exception as exc:
+            connection.send(_error(request_id, exc))
+
+    @staticmethod
+    def _check_batch_access(connection: _Connection, resource: _Resource) -> None:
+        if resource.released or (resource.factory is not None and connection not in resource.factory.users):
+            raise _not_open(resource.name)
+
+    def _call_result(self, connection: _Connection, resource: _Resource, method: str,
+                     args: List[Any], kwargs: Dict[str, Any], seen: int) -> List[Any]:
+        value = getattr(resource.obj, method)(*args, **kwargs)
+        group = resource.group
+        if method in RESET_METHODS:
+            self._check_spaces(group)
+        if resource.subscribers and method in PUBLISHED_METHODS and resource.publish_results:
+            self._publish(resource, method, value)
+        result = [self._compress(connection, resource, method, value)]
+        if group.version > seen:
+            result.append({r.name: r.space_update() for r in group.resources if r.version > seen})
+        return result
+
+    def _entry_reply(self, connection: _Connection, resource: _Resource, request_id: int, method: str,
+                     args: List[Any], kwargs: Dict[str, Any], stop_on_none: bool = False):
+        # Both dispatch paths format host errors here, with the same traceback.
         try:
             if resource.released:
                 raise _not_open(resource.name)
-            value = getattr(resource.obj, method)(*args, **kwargs)
             group = resource.group
-            if method in RESET_METHODS:
-                self._check_spaces(group)
-            if resource.subscribers and method in PUBLISHED_METHODS and resource.publish_results:
-                self._publish(resource, method, value)
-            message = [request_id, OK, self._compress(connection, resource, method, value)]
-            seen = connection.seen.get(group, 0)
-            if group.version > seen:
-                message.append({r.name: r.space_update() for r in group.resources if r.version > seen})
-            frame = wire.encode(message, max_size=connection.max_frame_size)
+            result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0))
+            if stop_on_none and result[0] is None:
+                return None, [MISSING_ELAPSED_TIME]
+            frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size)
             connection.seen[group] = group.version
+            return frame, None
         except BaseException as exc:  # e.g. SystemExit from the hosted object: still answer, keep the worker
-            frame = _error(request_id, exc)
-        connection.send(frame)
+            return None, _error_fields(exc)
+
+    def _execute(self, connection: _Connection, resource: _Resource, request_id: int, method: str,
+                 args: List[Any], kwargs: Dict[str, Any]) -> None:
+        frame, error = self._entry_reply(connection, resource, request_id, method, args, kwargs)
+        connection.send(frame if error is None else wire.encode([request_id, ERROR, error]))
+
+    @staticmethod
+    def _end_batch(connection: _Connection, request_id: int, error: Optional[List[Any]]) -> None:
+        if not connection.closed:
+            connection.send(wire.encode([request_id, BATCH_END, error]))
+
+    def _execute_batch(self, connection: _Connection, request_id: int,
+                       calls: List[Tuple[_Resource, str, List[Any], Dict[str, Any], bool]]) -> None:
+        try:
+            if connection.closed:
+                return
+            # Factory access can change while the job is queued. Do not start a partial batch.
+            for index, (resource, *_) in enumerate(calls):
+                try:
+                    self._check_batch_access(connection, resource)
+                except Exception as exc:
+                    self._end_batch(connection, request_id, [index, *_error_fields(exc)])
+                    return
+            for index, (resource, method, args, kwargs, stop_on_none) in enumerate(calls):
+                with connection.batch_lock:
+                    if connection.closed or index > connection.batch_limits[request_id]:
+                        return
+                frame, error = self._entry_reply(connection, resource, request_id, method, args, kwargs, stop_on_none)
+                if error is not None:
+                    self._end_batch(connection, request_id, [index, *error])
+                    return
+                # Send before the next hook/tick can reuse the value's buffers, just as
+                # for a single call. No aggregate frame or extra copy is needed.
+                connection.send(frame)
+            self._end_batch(connection, request_id, None)
+        finally:
+            with connection.batch_lock:
+                del connection.batch_limits[request_id]
 
     def _check_spaces(self, group: _Group) -> None:
         """Bump the version of resources whose spaces changed (cheap identity check first)."""

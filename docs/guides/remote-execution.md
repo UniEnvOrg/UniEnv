@@ -9,6 +9,11 @@ Transports: TCP and Unix domain sockets (standard library), WebSocket
 
 ## Hosting an environment
 
+Prefer hosting the whole env as a `RemoteEnv` whenever it can live on the
+host. Each `step`, `reset`, `reload` (if supported) and `render` is already one
+RPC, with the hosted env's wrappers and lifecycle intact. Use components mode
+when some world/node composition needs to stay local or span hosts.
+
 ```python
 from unienv_interface.remote import RemoteServer
 
@@ -159,8 +164,9 @@ never close those; it releases objects hosted with `register_factory`.
 - If the connection is lost, every pending and later call raises
   `ConnectionError`. **A call interrupted by a disconnect may or may not have run on
   the server**: nothing is retried, so check the state (or reset) after reconnecting.
-- `RemoteClient.connect(address, timeout=5.0)` bounds every call; a timed-out call
-  raises `TimeoutError` but keeps running on the server (the late reply is dropped).
+- `RemoteClient.connect(address, timeout=5.0)` bounds the wait for each call. A
+  timed-out single call raises `TimeoutError` but may keep running on the server;
+  see Components mode below for what happens on a batch timeout.
 - A client that stops reading its replies would block the worker it shares with
   others. `RemoteServer(send_timeout=60.0)` closes only the affected connection
   (`None` or positive infinity: wait forever). The timeout bounds time without
@@ -191,8 +197,9 @@ built from, use `server.register_recursive(name, env)`: for an env built on a
 and every child node as `<node name>/<child name>` (for example
 `robot/node/camera`). You can also register individual worlds and nodes yourself
 with `register`; objects that share a world always run on the same worker.
-Compose them with a plain local `WorldEnv` (or a local combination of remote child
-nodes); each lifecycle hook is then one remote call:
+Compose them with a local `WorldEnv`. This mode is useful if, for example, the
+physics world and an action node are remote but a task node lives on the client.
+Step calls to eligible components are batched by default:
 
 ```python
 from unienv_interface.world import WorldEnv
@@ -202,7 +209,34 @@ server.register_recursive("robot", make_env())   # on the server
 world = client.world("robot/world")
 env = WorldEnv(world, client.node("robot/node"))   # the whole node tree
 env = WorldEnv(world, [client.node("robot/node/arm"), client.node("robot/node/camera")])
+# LocalTaskNode is defined in your application; its hooks still run here.
+env = WorldEnv(world, [client.node("robot/node/arm"), LocalTaskNode(world)])
 ```
+
+`WorldEnv` groups adjacent step calls on the same
+connection and server worker. Priority and tie order are unchanged: any local
+hook, different worker/connection, or value dependency ends the pending batch.
+For example, an asynchronous post-step hook needs the tick's actual elapsed
+time. A wholly remote world/root in components mode can fit in one batch; mixed
+steps may take several RPCs. Reset, reload and render are not batched. Older
+peers and local-only environments use the usual per-call path. Set
+`remote_batching=False` to keep each remote call separate on a newer peer.
+
+The client's response timeout applies to the wait for each entry, not to the
+whole batch. Each result is a separate frame with the usual frame limit and
+send timeout. Calls run in order without another request on that worker
+interleaving. Use the opt-out if another client needs to interleave work on that
+worker (for example, between physics ticks), or if the composition depends on
+concurrent changes to spaces or client-side rejection of intermediate values.
+On a host error the batch stops; `RemoteError.batch_index` and
+`RemoteError.batch_results` give the failing entry and its completed prefix.
+On a timeout, interrupt or reply-decoding error, the client drops the batch's
+late replies and asks the server to skip entries after the one it was waiting
+for. The connection, unrelated calls and subscriptions stay open. Cancellation
+is best effort: the entry the client was waiting for may still run, and later
+entries can start before the server receives the cancel. An actual disconnect
+still stops the batch between entries. Check the host state before taking another
+action; never retry an unacknowledged mutation automatically.
 
 `client.resources` lists every hosted resource with its descriptor (kind, callable
 methods, and links to its world, root node and children when those are hosted too;

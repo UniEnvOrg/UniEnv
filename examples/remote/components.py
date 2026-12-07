@@ -1,4 +1,4 @@
-"""Compose a remote world and node with a local WorldEnv (one remote call per hook).
+"""Compose components locally and batch adjacent remote calls.
 
 Run: python examples/remote/components.py
 """
@@ -15,11 +15,12 @@ def main() -> None:
         server.register_recursive("counter", make_env())  # also exposes counter/world and counter/node
         with RemoteClient.connect(server.listen("tcp://127.0.0.1:0")) as client:
             print("Resources:", sorted(client.resources))
+            # Use client.env("counter") instead when no local component composition is needed.
             env = WorldEnv(client.world("counter/world"), client.node("counter/node"))
             env.reset()
             for _ in range(3):
                 # set_next_action, two world steps (control 0.02 s / world 0.01 s), the
-                # node's step hooks and the getters each run remotely.
+                # node's step hooks and the getters run in order in a single batch.
                 observation, reward, *_ = env.step(np.ones(2, np.float32))
                 print("Observation:", observation, "reward:", reward)
 

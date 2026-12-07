@@ -8,8 +8,12 @@ Event:     ``[subscription, EVENT, [kind, sequence, value]]``
 from typing import Dict, FrozenSet, Tuple
 
 PROTOCOL_VERSION: int = 2
+BATCH_VERSION: int = 1
+MAX_BATCH_CALLS: int = 1024
 
-OK, ERROR, EVENT = 0, 1, 2
+OK, ERROR, EVENT, BATCH_END = 0, 1, 2, 3
+MISSING_ELAPSED_TIME = "missing_elapsed_time"
+ELAPSED_TIME_ERROR = "World.step() must return the elapsed time, not None."
 
 #: The only methods a client may call, per resource kind. Never generic attribute access.
 METHODS: Dict[str, FrozenSet[str]] = {

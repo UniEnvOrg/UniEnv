@@ -349,9 +349,16 @@ class _Decoder:
                  allow_codecs: bool = True, lenient_spaces: bool = False) -> None:
         self.buffers = buffers
         self.used = [False] * len(buffers)
+        self.set_backend(backend, device)
+        self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
+
+    def set_backend(self, backend: Optional[ComputeBackend], device: Optional[object]) -> None:
         self.backend, self.device = backend, device
         self.convert = backend is not None and backend.simplified_name != "numpy"
-        self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
+
+    def finish(self) -> None:
+        if not all(self.used):
+            raise WireError("Frame has unreferenced buffers")
 
     def take(self, index: Any) -> Any:
         if type(index) is not int or not 0 <= index < len(self.buffers) or self.used[index]:
@@ -461,8 +468,7 @@ def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend]
     """
     decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces)
     value = decoder.value(node, 0)
-    if not all(decoder.used):
-        raise WireError("Frame has unreferenced buffers")
+    decoder.finish()
     return value
 
 

@@ -98,6 +98,42 @@ execute one at a time, in arrival order. A descriptor's `world`, `node` and
 client last saw them; the server checks after `reset`, `reload`, `reload_stage2`,
 `after_reset` and `after_reload` calls. Clients ignore updates with a version not newer than theirs.
 
+### Optional batch feature (version 1)
+
+A client can offer `features={"batch": [1]}` in the version-2 `hello` kwargs.
+A supporting server selects it with `features={"batch": 1}` and includes an
+opaque integer `group` in the hosted resource descriptors (and later factory
+`open` descriptors). No selection means no batching. Group IDs only identify
+shared workers within a server; clients batch only on the same connection.
+
+`[id, "", "batch", [calls], {}]` contains 1–1024 calls of the form
+`[target, method, args, kwargs]`. A `World.step` entry may append `true` to
+require a non-null elapsed time. All targets must share one group and be
+accessible to the connection. Each method must already be advertised on its
+target; no protocol methods are allowed inside a batch. The server validates
+the calls before executing them in order as one job and stops at the first
+error or when it detects a closed connection between entries.
+
+Completed calls stream their normal success frames (`[id, 0, value, ...]`),
+in order, with the batch request ID. Each has the ordinary frame budget,
+compression, space updates and event behavior. The terminal status is
+`[id, 3, null]` on success or `[id, 3, [index, type, message, traceback]]`
+on failure. A marked tick returning null ends with
+`[id, 3, [index, "missing_elapsed_time"]]`. Indices are zero-based;
+validation errors run no prefix, and execution errors can leave a completed
+prefix. A client that has received all the entry results need not wait for the
+success status. A batch is not a transaction.
+
+A client that stops waiting retires the batch request ID, then sends
+`[id, "", "batch_cancel", [batch_request_id, last_index], {}]`, using a separate
+request ID for the cancel. The server handles it on the reader thread, returns
+`[id, 0, null]`, and skips any unstarted entry whose index is greater than
+`last_index`. The entry at `last_index` may still run, even if it is queued. The
+cancel is a no-op for an unknown or completed batch on that connection. The
+client does not wait for the acknowledgement and discards late batch replies.
+Cancellation does not close the connection and cannot stop work that started
+before the cancel reached the server. `batch_cancel` requires the batch feature.
+
 ## Compression
 
 `hello(compress={"image": "jpeg:90"})` asks the server to JPEG-encode (quality 90)

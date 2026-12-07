@@ -5,6 +5,7 @@ from unienv_interface.backends import BArrayType, BDeviceType, BDtypeType, BRNGT
 from unienv_interface.space import Space, DictSpace
 
 from .._key_promotion import normalize_promote_keys, find_space_promotions, apply_promotions, promote_info
+from .._step import STEP_HOOKS
 from ..funcnode import FuncWorldNode
 from ..funcworld import WorldStateT
 
@@ -658,6 +659,27 @@ class CombinedFuncWorldNode(FuncWorldNode[
 				node_state[key] = ns
 		return world_state, node_state
 
+	def _step_calls(self, node_state, phase, dt, priority):
+		method = STEP_HOOKS[phase]
+		for node in self._all_nodes:
+			if priority in getattr(node, f"{method}_priorities"):
+				key = self._node_key(node)
+				if (node_state[self._COUNTER_PRE] - 1) % self._update_ratios[key] == 0:
+					node_dt = node.effective_update_timestep
+					yield node, key, node_dt if node_dt is not None else dt
+
+	def _environment_step(self, world_state, node_state, phase, dt, priority):
+		node_state = node_state.copy()
+		method = STEP_HOOKS[phase]
+		pre_prios = self.pre_environment_step_priorities
+		prios = pre_prios if phase == 'pre_step' else self.post_environment_step_priorities
+		# Count at the first pre priority, or the first post priority if there are no pre hooks.
+		if prios and priority == max(prios) and (phase == 'pre_step' or not pre_prios):
+			node_state[self._COUNTER_PRE] = (node_state[self._COUNTER_PRE] % self._update_period) + 1
+		for node, key, node_dt in self._step_calls(node_state, phase, dt, priority):
+			world_state, node_state[key] = getattr(node, method)(world_state, node_state[key], node_dt, priority=priority)
+		return world_state, node_state
+
 	def pre_environment_step(
 		self,
 		world_state: WorldStateT,
@@ -666,27 +688,7 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		*,
 		priority: int = 0,
 	) -> Tuple[WorldStateT, CombinedNodeStateT]:
-		node_state = node_state.copy()
-		pre_prios = self.pre_environment_step_priorities
-		# Advance the shared update counter exactly once per update substep:
-		# at the top pre_step priority when any child registers one. When no
-		# child registers a pre_step priority (composition with no pre-step
-		# priorities), the counter is advanced in post_environment_step
-		# instead, so it is NOT advanced here.
-		if pre_prios and priority == max(pre_prios):
-			node_state[self._COUNTER_PRE] = (node_state[self._COUNTER_PRE] % self._update_period) + 1
-
-		for node in self._all_nodes:
-			key = self._node_key(node)
-			if priority in node.pre_environment_step_priorities:
-				ratio = self._update_ratios[key]
-				if (node_state[self._COUNTER_PRE] - 1) % ratio == 0:
-					ns = node_state[key]
-					# Nodes without their own update timestep run at the caller's rate.
-					node_dt = node.effective_update_timestep if node.effective_update_timestep is not None else dt
-					world_state, ns = node.pre_environment_step(world_state, ns, node_dt, priority=priority)
-					node_state[key] = ns
-		return world_state, node_state
+		return self._environment_step(world_state, node_state, 'pre_step', dt, priority)
 
 	def _split_child_actions(self, action: CombinedDataT) -> Dict[str, Any]:
 		"""Map an incoming combined action to per-node actions for the nodes
@@ -777,30 +779,7 @@ class CombinedFuncWorldNode(FuncWorldNode[
 		*,
 		priority: int = 0,
 	) -> Tuple[WorldStateT, CombinedNodeStateT]:
-		node_state = node_state.copy()
-		pre_prios = self.pre_environment_step_priorities
-		post_prios = self.post_environment_step_priorities
-		# Advance the shared update counter here only when no child registers a
-		# pre_step priority (composition with no pre-step priorities);
-		# otherwise it was already advanced in pre_environment_step.
-		if not pre_prios and post_prios and priority == max(post_prios):
-			node_state[self._COUNTER_PRE] = (node_state[self._COUNTER_PRE] % self._update_period) + 1
-
-		for node in self._all_nodes:
-			key = self._node_key(node)
-			if priority in node.post_environment_step_priorities:
-				ratio = self._update_ratios[key]
-				if (node_state[self._COUNTER_PRE] - 1) % ratio == 0:
-					ns = node_state[key]
-					# Nodes without their own update timestep run at the caller's rate.
-					node_dt = node.effective_update_timestep if node.effective_update_timestep is not None else dt
-					world_state, ns = node.post_environment_step(world_state, ns, node_dt, priority=priority)
-					node_state[key] = ns
-
-		# With a single shared counter the pre/post balance is trivially
-		# consistent (there is only one counter), so no equality assert is
-		# needed here.
-		return world_state, node_state
+		return self._environment_step(world_state, node_state, 'post_step', dt, priority)
 
 	def close(self, world_state: WorldStateT, node_state: CombinedNodeStateT) -> WorldStateT:  # type: ignore[override]
 		"""Close every child node and the optional root node."""

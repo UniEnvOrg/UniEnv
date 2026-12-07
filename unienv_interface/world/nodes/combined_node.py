@@ -564,6 +564,20 @@ class CombinedWorldNode(WorldNode[
         return self._cached_aggregated_priorities['post_environment_step_priorities']
 
     # ========== Lifecycle methods ==========
+    def _advances_update_counter(self, phase: str, priority: int) -> bool:
+        # Advance once at the first pre priority, or at the first post priority
+        # when there are no pre hooks.
+        pre_order = self._cached_priority_orders['pre_step']
+        order = self._cached_priority_orders[phase]
+        return bool(order and priority == order[0] and (phase == 'pre_step' or not pre_order))
+
+    def _step_calls(self, phase: str, dt, priority: int):
+        if self._advances_update_counter(phase, priority):
+            self._update_substeps = (self._update_substeps % self._update_period) + 1
+        for node, ratio, eff_dt in self._cached_step_entries[phase].get(priority, ()):
+            if (self._update_substeps - 1) % ratio == 0:
+                yield node, eff_dt if eff_dt is not None else dt
+
     def pre_environment_step(self, dt, *, priority : int = 0):
         """Dispatch pre-step callbacks to the nodes (children and the optional
         root node) at the matching frequency."""
@@ -580,7 +594,7 @@ class CombinedWorldNode(WorldNode[
             if (self._update_substeps - 1) % ratio == 0:
                 # Nodes without their own update timestep run at the caller's rate.
                 node.pre_environment_step(eff_dt if eff_dt is not None else dt, priority=priority)
-    
+
     def get_context(self):
         assert self.context_space is not None, "Context space is None, cannot get context."
         return self._aggregate_channel_data(self._cached_context_nodes, 'context')
@@ -738,7 +752,7 @@ class CombinedWorldNode(WorldNode[
         # With a single shared counter the pre/post balance is trivially
         # consistent (there is only one counter), so no equality assert is
         # needed here.
-    
+
     def reset(self, *, priority : int = 0, seed = None, mask = None, pernode_kwargs : Dict[str, Any] = {}, **kwargs):
         """Forward reset calls to the nodes (children and the optional root node)
         that participate at ``priority``."""

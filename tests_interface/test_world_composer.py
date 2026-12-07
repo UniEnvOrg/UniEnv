@@ -226,3 +226,132 @@ def test_func_world_env_close_before_initial_is_noop():
     world = SimFuncWorld(0.01)
     env = FuncEnvBasedEnv(FuncWorldEnv(world, CounterFuncNode(world)))
     env.close()  # never reset: no state to release
+
+
+@pytest.mark.parametrize('has_pre', [False, True])
+def test_func_world_step_due_calls_thread_state_in_order(has_pre):
+    from unienv_interface.world.funcnodes.combined_funcnode import CombinedFuncWorldNode
+
+    class TracedWorld(SimFuncWorld):
+        def step(self, state):
+            trace = state.get('trace', ())
+            state, dt = super().step(state)
+            return {**state, 'trace': (*trace, ('tick', state['steps']))}, dt
+
+    class TracedNode(CounterFuncNode):
+        def __init__(self, world, name, update):
+            super().__init__(world, name, control_timestep=.04, update_timestep=update)
+            self.pre_environment_step_priorities = {20, -1} if has_pre else set()
+            self.post_environment_step_priorities = {10, 0}
+            self.fail = False
+
+        def hook(self, state, stage, priority, dt):
+            if self.fail:
+                raise ValueError('functional hook failed')
+            return {**state, 'trace': (*state.get('trace', ()),
+                                       (stage, self.name, priority, dt, state['steps']))}
+
+        def pre_environment_step(self, state, node_state, dt, *, priority=0):
+            return self.hook(state, 'pre', priority, dt), node_state
+
+        def post_environment_step(self, state, node_state, dt, *, priority=0):
+            return super().post_environment_step(self.hook(state, 'post', priority, dt), node_state,
+                                                 dt, priority=priority)
+
+    world = TracedWorld(.01, batch_size=2)
+    a, b, root = (TracedNode(world, name, dt) for name, dt in [('a', .02), ('b', .04), ('root', .02)])
+    root.action_space = root.observation_space = None
+    env = FuncWorldEnv(world, CombinedFuncWorldNode('combined', [a, b], root_node=root))
+    state, *_ = env.initial()
+    action = {name: np.ones((2, 1), dtype=np.float32) for name in ('a', 'b')}
+    result, obs, reward, term, trunc, info = env.step(state, action)
+    expected = []
+    for update, nodes in enumerate(((a, b, root), (a, root))):
+        tick = update * 2
+        if has_pre:
+            expected.extend(('pre', node.name, p, node.update_timestep, tick) for p in (20, -1) for node in nodes)
+        expected.extend([('tick', tick + 1), ('tick', tick + 2)])
+        expected.extend(('post', node.name, p, node.update_timestep, tick + 2) for p in (10, 0) for node in nodes)
+    assert result.world_state['trace'] == tuple(expected)
+    assert state.world_state == {'time': 0., 'steps': 0}
+    assert info['control_step_elapsed_time'] == .04
+    assert reward.dtype == B.default_floating_dtype and term.dtype == trunc.dtype == B.default_boolean_dtype
+    for key, count in [('a', 4), ('b', 2)]:
+        actual = obs[key]
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual, np.full((2, 1), count, np.float32))
+    b.fail = True
+    with pytest.raises(ValueError, match='functional hook failed'):
+        env.step(state, action)
+    assert state.world_state == {'time': 0., 'steps': 0}
+
+
+@pytest.mark.parametrize('case', ['multi_rate', 'post_only', 'async'])
+def test_local_default_step_order_and_no_remote_import(case, monkeypatch):
+    import builtins
+    from unienv_interface.world.nodes.combined_node import CombinedWorldNode
+
+    trace = []
+
+    class World(SimWorld):
+        def step(self):
+            self.steps += 1
+            trace.append(('tick', self.steps))
+            return .03125 if case == 'async' else .01
+
+    class Hook(CounterNode):
+        def __init__(self, world, name, dt):
+            super().__init__(world, name, control_timestep=None if case == 'async' else .04,
+                             update_timestep=dt, with_signals=True)
+            self.pre_environment_step_priorities = set() if case == 'post_only' else {20, -1}
+            self.post_environment_step_priorities = {10, 0}
+
+        def pre_environment_step(self, dt, *, priority=0):
+            trace.append(('pre', self.name, priority, dt))
+
+        def post_environment_step(self, dt, *, priority=0):
+            trace.append(('post', self.name, priority, dt))
+
+        def get_observation(self):
+            trace.append(('observation', self.name))
+            return super().get_observation()
+
+        def get_reward(self):
+            trace.append(('reward', self.name))
+            return super().get_reward()
+
+        def get_termination(self):
+            trace.append(('termination', self.name))
+            return super().get_termination()
+
+        def get_truncation(self):
+            trace.append(('truncation', self.name))
+            return super().get_truncation()
+
+        def get_info(self):
+            trace.append(('info', self.name))
+            return super().get_info()
+
+    real_import = builtins.__import__
+
+    def guard(name, *args, **kwargs):
+        assert not name.startswith('unienv_interface.remote')
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', guard)
+    world = World(None if case == 'async' else .01)
+    a = Hook(world, 'a', None if case == 'async' else .02)
+    b = Hook(world, 'b', None if case == 'async' else .04)
+    env = WorldEnv(world, CombinedWorldNode('combined', [a, b]))
+    env.step({'a': np.ones(1, np.float32), 'b': np.ones(1, np.float32)})
+    expected = []
+    updates = ((a, b),) if case == 'async' else ((a, b), (a,))
+    for i, active in enumerate(updates):
+        if case != 'post_only':
+            expected.extend(('pre', n.name, p, n.update_timestep) for p in (20, -1) for n in active)
+        expected.extend([('tick', 1)] if case == 'async' else [('tick', 2*i + 1), ('tick', 2*i + 2)])
+        expected.extend(('post', n.name, p, .03125 if case == 'async' else n.update_timestep)
+                        for p in (10, 0) for n in active)
+    expected.extend((method, n.name) for method in ('observation', 'reward', 'termination', 'truncation', 'info')
+                    for n in (a, b))
+    assert trace == expected

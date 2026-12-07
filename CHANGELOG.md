@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 - Plain WebSocket sends, including automatic control replies, now honor `send_timeout` (server default: 60 seconds without write progress, as for streams) on supported platforms. Only the stalled connection closes; local send timeouts surface as `TimeoutError`. Positive infinity disables the timeout, like `None`.
 - Exported `DEFAULT_MAX_FRAME_SIZE` and exposed the effective ceiling as `RemoteClient.max_frame_size`, using an optional handshake reply field without changing the protocol version.
 - Space metadata now accepts string and integer keys, including in nested maps. Space JSON, remote descriptions, replay metadata, and HDF5 attributes preserve key types; legacy string-only space JSON keeps its format.
+- `WorldEnv` batches adjacent remote component calls during `step` by default when both peers support it. Local hooks and value dependencies remain in order; set `remote_batching=False` to keep per-call execution. Each entry keeps its own response timeout and reply frame limit. A batch timeout or interruption leaves the connection open and asks the server to skip entries after the one the client stopped waiting for. Cancellation is best effort; any entry that has already started may still finish. A batch occupies one worker until it finishes, so other clients on that worker cannot interleave between its entries. Local-only environments, older peers, and reset/reload behavior are unchanged.
 
 ## 1.0.3 (2026-12-07)
 
