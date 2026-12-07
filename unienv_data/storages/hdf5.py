@@ -844,9 +844,12 @@ class HDF5Storage(SpaceStorage[
         self._len = new_length
 
     def _resize_datasets(self, new_length : int) -> None:
-        # Through the cached leaves: walking the group tree costs ~20-50us per h5py lookup, on every append
+        # Unbounded datasets are chunked and only axis 0 changes. Skip Dataset.resize's
+        # Python chunk/axis checks and use the cheaper dataspace shape (as in write_rows).
         for _, _, dataset in self._get_leaves():
-            dataset.resize(new_length, axis=0)
+            dataset_id = dataset.id
+            row_shape = dataset_id.get_space().shape[1:]
+            dataset_id.set_extent((new_length,) + row_shape)
     
     def __len__(self):
         return self._len
@@ -910,14 +913,17 @@ class HDF5Storage(SpaceStorage[
             values.append((path, value if identity else value[reverse_mapping]))
         return self._assemble(values)
 
-    def _contiguous_start(self, index) -> Optional[int]:
-        """First row of an int / step-1 slice index (the low-level write fast path), else None."""
+    def _contiguous_rows(self, index) -> Tuple[Optional[int], Optional[int]]:
+        """First row and row count for a contiguous write (count is None for a scalar index)."""
+        if isinstance(index, slice) and index.step in (None, 1):
+            start, stop, _ = index.indices(self._len)
+            return start, max(0, stop - start)
         if isinstance(index, (int, np.integer)) and not isinstance(index, (bool, np.bool_)):
             index = int(index)
-            return index + self._len if index < 0 else index
-        if isinstance(index, slice) and index.step in (None, 1):
-            return index.indices(self._len)[0]
-        return None
+            length = self._len
+            if -length <= index < length:
+                return index if index >= 0 else index + length, None
+        return None, None
 
     def append(self, value) -> None:
         # Write the sample straight into its row (the generic `SpaceStorage.append` stacks it into a batch first)
@@ -936,14 +942,14 @@ class HDF5Storage(SpaceStorage[
         index = self._normalize_array_index(index)
         leaves = self._get_leaves()
         if not is_fancy_index(index):
-            start = self._contiguous_start(index)
+            start, num_rows = self._contiguous_rows(index)
             for path, space, dataset in leaves:
                 leaf_value = nested_get(value, path) if len(path) > 0 else value
                 if start is not None and not isinstance(space, TextSpace):
-                    if isinstance(index, slice):
-                        if write_rows(dataset, start, leaf_value, len(range(*index.indices(self._len)))):
+                    if num_rows is not None:
+                        if write_rows(dataset, start, leaf_value, num_rows):
                             continue
-                    elif 0 <= start < self._len and write_rows(dataset, start, np.asarray(leaf_value)[None], 1):
+                    elif write_rows(dataset, start, np.asarray(leaf_value)[None], 1):
                         continue  # a single (unbatched) sample
                 dataset[index] = leaf_value
             return

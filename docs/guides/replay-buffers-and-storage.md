@@ -213,6 +213,18 @@ Storages per kind (`kind_storage_cls`, e.g. `{"image": VideoStorage}`, which the
 
 Storages keep the metadata of the space they are given, and `ReplayBuffer.dumps` / `load_from` persist it with the rest of the space.
 
+## Publishing Already-Written Storage
+
+If a recorder writes directly to a `SpaceStorage` in blocks, it can publish those rows without reading them back or appending them again:
+
+```python
+# storage already contains count rows starting at index zero.
+rb = ReplayBuffer.from_written_storage(storage, count, cache_path=staging_directory)
+rb.dumps(staging_directory)
+```
+
+The default is one closed segment for all rows (none for an empty storage). To publish several segments, pass `segment_lengths=[...]` in order. To attach episode records, pass `episodes=records`, where `records` is a separate replay buffer with one row per segment in the same order. The step-to-episode IDs are assigned for you. `dumps()` uses the ordinary replay format; e.g. an HDF5 file already staged as `storage.hdf5` is flushed in place.
+
 ## Trajectories And Samplers
 
 Beyond single-transition replay:
