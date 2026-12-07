@@ -656,7 +656,7 @@ class RemoteServer:
             if kwargs.get("factories"):  # clients that know how to open them
                 for name in list(self._factories):
                     resources[name] = {"kind": None, "factory": True}
-            return {"version": PROTOCOL_VERSION, "resources": resources}
+            return {"version": PROTOCOL_VERSION, "resources": resources, "max_frame_size": connection.max_frame_size}
         if method in ("subscribe", "unsubscribe"):
             name = args[0]
             if method == "unsubscribe" and (name in connection.subscriptions or name in self._factories):

@@ -227,6 +227,23 @@ def test_stream_transport_partial_sends_many_parts_and_limits():
     receiver.close()
 
 
+def test_stream_frame_limit_includes_the_header():
+    left, right = socket.socketpair()
+    parts, size = wire.encode(b"abcdefgh")
+    sender, receiver = StreamTransport(left), StreamTransport(right, max_frame_size=size)
+    try:
+        sender.send(parts, size)
+        document, buffers = receiver.recv()
+        assert wire.restore(wire.parse(document), buffers) == b"abcdefgh"
+        receiver.max_frame_size -= 1
+        sender.send(parts, size)
+        with pytest.raises(WireError, match="limit"):
+            receiver.recv()
+    finally:
+        sender.close()
+        receiver.close()
+
+
 def test_memory_transport_close():
     left, right = MemoryTransport.pair()
     left.send(*wire.encode([1]))

@@ -458,6 +458,37 @@ def test_clients_that_send_no_frame_limit_keep_the_server_limit():
         client_side.close()
 
 
+@pytest.mark.parametrize("scheme", ["tcp", "ws"])
+def test_client_reads_the_effective_frame_limit(scheme):
+    from unienv_interface.remote import DEFAULT_MAX_FRAME_SIZE
+
+    if scheme == "ws":
+        pytest.importorskip("websockets")
+    assert DEFAULT_MAX_FRAME_SIZE == 256 * 1024**2
+    with RemoteServer(max_frame_size=64_000) as server:
+        server.register("sim", ProbeEnv())
+        address = server.listen(f"{scheme}://127.0.0.1:0")
+        with RemoteClient.connect(address) as large, RemoteClient.connect(address, max_frame_size=32_000) as small:
+            assert large.max_frame_size == 64_000 and small.max_frame_size == 32_000
+            with pytest.raises(ValueError, match="64000-byte limit"):
+                large.env("sim").step(np.zeros(64_000, np.uint8))  # rejected before sending
+            assert large.env("sim").step(ACTION)[1] == 1.0
+
+
+def test_frame_limit_falls_back_when_server_does_not_advertise_it():
+    class OlderServer(RemoteServer):
+        def _protocol_call(self, connection, method, args, kwargs):
+            reply = super()._protocol_call(connection, method, args, kwargs)
+            if method == "hello":
+                reply.pop("max_frame_size", None)
+            return reply
+
+    with OlderServer(max_frame_size=64_000) as server:
+        address = server.listen("tcp://127.0.0.1:0")
+        with RemoteClient.connect(address, max_frame_size=128_000) as client:
+            assert client.max_frame_size == 128_000
+
+
 # ---------------------------------------------------------------------------- 12: malformed frames
 
 def _loads_document(document, buffers=()):

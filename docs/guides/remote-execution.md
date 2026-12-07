@@ -226,6 +226,21 @@ object with `register(name, env, publish_results=False)` when it publishes every
 remote clients' calls, so those are not published twice and all events keep the order the steps happened in (this
 is how `unienv_mcp` hosts its instances).
 
+## Frame size limits
+
+`unienv_interface.remote.DEFAULT_MAX_FRAME_SIZE` is 256 MiB. Override the local
+limit with `RemoteServer(max_frame_size=...)` or
+`RemoteClient.connect(address, max_frame_size=...)`. Once connected,
+`client.max_frame_size` is the negotiated ceiling in bytes including headers,
+or the local limit if an older server does not advertise its limit.
+
+Size bulk operations against this ceiling, leaving room for frame headers and
+other fields. The transport preserves one message per frame and does not
+fragment oversized RPC results across frames. Split requests at the application
+level when the operation supports it (e.g. render selected environments in
+batches). An oversized reply is an error for that call; an oversized event is
+skipped for that subscriber.
+
 ## Image compression
 
 Over a slow network, a client can ask for lossy compression of camera images:

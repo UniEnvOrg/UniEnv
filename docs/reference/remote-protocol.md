@@ -71,7 +71,10 @@ execute one at a time, in arrival order. A descriptor's `world`, `node` and
   see them. `max_frame_size` is the largest frame the client accepts: a reply that would exceed it
   becomes an error for that call, and larger events are skipped for that client (servers use their own
   limit when it is absent). It returns
-  `{"version": 2, "resources": {name: descriptor}}`. A descriptor has `kind`
+  `{"version": 2, "resources": {name: descriptor}, "max_frame_size": limit}`, where `limit`
+  is the minimum of the server's and the advertised client's ceilings, in bytes including
+  frame headers. Older servers omit the optional response field, and older clients can ignore
+  it; the framing and protocol version are unchanged. A descriptor has `kind`
   (`env`, `world`, `node`), `methods`, `attributes` (`name`, `batch_size`, timings,
   `render_mode`, `render_fps`, `supported_render_modes`, `has_*` signals,
   `metadata`; only those present), `spaces` (`[version, {observation_space,

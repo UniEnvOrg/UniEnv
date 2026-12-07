@@ -131,8 +131,11 @@ class StreamTransport(Transport):
     def recv(self) -> Frame:
         try:
             count, length = read_header(self._read(8), self.max_frame_size)
+            overhead = 8 + 8 * count + length
+            if overhead > self.max_frame_size:
+                raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
             sizes = struct.unpack(f"<{count}Q", self._read(8 * count)) if count else ()
-            if length + sum(sizes) > self.max_frame_size:
+            if overhead + sum(sizes) > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
             document = self._read(length)
             buffers = []
