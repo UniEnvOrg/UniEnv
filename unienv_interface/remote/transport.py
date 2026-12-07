@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-from .wire import DEFAULT_MAX_FRAME_SIZE, WireError, read_header, split
+from .wire import DEFAULT_MAX_FRAME_SIZE, FrameBuffers, WireError, read_header, split
 
 if TYPE_CHECKING:
     from .lossless import LinkTuner
@@ -107,6 +107,7 @@ class Transport:
     max_frame_size: int = DEFAULT_MAX_FRAME_SIZE
     _send_timeout: Optional[float] = None
     _codec_link: Optional[LinkTuner] = None
+    _exact_sizes: bool = False
 
     @property
     def send_timeout(self) -> Optional[float]:
@@ -138,6 +139,29 @@ class Transport:
         raise NotImplementedError
 
 
+class _StreamTiming:
+    """Sum time in socket reads, not time processing frames on the reader."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.measure = False
+        self.elapsed = 0.0
+        self.first = True
+
+    def readinto(self, buffer: Any) -> int:
+        if not self.measure:
+            return self.sock.recv_into(buffer)
+        if self.first:
+            self.first = False
+            # Exclude the idle wait but don't prefetch a whole block outside
+            # the measurement. Once the first byte arrives, time wire reads.
+            return self.sock.recv_into(buffer, 1)
+        start = time.monotonic()
+        count = self.sock.recv_into(buffer)
+        self.elapsed += time.monotonic() - start
+        return count
+
+
 class StreamTransport(Transport):
     """Frames over a connected stream socket; each frame goes out in one ``sendmsg``."""
 
@@ -150,6 +174,7 @@ class StreamTransport(Transport):
         if sock.family in (socket.AF_INET, socket.AF_INET6):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._file = sock.makefile("rb", buffering=1 << 16)
+        self._measured_reader: Optional[_StreamTiming] = None
         self._send_lock = Lock()
         self._closed = False
 
@@ -198,10 +223,18 @@ class StreamTransport(Transport):
 
     def recv(self) -> Frame:
         try:
-            head = self._read(8)
             link = self._codec_link
-            started = time.monotonic() if link is not None else 0.0
-            count, length = read_header(head, self.max_frame_size)
+            if link is not None and self._measured_reader is None:
+                # Keep the existing BufferedReader (including any prefetched
+                # frames). It was created over this SocketIO object.
+                original = self._file.raw
+                measured = self._measured_reader = _StreamTiming(self.sock)
+                original.readinto = measured.readinto
+            measured = self._measured_reader
+            if measured is not None:
+                measured.measure = link is not None
+                measured.elapsed, measured.first = 0.0, True
+            count, length = read_header(self._read(8), self.max_frame_size)
             overhead = 8 + 8 * count + length
             if overhead > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
@@ -214,19 +247,24 @@ class StreamTransport(Transport):
                 self._read_into(body)
                 view = memoryview(body)
                 offset = length
-                buffers = []
+                buffers = FrameBuffers(overhead) if link is not None or self._exact_sizes else []
                 for size in sizes:
-                    buffers.append(view[offset:offset + size])
+                    part = view[offset:offset + size]
+                    # The malloc-backed body is aligned, but the JSON and
+                    # earlier attachments can leave this slice unaligned.
+                    buffers.append(np.frombuffer(part, np.uint8).copy() if size and offset % 8 else part)
                     offset += size
+                if link is not None:
+                    link.observe(total, measured.elapsed)
                 return bytes(view[:length]), buffers
             document = self._read(length)
-            buffers = []
+            buffers = FrameBuffers(overhead) if link is not None or self._exact_sizes else []
             for size in sizes:
                 buffer = np.empty(size, np.uint8)  # writable; not zero-filled
                 self._read_into(buffer)
                 buffers.append(buffer)
             if link is not None:
-                link.observe(total, time.monotonic() - started)
+                link.observe(total, measured.elapsed)
             return document, buffers
         except (OSError, ValueError) as exc:
             self._file.close()

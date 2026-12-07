@@ -86,13 +86,42 @@ _codec = _Zstd()
 register_codec(LOSSLESS_CODEC, _codec)
 
 
-def try_encode(array: np.ndarray, rate: Optional[int] = None) -> Optional[Tuple[bytes, Dict[str, bool]]]:
-    if array.nbytes < MIN_BYTES:
+def expansion_limit(wire_bytes: int) -> int:
+    # A flat camera image can legitimately have a very high ratio. Allow
+    # that case, without letting a tiny attachment expand to hundreds of MB.
+    return max(4 * 1024 * 1024, 256 * wire_bytes)
+
+
+class CompressionBackoff:
+    """Cooldown for a peer that repeatedly sends incompressible arrays."""
+
+    def __init__(self) -> None:
+        self._until = 0.0
+        self._delay = 0.0
+        self._lock = Lock()
+
+    def ready(self) -> bool:
+        return monotonic() >= self._until
+
+    def observe(self, raw: int, compressed: int) -> None:
+        with self._lock:
+            if compressed * 10 >= raw * 9:
+                self._delay = min(8.0, max(0.5, self._delay * 2))
+                self._until = monotonic() + self._delay
+            else:
+                self._delay = self._until = 0.0
+
+
+def try_encode(array: np.ndarray, rate: Optional[int] = None,
+               backoff: Optional[CompressionBackoff] = None) -> Optional[Tuple[bytes, Dict[str, bool]]]:
+    if array.nbytes < MIN_BYTES or (backoff is not None and not backoff.ready()):
         return None
     options = {"shuffle": True} if array.dtype.kind == "f" else {}
     (blob,) = _codec.encode(array, options)
+    if backoff is not None:
+        backoff.observe(array.nbytes, len(blob))
     saved = array.nbytes - len(blob)
-    if saved < array.nbytes // 8:
+    if saved < array.nbytes // 8 or array.nbytes > expansion_limit(len(blob)):
         return None
     if rate is not None:
         # Conservative budget from the camera/depth benchmarks: include both
@@ -105,8 +134,8 @@ def try_encode(array: np.ndarray, rate: Optional[int] = None) -> Optional[Tuple[
 
 # Off/on bands are narrower than the hot codec break-even: synchronous RPC
 # adds scheduling/copy overhead that the codec microbenchmark doesn't capture.
-_ENTER_RATE = 60_000_000
-_EXIT_RATE = 75_000_000
+_ENTER_RATE = 57_000_000
+_EXIT_RATE = 82_000_000
 _RATE_BUCKET = 5_000_000
 _REPORT_EVERY = 0.75
 _REPORT_TTL = 2.0
@@ -117,6 +146,7 @@ class LinkTuner:
 
     def __init__(self, transport) -> None:
         self._transport = transport
+        self.backoff = CompressionBackoff()
         self._condition = Condition()
         self._pending: Optional[int] = None  # latest wins; never block the reader on writes
         self._writer: Optional[Thread] = None
@@ -130,28 +160,35 @@ class LinkTuner:
 
     def observe(self, size: int, elapsed: float) -> None:
         """Called on the transport reader; elapsed excludes waiting for the first bytes."""
-        # An off link needs a complete camera-sized sample to turn on. A
-        # compressed link can use smaller frames to detect that it sped up.
-        if size < (MIN_BYTES // 2 if self._incoming_slow else MIN_BYTES) or elapsed <= 0:
-            return
         now = monotonic()
+        # Tiny frames are too noisy to classify a link, but their arrival is
+        # evidence the link is active. Keep the last estimate fresh rather
+        # than forcing full raw frames when a camera compresses to a few KB.
+        reliable = size >= (MIN_BYTES // 2 if self._incoming_slow else MIN_BYTES) and elapsed > 0
+        if not reliable and not self._incoming_slow:
+            return
         if self._last_sample and now - self._last_sample >= _REPORT_TTL:
             self._incoming_slow = False
             self._streak = 0
             self._recent.clear()
+        if not reliable and not self._incoming_slow:
+            return
         self._last_sample = now
-        rate = size / elapsed
-        crossing = rate >= _EXIT_RATE if self._incoming_slow else rate <= _ENTER_RATE
-        self._streak = self._streak + 1 if crossing else 0
-        changed = self._streak >= (2 if self._incoming_slow else 3)
-        if changed:
-            self._incoming_slow = not self._incoming_slow
-            self._streak = 0
-        self._recent.append(rate)
+        changed = False
+        if reliable:
+            rate = size / elapsed
+            crossing = rate >= _EXIT_RATE if self._incoming_slow else rate <= _ENTER_RATE
+            self._streak = self._streak + 1 if crossing else 0
+            changed = self._streak >= (2 if self._incoming_slow else 3)
+            if changed:
+                self._incoming_slow = not self._incoming_slow
+                self._streak = 0
+            self._recent.append(rate)
         if changed or (self._incoming_slow and now - self._last_report >= _REPORT_EVERY):
             # Use the fastest recent sample and round upward (conservative).
             # Quantization also lets event subscribers share encoded frames.
-            measured = min(_EXIT_RATE, max(_RATE_BUCKET, math.ceil(max(self._recent) / _RATE_BUCKET) * _RATE_BUCKET))
+            measured = min(_EXIT_RATE // _RATE_BUCKET * _RATE_BUCKET,
+                           max(_RATE_BUCKET, math.ceil(max(self._recent) / _RATE_BUCKET) * _RATE_BUCKET))
             report = measured if self._incoming_slow else 0
             self._report(report)
             self._last_report = now

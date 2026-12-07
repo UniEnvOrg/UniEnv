@@ -345,13 +345,15 @@ def test_unsupported_send_timeout_warns_once(monkeypatch, caplog, source):
 def test_fast_json_keeps_v2_bytes_and_errors(monkeypatch):
     library = pytest.importorskip("orjson")
     values = [
+        ["only ASCII DEL: \x7f"],
+        [1e-5],
         ["ascii\n\x00", 0, -42, True, None, np.arange(15, dtype=np.float32)],
         {"snowman ☃": "\x7f\ud800", "float": [-0.0, 1e-7, 1e-5, 1e17, 1e22]},
         [2**64, -(2**63) - 1, 2**64 - 1, float("inf"), float("nan"), {2.0: "float key"}],
         ["escape \\/ ", "\x1f", "💡"],
     ]
     documents = [b"[NaN]", b"[-Infinity]", b"[Infinity]", b"{", b'"\xff"', b'{"a": 01}',
-                 b'[1e400,-0.0,18446744073709551616]', b'[1.25,1e-13,-1e-400,-0.0]', b'{"a": 1, "a": 2}', b'"\\ud800"']
+                 b'[1e400,-0.0,18446744073709551616]', b'[18446744073709551617,-9223372036854775809]', b'[1.25,1e-13,-1e-400,-0.0]', b'{"a": 1, "a": 2}', b'"\\ud800"']
 
     def parse_outcome(document):
         try:
@@ -395,13 +397,16 @@ def test_small_stream_frame_reads_one_writable_body():
 
     receiver._read_into = read_into
     try:
-        value = [np.zeros(12, np.uint8), np.ones(24, np.uint8), b"", b"abc"]
+        value = [np.zeros(12, np.uint8), b"x", np.ones(24, np.float64), b"", b"abc"]
         parts, size = wire.encode(value)
         left.sendall(b"".join(parts))
         document, buffers = receiver.recv()
         assert reads == [size - len(parts[0])]
+        assert (len(document) + value[0].nbytes + len(value[1])) % 8 != 0
         decoded = wire.restore(wire.parse(document), buffers)
         assert same(decoded, value)
+        assert decoded[2].flags.aligned and decoded[2].flags.writeable
+        assert decoded[2].ctypes.data % decoded[2].dtype.alignment == 0
         decoded[0][:] = 9
         assert same(decoded[1:], value[1:])
     finally:

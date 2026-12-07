@@ -156,10 +156,11 @@ class RemoteClient:
         self.transport, self.backend, self.device, self.timeout = transport, backend, device, timeout
         self._max_frame_size = transport.max_frame_size
         self._lossless: Optional[str] = None
+        self._decode_budget = wire.DecodeBudget()
         self._codec_link: Optional[LinkTuner] = None
         offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
         if lossless is None:
-            lossless = "auto" if transport.non_loopback else False
+            lossless = "auto" if getattr(transport, "non_loopback", False) else False
         if lossless is True:
             lossless = "always"  # retain the explicit opt-in spelling
         if lossless is not False:
@@ -169,6 +170,7 @@ class RemoteClient:
             from .lossless import available
             if available():
                 offer["codecs"] = [ADAPTIVE_CODEC if lossless == "auto" else LOSSLESS_CODEC]
+        self._codec_offer = offer.get("codecs")
         self.closed = False
         self._ids = count(1)
         self._pending: Dict[int, Union[_Pending, _PendingBatch]] = {}
@@ -188,12 +190,6 @@ class RemoteClient:
             features = hello.get("features")
             batch = features.get("batch") if isinstance(features, dict) else None
             self._supports_batch = type(batch) is int and batch == BATCH_VERSION
-            selected = features.get("codecs") if isinstance(features, dict) else None
-            if selected is not None and selected == offer.get("codecs"):
-                self._lossless = LOSSLESS_CODEC
-                if selected == [ADAPTIVE_CODEC]:
-                    from .lossless import LinkTuner
-                    self._codec_link = transport._codec_link = LinkTuner(transport)
         except BaseException:
             self.close()
             raise
@@ -241,6 +237,20 @@ class RemoteClient:
 
     # ------------------------------------------------------------------ requests
 
+    def _finish_codec_hello(self, message: List[Any]) -> None:
+        # Install transport timing before the reader enters its next recv.
+        # The hello frame itself never contains attachments using the codec.
+        if message[:2] != [1, OK] or not isinstance(message[2], dict):
+            return
+        features = message[2].get("features")
+        selected = features.get("codecs") if isinstance(features, dict) else None
+        if selected is not None and selected == self._codec_offer:
+            self._lossless = LOSSLESS_CODEC
+            self.transport._exact_sizes = True
+            if selected == [ADAPTIVE_CODEC]:
+                from .lossless import LinkTuner
+                self._codec_link = self.transport._codec_link = LinkTuner(self.transport)
+
     def _read(self) -> None:
         try:
             while True:
@@ -264,6 +274,9 @@ class RemoteClient:
                 if isinstance(pending, _PendingBatch):
                     pending.replies.put((message, buffers))
                 elif pending is not None:
+                    if self._codec_offer is not None:
+                        self._finish_codec_hello(message)
+                        self._codec_offer = None
                     pending.message, pending.buffers = message, buffers
                     pending.lock.release()
         except wire.WireError as exc:
@@ -310,11 +323,18 @@ class RemoteClient:
         if target or method == "batch":
             codec, rate = self._codec_link.encoding() if self._codec_link is not None else (self._lossless, None)
         return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size,
-                           lossless=codec, lossless_rate=rate)
+                           lossless=codec, lossless_rate=rate,
+                           lossless_backoff=self._codec_link.backoff if rate is not None else None)
 
     def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:
-        return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,
-                            lossless=self._lossless, max_size=self.max_frame_size)
+        reservation = self._decode_budget.reservation(self.max_frame_size) if self._lossless is not None else None
+        try:
+            return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,
+                                lossless=self._lossless, max_size=self.max_frame_size,
+                                reserve=reservation.reserve if reservation is not None else None)
+        finally:
+            if reservation is not None:
+                reservation.close()
 
     @staticmethod
     def _response_timeout(target: str, method: str, timeout: Optional[float]) -> TimeoutError:

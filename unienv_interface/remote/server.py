@@ -59,6 +59,8 @@ class _Group:
                 item[0](*item[1])
             except BaseException:  # the worker must outlive any failure (calls report theirs themselves)
                 _log.exception("A remote worker task failed")
+            finally:
+                del item
 
 
 class _Resource:
@@ -186,6 +188,7 @@ class _Connection:
         self.compress_key: Any = None
         self.lossless: Optional[str] = None
         self.codec_link: Optional[LinkTuner] = None
+        self.decode_budget = wire.DecodeBudget()
         self.batch = False
         self.batch_lock = Lock()
         self.batch_limits: Dict[int, int] = {}  # live request ID -> last entry allowed to start
@@ -198,14 +201,31 @@ class _Connection:
         self._writer: Optional[Thread] = None
 
     def restore(self, message: List[Any], buffers: List[Any], backend: Optional[ComputeBackend] = None,
-                device: Optional[Any] = None) -> Any:
+                device: Optional[Any] = None, *, reservation: Optional[wire._DecodeReservation] = None) -> Any:
         # Only the negotiated lossless codec is accepted in requests, never JPEG
         # or other codecs registered in the hosting process.
         return wire.restore(message[3:], buffers, backend, device, allow_codecs=False,
-                            lossless=self.lossless, max_size=self.max_frame_size)
+                            lossless=self.lossless, max_size=self.max_frame_size,
+                            reserve=reservation.reserve if reservation is not None else None)
 
     def encoding(self) -> Tuple[Optional[str], Optional[int]]:
-        return self.codec_link.encoding() if self.codec_link is not None else (self.lossless, None)
+        link = self.codec_link
+        return link.encoding() if link is not None else (self.lossless, None)
+
+    def enqueue(self, group: _Group, function: Callable, args: Tuple,
+                reservation: Optional[wire._DecodeReservation]) -> bool:
+        if reservation is None or not reservation.size:
+            group.queue.put((function, args))
+            return False
+        group.queue.put((self._run_decoded, (function, args, reservation)))
+        return True
+
+    @staticmethod
+    def _run_decoded(function: Callable, args: Tuple, reservation: wire._DecodeReservation) -> None:
+        try:
+            function(*args)
+        finally:
+            reservation.close()
 
     def send(self, frame: Tuple[List[Any], int]) -> None:
         try:
@@ -614,7 +634,14 @@ class RemoteServer:
                         raise wire.WireError("Adaptive compression was not negotiated")
                     connection.codec_link.receive(message, buffers)
                     continue
-                self._dispatch(connection, message, buffers)
+                reservation = (connection.decode_budget.reservation(connection.max_frame_size)
+                               if connection.lossless is not None else None)
+                queued = False
+                try:
+                    queued = self._dispatch(connection, message, buffers, reservation)
+                finally:
+                    if reservation is not None and not queued:
+                        reservation.close()
         except wire.WireError as exc:
             _log.warning("Closing a connection that sent a malformed frame: %s", exc)
         except (ConnectionError, OSError):
@@ -627,13 +654,14 @@ class RemoteServer:
                 if connection in self._connections:
                     self._connections.remove(connection)
 
-    def _dispatch(self, connection: _Connection, message: Any, buffers: List[Any]) -> None:
+    def _dispatch(self, connection: _Connection, message: Any, buffers: List[Any],
+                  reservation: Optional[wire._DecodeReservation]) -> Optional[bool]:
         if (type(message) is not list or len(message) != 5 or type(message[0]) is not int
                 or type(message[1]) is not str or type(message[2]) is not str):
             raise wire.WireError("Requests must be [id, target, method, args, kwargs]")
         request_id, target, method = message[:3]
         if target == "" and method in ("open", "release"):
-            args = connection.restore(message, buffers)[0]
+            args = connection.restore(message, buffers, reservation=reservation)[0]
             valid = type(args) is list and len(args) == 1 and type(args[0]) is str
             record = self._factories.get(args[0]) if valid else None
             if record is None:
@@ -645,11 +673,10 @@ class RemoteServer:
                 connection.send(wire.encode([request_id, OK, None]))
             return
         if target == "" and method == "batch":
-            self._dispatch_batch(connection, message, buffers)
-            return
+            return self._dispatch_batch(connection, message, buffers, reservation)
         if target == "":
             try:
-                value = self._protocol_call(connection, method, *connection.restore(message, buffers))
+                value = self._protocol_call(connection, method, *connection.restore(message, buffers, reservation=reservation))
                 if method == "hello":
                     negotiated = {}
                     if connection.batch:
@@ -666,21 +693,21 @@ class RemoteServer:
             return
         resource = self._resources.get(target)
         if resource is not None and resource.factory is not None and connection not in resource.factory.users:
-            connection.restore(message, buffers)
+            connection.restore(message, buffers, reservation=reservation)
             connection.send(_error(request_id, _not_open(target)))
             return
         if resource is None and target in self._factories:
-            connection.restore(message, buffers)
+            connection.restore(message, buffers, reservation=reservation)
             connection.send(_error(request_id, _not_open(target)))
             return
         if resource is None or method not in resource.methods:
             exc: Exception = (KeyError(f"No resource named {target!r}") if resource is None else
                               AttributeError(f"{resource.kind} {target!r} does not expose {method!r}"))
-            connection.restore(message, buffers)  # still validate the frame
+            connection.restore(message, buffers, reservation=reservation)  # still validate the frame
             connection.send(_error(request_id, exc))
             return
         try:
-            args, kwargs = connection.restore(message, buffers, resource.backend, resource.device)
+            args, kwargs = connection.restore(message, buffers, resource.backend, resource.device, reservation=reservation)
         except wire.WireError:
             raise
         except Exception as exc:  # e.g. the hosted backend cannot represent a dtype
@@ -688,7 +715,8 @@ class RemoteServer:
             return
         if type(args) is not list or type(kwargs) is not dict:
             raise wire.WireError("Request args must be a list and kwargs a dict")
-        resource.group.queue.put((self._execute, (connection, resource, request_id, method, args, kwargs)))
+        return connection.enqueue(resource.group, self._execute,
+                                  (connection, resource, request_id, method, args, kwargs), reservation)
 
     def _protocol_call(self, connection: _Connection, method: str, args: Any, kwargs: Any) -> Any:
         if method == "hello":
@@ -709,12 +737,14 @@ class RemoteServer:
                 connection.codec_link.close()
                 connection.codec_link = connection.transport._codec_link = None
             connection.lossless = None
+            connection.transport._exact_sizes = False
             if self.lossless and isinstance(codecs, list):
                 adaptive = ADAPTIVE_CODEC in codecs
                 if adaptive or LOSSLESS_CODEC in codecs:
                     from .lossless import available, LinkTuner
                     if available():
                         connection.lossless = LOSSLESS_CODEC
+                        connection.transport._exact_sizes = True
                         if adaptive:
                             connection.codec_link = connection.transport._codec_link = LinkTuner(connection.transport)
             connection.batch = (isinstance(versions, list)
@@ -766,7 +796,8 @@ class RemoteServer:
 
     # ------------------------------------------------------------------ worker side
 
-    def _dispatch_batch(self, connection: _Connection, message: List[Any], buffers: List[Any]) -> None:
+    def _dispatch_batch(self, connection: _Connection, message: List[Any], buffers: List[Any],
+                        reservation: Optional[wire._DecodeReservation]) -> Optional[bool]:
         """Preflight one group's entire batch before queueing any of it."""
         request_id, args, kwargs = message[0], message[3], message[4]
         try:
@@ -776,7 +807,8 @@ class RemoteServer:
                     or not 1 <= len(args[0]) <= MAX_BATCH_CALLS):
                 raise wire.WireError(f"A batch needs a list of 1 to {MAX_BATCH_CALLS} calls and no kwargs")
             decoder = wire._Decoder(buffers, None, None, allow_codecs=False,
-                                    lossless=connection.lossless, max_size=connection.max_frame_size)
+                                    lossless=connection.lossless, max_size=connection.max_frame_size,
+                                    reserve=reservation.reserve if reservation is not None else None)
             group, calls = None, []
             for index, entry in enumerate(args[0]):
                 if (type(entry) is not list or len(entry) not in (4, 5) or type(entry[0]) is not str
@@ -814,7 +846,7 @@ class RemoteServer:
                 if request_id in connection.batch_limits:
                     raise ValueError("Batch request ID already in use")
                 connection.batch_limits[request_id] = len(calls) - 1
-            group.queue.put((self._execute_batch, (connection, request_id, calls)))
+            return connection.enqueue(group, self._execute_batch, (connection, request_id, calls), reservation)
         except wire.WireError:
             raise
         except Exception as exc:
@@ -849,8 +881,10 @@ class RemoteServer:
             if stop_on_none and result[0] is None:
                 return None, [MISSING_ELAPSED_TIME]
             codec, rate = connection.encoding()
+            link = connection.codec_link
             frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size,
-                                lossless=codec, lossless_rate=rate)
+                                lossless=codec, lossless_rate=rate,
+                                lossless_backoff=link.backoff if rate is not None and link is not None else None)
             connection.seen[group] = group.version
             return frame, None
         except BaseException as exc:  # e.g. SystemExit from the hosted object: still answer, keep the worker
@@ -941,12 +975,16 @@ class RemoteServer:
         frames: Dict[Any, Optional[Tuple[List[Any], int]]] = {}  # by compression: None if it failed
         for connection in resource.subscribers:
             codec, rate = connection.encoding()
-            key = (connection.compress_key, codec, rate, connection.max_frame_size if codec else None)
+            link = connection.codec_link
+            backoff = link.backoff if rate is not None and link is not None else None
+            # Raw and forced frames are shareable; adaptive peers have their
+            # own incompressibility backoff and should not share its state.
+            key = (connection.compress_key, codec, rate, backoff, connection.max_frame_size if codec else None)
             if key not in frames:
                 try:
                     payload = self._compress(connection, resource, method, value)
                     frames[key] = wire.encode([resource.name, EVENT, [method, resource.sequence, payload]], copy=True,
-                                              lossless=codec, lossless_rate=rate,
+                                              lossless=codec, lossless_rate=rate, lossless_backoff=backoff,
                                               max_size=connection.max_frame_size if codec else None)
                 except Exception as exc:  # never fails the call that produced the result
                     _log.warning("Cannot publish %s of %r: %s", method, resource.name, exc)

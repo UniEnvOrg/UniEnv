@@ -160,11 +160,11 @@ def _scalar_box_bounds(low: Any, high: Any, dtype: str, shape: Any, backend: Com
 def _json_to_box_space(json_data: typing.Dict[str, Any], map_backend: ComputeBackend, map_device: Optional[BDeviceType]) -> BoxSpace:
     name = json_data["dtype"]
     new_dtype = bsu.deserialize_dtype(map_backend, name)
-    low, high = json_data["low"], json_data["high"]
-    bounds = _scalar_box_bounds(low, high, name, json_data["shape"], map_backend)
+    low = json_data["low"]
+    bounds = _scalar_box_bounds(low, json_data.get("high"), name, json_data.get("shape"), map_backend)
     if bounds is None:
         low = _bounds_from_json(low, name, map_backend, new_dtype, map_device)
-        high = _bounds_from_json(high, name, map_backend, new_dtype, map_device)
+        high = _bounds_from_json(json_data["high"], name, map_backend, new_dtype, map_device)
     else:
         low, high = bounds
     return BoxSpace(
