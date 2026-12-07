@@ -11,7 +11,7 @@ from unienv_interface.backends.numpy import NumpyComputeBackend
 
 from . import wire
 from .errors import RemoteError
-from .protocol import BATCH_END, BATCH_VERSION, ELAPSED_TIME_ERROR, ERROR, EVENT, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION
+from .protocol import BATCH_END, BATCH_VERSION, ELAPSED_TIME_ERROR, ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION
 from .transport import Transport, connect
 
 if TYPE_CHECKING:
@@ -98,7 +98,7 @@ class Subscription:
             if self._latest is None:
                 raise self._error
             (message, buffers), self._latest = self._latest, None
-        kind, sequence, value = wire.restore(message, buffers, self.client.backend, self.client.device)
+        kind, sequence, value = self.client._restore(message, buffers)
         return SubscriptionEvent(kind, sequence, value)
 
     def __iter__(self) -> Iterator[SubscriptionEvent]:
@@ -147,12 +147,19 @@ class RemoteClient:
 
     def __init__(self, transport: Transport, *, backend: ComputeBackend = NumpyComputeBackend,
                  device: Optional[Any] = None, timeout: Optional[float] = None,
-                 compress: Optional[Dict[str, str]] = None) -> None:
+                 compress: Optional[Dict[str, str]] = None, lossless: Optional[bool] = None) -> None:
         if compress:
             from .compression import parse_spec
             parse_spec(compress)  # fail early on a bad spec
         self.transport, self.backend, self.device, self.timeout = transport, backend, device, timeout
         self._max_frame_size = transport.max_frame_size
+        self._lossless: Optional[str] = None
+        offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
+        offer_lossless = transport.non_loopback if lossless is None else lossless
+        if offer_lossless:
+            from .lossless import available
+            if available():
+                offer["codecs"] = [LOSSLESS_CODEC]
         self.closed = False
         self._ids = count(1)
         self._pending: Dict[int, Union[_Pending, _PendingBatch]] = {}
@@ -166,12 +173,14 @@ class RemoteClient:
         self._reader.start()
         try:
             hello = self._request("", "hello", [], {"version": PROTOCOL_VERSION, "compress": compress,
-                                                    "factories": True, "features": {"batch": [BATCH_VERSION]},
+                                                    "factories": True, "features": offer,
                                                     "max_frame_size": transport.max_frame_size},
                                   timeout=30.0 if timeout is None else timeout, lenient_spaces=True)
             features = hello.get("features")
             batch = features.get("batch") if isinstance(features, dict) else None
             self._supports_batch = type(batch) is int and batch == BATCH_VERSION
+            if "codecs" in offer and isinstance(features, dict) and features.get("codecs") == [LOSSLESS_CODEC]:
+                self._lossless = LOSSLESS_CODEC
         except BaseException:
             self.close()
             raise
@@ -201,17 +210,20 @@ class RemoteClient:
     def connect(cls, address: str, *, timeout: Optional[float] = None, connect_timeout: float = 10.0,
                 backend: ComputeBackend = NumpyComputeBackend, device: Optional[Any] = None,
                 compress: Optional[Dict[str, str]] = None,
-                max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE) -> RemoteClient:
+                max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
+                lossless: Optional[bool] = None) -> RemoteClient:
         """Connect to ``tcp://host:port``, ``unix:///path`` or ``ws://host:port``.
 
         ``compress`` opts into lossy compression of server-to-client data, e.g.
         ``{"image": "jpeg:90"}`` JPEG-encodes uint8 image leaves (spaces whose
         ``metadata["kind"] == "image"``) at quality 90. ``max_frame_size`` sets the
         local limit; inspect the connected client's :attr:`max_frame_size` for
-        the effective limit after the handshake.
+        the effective limit after the handshake. ``lossless`` defaults to
+        offering lossless Zstandard on non-loopback IP links; set it to ``True``
+        to offer it even locally, or ``False`` to disable it.
         """
         transport = connect(address, timeout=connect_timeout, max_frame_size=max_frame_size)
-        return cls(transport, backend=backend, device=device, timeout=timeout, compress=compress)
+        return cls(transport, backend=backend, device=device, timeout=timeout, compress=compress, lossless=lossless)
 
     # ------------------------------------------------------------------ requests
 
@@ -272,7 +284,12 @@ class RemoteClient:
             self._shutdown(ConnectionError(_LOST))
 
     def _request_frame(self, request_id: int, target: str, method: str, args: List[Any], kwargs: Dict[str, Any]):
-        return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size)
+        return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size,
+                           lossless=self._lossless if target or method == "batch" else None)
+
+    def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:
+        return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,
+                            lossless=self._lossless, max_size=self.max_frame_size)
 
     @staticmethod
     def _response_timeout(target: str, method: str, timeout: Optional[float]) -> TimeoutError:
@@ -302,7 +319,7 @@ class RemoteClient:
             if type(error) is not list or len(error) != 3 or not all(type(e) is str for e in error):
                 raise ConnectionError("Malformed error response")
             raise RemoteError(*error)
-        result = wire.restore(message[2:], buffers, self.backend, self.device, lenient_spaces=lenient_spaces)
+        result = self._restore(message[2:], buffers, lenient_spaces=lenient_spaces)
         if len(result) > 1:
             self._apply_updates(result[1])
         return result[0]

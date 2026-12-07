@@ -19,7 +19,7 @@ from unienv_interface.world.node import WorldNode
 from unienv_interface.world.world import World
 
 from . import wire
-from .protocol import (ATTRIBUTES, BATCH_END, BATCH_VERSION, ERROR, EVENT, MAX_BATCH_CALLS,
+from .protocol import (ATTRIBUTES, BATCH_END, BATCH_VERSION, ERROR, EVENT, LOSSLESS_CODEC, MAX_BATCH_CALLS,
                        METHODS, MISSING_ELAPSED_TIME, OK, OPTIONAL_METHODS,
                        PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES)
 from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
@@ -163,12 +163,6 @@ def _not_open(name: str) -> Exception:
                            "get it through RemoteClient.resource / env / ... first")
 
 
-def _restore(message: List[Any], buffers: List[Any], backend: Optional[ComputeBackend] = None,
-             device: Optional[Any] = None) -> Any:
-    """Decode the ``[args, kwargs]`` of a request (clients never send compressed arrays)."""
-    return wire.restore(message[3:], buffers, backend, device, allow_codecs=False)
-
-
 def _error_fields(exc: BaseException) -> List[str]:
     text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     return [type(exc).__name__, str(exc), text]
@@ -188,6 +182,7 @@ class _Connection:
         self.max_frame_size: int = transport.max_frame_size
         self.compress: Dict[str, Any] = {}
         self.compress_key: Any = None
+        self.lossless: Optional[str] = None
         self.batch = False
         self.batch_lock = Lock()
         self.batch_limits: Dict[int, int] = {}  # live request ID -> last entry allowed to start
@@ -198,6 +193,13 @@ class _Connection:
         self._events: Dict[str, Tuple[List[Any], int]] = {}
         self._condition = Condition()
         self._writer: Optional[Thread] = None
+
+    def restore(self, message: List[Any], buffers: List[Any], backend: Optional[ComputeBackend] = None,
+                device: Optional[Any] = None) -> Any:
+        # Only the negotiated lossless codec is accepted in requests, never JPEG
+        # or other codecs registered in the hosting process.
+        return wire.restore(message[3:], buffers, backend, device, allow_codecs=False,
+                            lossless=self.lossless, max_size=self.max_frame_size)
 
     def send(self, frame: Tuple[List[Any], int]) -> None:
         try:
@@ -272,6 +274,7 @@ class RemoteServer:
     client of that worker. ``send_timeout`` bounds time without write progress on TCP,
     Unix and plain WebSocket sockets where supported (see :class:`Transport`). On
     expiry only that connection is closed. ``None`` or positive infinity disables it.
+    Set ``lossless=False`` to decline clients' optional lossless codec offers.
     """
 
     @property
@@ -285,8 +288,9 @@ class RemoteServer:
         _check_send_timeout_supported(self._send_timeout)
 
     def __init__(self, *, max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
-                 send_timeout: Optional[float] = 60.0) -> None:
+                 send_timeout: Optional[float] = 60.0, lossless: bool = True) -> None:
         self.max_frame_size, self.send_timeout = max_frame_size, send_timeout
+        self.lossless = lossless
         self._resources: Dict[str, _Resource] = {}
         self._factories: Dict[str, _Factory] = {}
         self._names: Dict[int, str] = {}  # id(object) -> resource name
@@ -614,7 +618,7 @@ class RemoteServer:
             raise wire.WireError("Requests must be [id, target, method, args, kwargs]")
         request_id, target, method = message[:3]
         if target == "" and method in ("open", "release"):
-            args = _restore(message, buffers)[0]
+            args = connection.restore(message, buffers)[0]
             valid = type(args) is list and len(args) == 1 and type(args[0]) is str
             record = self._factories.get(args[0]) if valid else None
             if record is None:
@@ -630,9 +634,15 @@ class RemoteServer:
             return
         if target == "":
             try:
-                value = self._protocol_call(connection, method, *_restore(message, buffers))
-                if method == "hello" and connection.batch:
-                    value["features"] = {"batch": BATCH_VERSION}
+                value = self._protocol_call(connection, method, *connection.restore(message, buffers))
+                if method == "hello":
+                    negotiated = {}
+                    if connection.batch:
+                        negotiated["batch"] = BATCH_VERSION
+                    if connection.lossless is not None:
+                        negotiated["codecs"] = [connection.lossless]
+                    if negotiated:
+                        value["features"] = negotiated
                 connection.send(wire.encode([request_id, OK, value], max_size=connection.max_frame_size))
             except wire.WireError:
                 raise
@@ -641,21 +651,21 @@ class RemoteServer:
             return
         resource = self._resources.get(target)
         if resource is not None and resource.factory is not None and connection not in resource.factory.users:
-            _restore(message, buffers)
+            connection.restore(message, buffers)
             connection.send(_error(request_id, _not_open(target)))
             return
         if resource is None and target in self._factories:
-            _restore(message, buffers)
+            connection.restore(message, buffers)
             connection.send(_error(request_id, _not_open(target)))
             return
         if resource is None or method not in resource.methods:
             exc: Exception = (KeyError(f"No resource named {target!r}") if resource is None else
                               AttributeError(f"{resource.kind} {target!r} does not expose {method!r}"))
-            _restore(message, buffers)  # still validate the frame
+            connection.restore(message, buffers)  # still validate the frame
             connection.send(_error(request_id, exc))
             return
         try:
-            args, kwargs = _restore(message, buffers, resource.backend, resource.device)
+            args, kwargs = connection.restore(message, buffers, resource.backend, resource.device)
         except wire.WireError:
             raise
         except Exception as exc:  # e.g. the hosted backend cannot represent a dtype
@@ -679,6 +689,12 @@ class RemoteServer:
                 connection.compress_key = repr(sorted(connection.compress.items()))
             features = kwargs.get("features")
             versions = features.get("batch") if isinstance(features, dict) else None
+            codecs = features.get("codecs") if isinstance(features, dict) else None
+            connection.lossless = None
+            if self.lossless and isinstance(codecs, list) and LOSSLESS_CODEC in codecs:
+                from .lossless import available
+                if available():
+                    connection.lossless = LOSSLESS_CODEC
             connection.batch = (isinstance(versions, list)
                                 and any(type(v) is int and v == BATCH_VERSION for v in versions))
             resources = {}
@@ -737,7 +753,8 @@ class RemoteServer:
             if (type(args) is not list or len(args) != 1 or type(args[0]) is not list or kwargs != {}
                     or not 1 <= len(args[0]) <= MAX_BATCH_CALLS):
                 raise wire.WireError(f"A batch needs a list of 1 to {MAX_BATCH_CALLS} calls and no kwargs")
-            decoder = wire._Decoder(buffers, None, None, allow_codecs=False)
+            decoder = wire._Decoder(buffers, None, None, allow_codecs=False,
+                                    lossless=connection.lossless, max_size=connection.max_frame_size)
             group, calls = None, []
             for index, entry in enumerate(args[0]):
                 if (type(entry) is not list or len(entry) not in (4, 5) or type(entry[0]) is not str
@@ -809,7 +826,8 @@ class RemoteServer:
             result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0))
             if stop_on_none and result[0] is None:
                 return None, [MISSING_ELAPSED_TIME]
-            frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size)
+            frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size,
+                                lossless=connection.lossless)
             connection.seen[group] = group.version
             return frame, None
         except BaseException as exc:  # e.g. SystemExit from the hosted object: still answer, keep the worker
@@ -899,11 +917,14 @@ class RemoteServer:
         resource.sequence += 1
         frames: Dict[Any, Optional[Tuple[List[Any], int]]] = {}  # by compression: None if it failed
         for connection in resource.subscribers:
-            key = connection.compress_key
+            key = (connection.compress_key, connection.lossless,
+                   connection.max_frame_size if connection.lossless else None)
             if key not in frames:
                 try:
                     payload = self._compress(connection, resource, method, value)
-                    frames[key] = wire.encode([resource.name, EVENT, [method, resource.sequence, payload]], copy=True)
+                    frames[key] = wire.encode([resource.name, EVENT, [method, resource.sequence, payload]], copy=True,
+                                              lossless=connection.lossless,
+                                              max_size=connection.max_frame_size if connection.lossless else None)
                 except Exception as exc:  # never fails the call that produced the result
                     _log.warning("Cannot publish %s of %r: %s", method, resource.name, exc)
                     frames[key] = None

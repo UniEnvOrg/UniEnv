@@ -18,6 +18,8 @@ hdf5-fast = [
     "h5py",
     "hdf5plugin>=4.4.0",
 ]
+fast-json = ["orjson>=3.10,<4"]
+lossless = ["zstandard>=0.22,<1"]
 network = [
     "websockets>=15,<16",
 ]

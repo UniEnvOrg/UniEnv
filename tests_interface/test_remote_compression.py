@@ -243,3 +243,123 @@ def test_malformed_jpeg_arrays():
     for payload, match in cases:
         with pytest.raises(WireError, match=match):
             wire.loads(payload)
+
+
+class EchoArrays(CameraEnv):
+    def step(self, action):
+        return action, 0.0, False, False, {}
+
+
+@pytest.mark.parametrize("transport", ["tcp", "ws", "unix"])
+@pytest.mark.parametrize("client_flag, server_flag, negotiated", [
+    (None, True, False), (True, True, True), (True, False, False), (False, True, False),
+])
+def test_lossless_negotiation_requests_replies_and_events(transport, client_flag, server_flag, negotiated):
+    pytest.importorskip("zstandard")
+    if transport == "ws":
+        pytest.importorskip("websockets")
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    rng = np.random.default_rng(11)
+    # Test bit-exact NaN payloads, endianness and negative strides, not just ==.
+    floats = np.tile(np.array([0, 0x80000000, 0x7fc09911, 0x3F800000], dtype=">u4"), 32768).view(">f4")[::-1]
+    action = [np.zeros((512, 512), np.uint8), floats,
+              rng.integers(0, 256, 1 << 18, dtype=np.uint8), np.zeros(8192, np.uint8)]
+    with RemoteServer(lossless=server_flag) as server:
+        server.register("camera", EchoArrays())
+        with connect(server, transport, lossless=client_flag) as client, \
+                connect(server, transport, lossless=False) as raw, \
+                client.subscribe("camera") as viewer, raw.subscribe("camera") as raw_viewer:
+            assert (client._lossless == LOSSLESS_CODEC) is negotiated
+            assert raw._lossless is None
+            payload = wire.parse(client._request_frame(1, "camera", "step", [action], {})[0][1])[3][0]
+            code = LOSSLESS_CODEC if negotiated else None
+            assert [item.get("c") for item in payload] == [code, code, None, None]
+            assert payload[1].get("o") == ({"shuffle": True} if negotiated else None)
+            responses, events = [], []
+            decode = client._restore
+
+            def track(message, buffers, **kwargs):
+                # A reply holds [step_result]; an event holds [method, seq, step_result].
+                if message[0] == "step":
+                    events.append(message[2]["v"][0])
+                elif isinstance(message[0], dict) and message[0].get(wire.TAG) == "tuple":
+                    responses.append(message[0]["v"][0])
+                return decode(message, buffers, **kwargs)
+
+            client._restore = track
+            result = client._batch([("camera", "step", [action], {})])[0]
+            for observation in (result[0], viewer.next(3).value[0], raw_viewer.next(3).value[0]):
+                for actual, expected in zip(observation, action):
+                    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+                    assert actual.tobytes() == expected.tobytes()
+                    assert actual.flags.writeable
+            for encoded in [responses[0], events[0]]:
+                assert [item.get("c") for item in encoded] == [code, code, None, None]
+
+
+def test_non_loopback_ip_offers_lossless_by_default(monkeypatch):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote import transport
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    class Peer:
+        family = transport.socket.AF_INET6
+
+        def __init__(self, address):
+            self.address = address
+
+        def getpeername(self):
+            return (self.address, 1, 0, 0)
+
+    assert not transport._non_loopback(Peer("::ffff:127.0.0.1"))
+    assert not transport._non_loopback(Peer("::1"))
+    assert transport._non_loopback(Peer("::ffff:192.168.1.2"))
+    monkeypatch.setattr(transport, "_non_loopback", lambda sock: True)
+    with RemoteServer() as server, connect(server, "tcp") as client, connect(server, "tcp", lossless=False) as raw:
+        assert client._lossless == LOSSLESS_CODEC
+        assert raw._lossless is None
+
+
+def test_missing_lossless_extra_logs_once(monkeypatch, caplog):
+    import builtins
+    from unienv_interface.remote import lossless
+
+    original = builtins.__import__
+
+    def without_zstd(name, *args, **kwargs):
+        if name == "zstandard":
+            raise ImportError("missing optional extra")
+        return original(name, *args, **kwargs)
+
+    lossless._load_zstd.cache_clear()
+    monkeypatch.setattr(builtins, "__import__", without_zstd)
+    try:
+        with caplog.at_level("INFO", logger=lossless.__name__), RemoteServer() as server:
+            with server.connect(lossless=True) as first, server.connect(lossless=True) as second:
+                assert first._lossless is None and second._lossless is None
+        assert sum("install unienv[lossless]" in msg for msg in caplog.messages) == 1
+    finally:
+        lossless._load_zstd.cache_clear()
+
+
+def test_lossless_decode_limits_and_size_validation():
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    array = np.zeros(1 << 18, np.uint8)
+    parts, size = wire.encode([array, array], lossless=LOSSLESS_CODEC)
+    node = wire.parse(parts[1])
+    assert size < array.nbytes
+    with pytest.raises(WireError, match="not negotiated"):
+        wire.restore(node, parts[2:])
+    with pytest.raises(WireError, match="decoded frame size"):
+        wire.restore(node, parts[2:], allow_codecs=False, lossless=LOSSLESS_CODEC, max_size=array.nbytes + 100)
+    with pytest.raises(ValueError, match="limit"):
+        wire.encode([array, array], max_size=array.nbytes + 100, lossless=LOSSLESS_CODEC)
+    node[0]["s"] = [array.nbytes + 1]
+    with pytest.raises(WireError, match="does not match the Zstandard frame"):
+        wire.restore(node, parts[2:], lossless=LOSSLESS_CODEC)
+    node[0]["s"] = [array.nbytes]
+    with pytest.raises(WireError, match="cannot decode"):
+        wire.restore(node, [parts[2] + b"extra", parts[3]], lossless=LOSSLESS_CODEC)

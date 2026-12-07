@@ -299,13 +299,36 @@ decode, so it pays off once the link is slower than a few hundred Mbit/s; on
 loopback raw is faster. Other codecs can be added with
 `unienv_interface.remote.wire.register_codec` (on both sides).
 
+### Lossless compression
+
+Install `unienv[lossless]` on both peers to enable lossless Zstandard for
+large binary array attachments in either direction. A client offers it by
+default on non-loopback TCP and WebSocket connections. Loopback, Unix sockets,
+and in-process connections skip it by default. Set `lossless=True` on the client
+to offer it on any transport, `lossless=False` on the client to never offer it,
+or `RemoteServer(lossless=False)` to decline it for every client. Old peers and
+connections without the extra use uncompressed frames.
+
+Attachments below 256 KiB stay raw. Larger ones use Zstandard’s fast mode, byte-shuffling
+floating-point arrays (including depth), and stay raw if compression saves
+less than 12.5%. The JSON envelope is unchanged, frames must still fit the
+negotiated size limit, and compression neither reduces float precision nor
+changes the separate, opt-in `compress` JPEG settings. Compression pays off on
+slower links, not on loopback or fast LANs; disable it if it adds latency.
+
+`unienv[fast-json]` optionally speeds up compatible JSON envelopes. UniEnv falls
+back to the standard library to preserve v2 bytes and strict parsing.
+
 ## Performance
 
 Arrays travel as raw attachments next to a small JSON header, with no pickling and
 no copies on the sending side; stream sockets send each frame with one `sendmsg`.
-On one machine a step with a small observation takes about 40-50 µs over TCP or
-Unix sockets, an 84x84x3 image about 50 µs and a batch of 64 such images about
-140-160 µs; WebSocket adds roughly 50 µs per call. Run
+In a two-process loopback benchmark, a tiny state-only step took 165 µs over TCP
+and 153 µs over Unix sockets with warm CPUs (392 / 335 µs at default idle clocks).
+A 480×640 RGB step took 382–462 µs with warm CPUs and a step returning 64
+84×84 RGB images took 533–672 µs. WebSocket added about 135–360 µs to the tiny
+TCP call, depending on CPU clocks. These are local measurements, not latency
+estimates for a network link. Run
 `python benchmarks/envs/bench_remote.py` to measure your setup.
 
 ## Runnable examples

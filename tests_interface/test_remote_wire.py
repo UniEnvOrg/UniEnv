@@ -340,3 +340,86 @@ def test_unsupported_send_timeout_warns_once(monkeypatch, caplog, source):
             ]
         finally:
             stream.close()
+
+
+def test_fast_json_keeps_v2_bytes_and_errors(monkeypatch):
+    library = pytest.importorskip("orjson")
+    values = [
+        ["ascii\n\x00", 0, -42, True, None, np.arange(15, dtype=np.float32)],
+        {"snowman ☃": "\x7f\ud800", "float": [-0.0, 1e-7, 1e-5, 1e17, 1e22]},
+        [2**64, -(2**63) - 1, 2**64 - 1, float("inf"), float("nan"), {2.0: "float key"}],
+        ["escape \\/ ", "\x1f", "💡"],
+    ]
+    documents = [b"[NaN]", b"[-Infinity]", b"[Infinity]", b"{", b'"\xff"', b'{"a": 01}',
+                 b'[1e400,-0.0,18446744073709551616]', b'[1.25,1e-13,-1e-400,-0.0]', b'{"a": 1, "a": 2}', b'"\\ud800"']
+
+    def parse_outcome(document):
+        try:
+            return repr(wire.parse(document))
+        except WireError as exc:
+            return type(exc), str(exc)
+
+    monkeypatch.setattr(wire, "_orjson", None)
+    expected = [wire.dumps(value) for value in values]
+    outcomes = [parse_outcome(doc) for doc in documents]
+    monkeypatch.setattr(wire, "_orjson", library)
+    assert [wire.dumps(value) for value in values] == expected
+    for original, raw in zip(values, expected):
+        assert same(roundtrip(original), wire.loads(raw))
+    assert [parse_outcome(doc) for doc in documents] == outcomes
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("dtype", [np.uint8, np.dtype(">f4")])
+def test_planar_wire_keeps_c_order_and_snapshot(copy, dtype):
+    data = np.arange(4 * 192 * 192).astype(dtype).reshape(4, 192, 192)
+    view = data.transpose(1, 2, 0)
+    for array in (view, view[::-1, ::2, :], np.asfortranarray(view)):
+        parts, _ = wire.encode(array, copy=copy)
+        assert bytes(parts[-1]) == array.tobytes(order="C")
+    parts, _ = wire.encode(view, copy=copy)
+    expected = view.tobytes()
+    data[:] = 0
+    assert bytes(parts[-1]) == expected
+
+
+def test_small_stream_frame_reads_one_writable_body():
+    left, right = socket.socketpair()
+    receiver = StreamTransport(right)
+    original = receiver._read_into
+    reads = []
+
+    def read_into(buffer):
+        reads.append(len(buffer))
+        original(buffer)
+
+    receiver._read_into = read_into
+    try:
+        value = [np.zeros(12, np.uint8), np.ones(24, np.uint8), b"", b"abc"]
+        parts, size = wire.encode(value)
+        left.sendall(b"".join(parts))
+        document, buffers = receiver.recv()
+        assert reads == [size - len(parts[0])]
+        decoded = wire.restore(wire.parse(document), buffers)
+        assert same(decoded, value)
+        decoded[0][:] = 9
+        assert same(decoded[1:], value[1:])
+    finally:
+        left.close()
+        receiver.close()
+
+
+def test_wire_dtype_cache_respects_jax_x64_context():
+    jax = pytest.importorskip("jax")
+    from unienv_interface.backends.jax import JaxComputeBackend
+    from unienv_interface.backends.serialization import deserialize_dtype
+
+    packed = wire.dumps(np.array([1.0], np.float64))
+    enable_x64 = getattr(jax, "enable_x64", None)
+    if enable_x64 is None:
+        enable_x64 = jax.experimental.enable_x64
+    for enabled in (False, True, False):
+        with enable_x64(enabled):
+            want = np.dtype("float64" if enabled else "float32")
+            assert wire.loads(packed, backend=JaxComputeBackend).dtype == want
+            assert deserialize_dtype(JaxComputeBackend, "float64") == want

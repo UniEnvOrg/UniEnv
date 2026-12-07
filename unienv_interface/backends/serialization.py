@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Optional, Union
 from .base import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 
@@ -17,6 +18,28 @@ _NUMERIC_DTYPE_NAMES = (
     "float16", "bfloat16", "float32", "float64",
     "complex64", "complex128",
 )
+
+def _dtype_context(backend: ComputeBackend) -> Optional[bool]:
+    """Cache only XBArray's built-ins. JAX's table depends on a scoped flag."""
+    module = getattr(backend, "__module__", "")
+    if module in ("xbarray.backends.jax", "xbarray.jax"):
+        import jax
+        return jax.config.x64_enabled
+    if module in ("xbarray.backends.numpy", "xbarray.backends.pytorch", "xbarray.numpy", "xbarray.pytorch"):
+        return False
+    return None
+
+
+@lru_cache(maxsize=8)
+def _cached_dtype_table(backend: ComputeBackend, x64: bool) -> dict:
+    return backend.__array_namespace_info__().dtypes()
+
+
+def _dtype_table(backend: ComputeBackend, context: Optional[bool]) -> dict:
+    if context is None:
+        return backend.__array_namespace_info__().dtypes()
+    return _cached_dtype_table(backend, context)
+
 
 def _native_dtype(backend : ComputeBackend, name : str, canonical : bool) -> Optional[BDtypeType]:
     """The dtype of ``backend`` called ``name`` (``None`` if the backend has none).
@@ -81,7 +104,7 @@ def serialize_dtype(backend : ComputeBackend[BArrayType, BDeviceType, BDtypeType
     if dtype is None:
         return None
 
-    all_dtypes_mapping = backend.__array_namespace_info__().dtypes()
+    all_dtypes_mapping = _dtype_table(backend, _dtype_context(backend))
     for key, value in all_dtypes_mapping.items():
         if value == dtype:
             return key
@@ -115,7 +138,19 @@ def deserialize_dtype(backend : ComputeBackend[BArrayType, BDeviceType, BDtypeTy
     """
     if dtype_str is None:
         return None
-    all_dtypes_mapping = backend.__array_namespace_info__().dtypes()
+    context = _dtype_context(backend)
+    if context is not None and type(dtype_str) is str:
+        return _cached_deserialize_dtype(backend, dtype_str, context)
+    return _deserialize_dtype(backend, dtype_str, context)
+
+
+@lru_cache(maxsize=128)
+def _cached_deserialize_dtype(backend: ComputeBackend, name: str, context: bool):
+    return _deserialize_dtype(backend, name, context)
+
+
+def _deserialize_dtype(backend: ComputeBackend, dtype_str: str, context: Optional[bool]):
+    all_dtypes_mapping = _dtype_table(backend, context)
     if dtype_str in all_dtypes_mapping:
         return all_dtypes_mapping[dtype_str]
     # Names missing from the array-API table: dtypes the backend has outside of it

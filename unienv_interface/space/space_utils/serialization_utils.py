@@ -122,12 +122,51 @@ def _box_space_to_json(space: BoxSpace) -> typing.Dict[str, Any]:
         "shape": space.shape,
     })
 
+_SMALL_INTEGER_LIMITS = {
+    "int8": (-128, 127), "uint8": (0, 255),
+    "int16": (-32768, 32767), "int32": (-2**31, 2**31 - 1),
+}
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _singleton_bound(value: Any, ndim: int) -> Any:
+    while type(value) is list and len(value) == 1 and ndim:
+        value = value[0]
+        ndim -= 1
+    return value
+
+
+def _scalar_box_bounds(low: Any, high: Any, dtype: str, shape: Any, backend: ComputeBackend):
+    # Only bypass conversion for singleton bounds that cast as before on all
+    # built-in backends. Other documents retain the array path (incl. clipping
+    # narrowed ints and validation of malformed/NaN/non-broadcastable bounds).
+    limits = _SMALL_INTEGER_LIMITS.get(dtype)
+    if (limits is None and dtype not in ("float32", "float64")) or type(shape) not in (list, tuple):
+        return None
+    if bsu._dtype_context(backend) is None:
+        return None
+    low, high = _singleton_bound(low, len(shape)), _singleton_bound(high, len(shape))
+    if limits is not None:
+        if type(low) is int and type(high) is int and limits[0] <= low <= high <= limits[1]:
+            return low, high
+    elif type(low) is float and type(high) is float and low <= high:
+        # Avoid changing overflow handling; literal infinities are exact.
+        if all(abs(x) <= _FLOAT32_MAX or abs(x) == np.inf for x in (low, high)):
+            return low, high
+    return None
+
+
 @json_to_space.register(BoxSpace)
 def _json_to_box_space(json_data: typing.Dict[str, Any], map_backend: ComputeBackend, map_device: Optional[BDeviceType]) -> BoxSpace:
-    new_dtype = bsu.deserialize_dtype(map_backend, json_data["dtype"])
-
-    low = _bounds_from_json(json_data["low"], json_data["dtype"], map_backend, new_dtype, map_device)
-    high = _bounds_from_json(json_data["high"], json_data["dtype"], map_backend, new_dtype, map_device)
+    name = json_data["dtype"]
+    new_dtype = bsu.deserialize_dtype(map_backend, name)
+    low, high = json_data["low"], json_data["high"]
+    bounds = _scalar_box_bounds(low, high, name, json_data["shape"], map_backend)
+    if bounds is None:
+        low = _bounds_from_json(low, name, map_backend, new_dtype, map_device)
+        high = _bounds_from_json(high, name, map_backend, new_dtype, map_device)
+    else:
+        low, high = bounds
     return BoxSpace(
         map_backend,
         low=low,

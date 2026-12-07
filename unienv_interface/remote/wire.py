@@ -37,14 +37,23 @@ import math
 import re
 import struct
 import sys
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 import numpy as np
 
 from unienv_interface.backends import get_backend_from_tensor
+from unienv_interface.backends.serialization import _dtype_context, _dtype_table
 from unienv_interface.space import Space
 from unienv_interface.space.spaces.graph import GraphInstance
 from unienv_interface.space.space_utils.serialization_utils import json_to_space, space_to_json
+
+from .protocol import LOSSLESS_CODEC
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
@@ -66,6 +75,12 @@ _DTYPE_RE = re.compile(r"[<>|=]?(b1|[iu][1248]|f[248]|c(8|16))")
 _DTYPES: Dict[str, np.dtype] = {}
 _NONFINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
 _SMALL_ARRAY_BYTES = 2048  # below this, ``tobytes`` is cheaper than a zero-copy view
+# orjson's Unicode, float and oversized integer spelling need not match the
+# v2 stdlib envelope. Keep its fast path for documents whose spelling agrees.
+# A cheap C-level check for long digit runs. Matches inside strings only
+# cause conservative fallback; they never affect accepted input or values.
+_JSON_DIGITS = bytes.maketrans(b"0123456789", b"1" * 10)
+_JSON_WIDE_INTEGER = b"1" * 19
 _dumps = json.JSONEncoder(allow_nan=False, check_circular=False, separators=(",", ":")).encode
 
 
@@ -111,7 +126,10 @@ def register_codec(name: str, codec: ArrayCodec) -> None:
 
 
 def get_codec(name: Any) -> ArrayCodec:
-    from . import compression  # noqa: F401  registers the built-in codecs
+    if name == LOSSLESS_CODEC:
+        from . import lossless  # noqa: F401  registers the optional built-in codec
+    else:
+        from . import compression  # noqa: F401  registers the lossy codecs
     codec = _CODECS.get(name) if isinstance(name, str) else None
     if codec is None:
         raise WireError(f"Unknown array codec {name!r}")
@@ -141,13 +159,33 @@ def _shape(shape: Any, itemsize: int) -> Tuple[int, ...]:
 
 # ---------------------------------------------------------------------------- encoding
 
-class _Encoder:
-    __slots__ = ("buffers", "sizes", "copy")
+def _planar_image(array: np.ndarray) -> bool:
+    # Dense CHW viewed as HWC: copy one contiguous plane at a time instead
+    # of reading channels interleaved. Leave other strides/layouts to NumPy.
+    if (array.ndim != 3 or array.shape[2] not in (3, 4)
+            or array.dtype.itemsize > 4 or array.nbytes < 64 * 1024):
+        return False
+    height, width, _ = array.shape
+    itemsize = array.dtype.itemsize
+    return array.strides == (width * itemsize, itemsize, height * width * itemsize)
 
-    def __init__(self, copy: bool) -> None:
+
+def _copy_planar_image(array: np.ndarray) -> np.ndarray:
+    out = np.empty(array.shape, array.dtype)
+    for channel in range(array.shape[2]):
+        out[..., channel] = array[..., channel]
+    return out
+
+
+class _Encoder:
+    __slots__ = ("buffers", "sizes", "copy", "lossless", "saved", "stdlib_json")
+
+    def __init__(self, copy: bool, lossless: Optional[str] = None) -> None:
         self.buffers: List[Any] = []
         self.sizes: List[int] = []
-        self.copy = copy
+        self.copy, self.lossless = copy, lossless
+        self.saved = 0
+        self.stdlib_json = False
 
     def attach(self, data: Any, size: int) -> int:
         self.buffers.append(data)
@@ -158,7 +196,19 @@ class _Encoder:
         dtype = array.dtype
         if not _wire_dtype(dtype):
             raise TypeError(f"Cannot send arrays of dtype {dtype}")
-        if self.copy or array.nbytes < _SMALL_ARRAY_BYTES:
+        if self.lossless == LOSSLESS_CODEC:
+            from .lossless import MIN_BYTES, try_encode
+            if array.nbytes >= MIN_BYTES:
+                encoded = try_encode(array)
+                if encoded is not None:
+                    blob, options = encoded
+                    size = len(blob)
+                    self.saved += array.nbytes - size
+                    return {TAG: "nd", "d": dtype.str, "s": list(array.shape), "c": self.lossless,
+                            "o": options, "b": [self.attach(blob, size)]}
+        if not array.flags.c_contiguous and _planar_image(array):
+            data = _copy_planar_image(array).reshape(-1).view(np.uint8)
+        elif self.copy or array.nbytes < _SMALL_ARRAY_BYTES:
             data = array.tobytes()
         else:
             # Zero-copy: the caller sends the frame before the array can change.
@@ -171,6 +221,10 @@ class _Encoder:
             return value
         if kind is float:
             if math.isfinite(value):
+                # These four exact spellings are common in step replies. For
+                # other floats, keep the original encoder's formatting.
+                if value not in (0.0, 1.0, -1.0):
+                    self.stdlib_json = True
                 return value
             return {TAG: "float", "v": "nan" if value != value else ("inf" if value > 0 else "-inf")}
         if depth >= MAX_DEPTH:
@@ -206,6 +260,7 @@ class _Encoder:
         if isinstance(value, GraphInstance):
             return {TAG: "graph", "v": {name: self.value(getattr(value, name), depth) for name in _GRAPH_FIELDS}}
         if isinstance(value, CodecArray):
+            self.stdlib_json = True  # options are already a JSON document
             array = value.array
             blobs = get_codec(value.codec).encode(array, value.options)
             return {TAG: "nd", "d": array.dtype.str, "s": list(array.shape), "c": value.codec,
@@ -217,19 +272,39 @@ class _Encoder:
         return self.array(np.asarray(array))
 
 
-def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None) -> Tuple[List[Any], int]:
+def _json_bytes(value: Any, stdlib: bool) -> bytes:
+    if _orjson is not None and not stdlib:
+        try:
+            document = _orjson.dumps(value)
+        except _orjson.JSONEncodeError:
+            pass
+        else:
+            if document.isascii() and b"\x7f" not in document:
+                return document
+    return _dumps(value).encode()
+
+
+def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
+           lossless: Optional[str] = None) -> Tuple[List[Any], int]:
     """Encode ``value`` into frame parts ``[header, json, *buffers]`` and the frame size.
 
     Large arrays are attached zero-copy unless ``copy`` is set, so the parts must be
-    sent before those arrays change. Raises ``TypeError`` for unsupported values.
+    sent before those arrays change. ``lossless`` selects a negotiated codec for
+    eligible attachments without increasing the frame budget. Raises ``TypeError``
+    for unsupported values.
     """
-    encoder = _Encoder(copy)
-    document = _dumps(encoder.value(value, 0)).encode()
+    encoder = _Encoder(copy, lossless)
+    node = encoder.value(value, 0)
+    document = _json_bytes(node, encoder.stdlib_json)
     sizes = encoder.sizes
     header = _HEAD.pack(len(sizes), len(document))
     if sizes:
         header += struct.pack(f"<{len(sizes)}Q", *sizes)
     total = len(header) + len(document) + sum(sizes)
+    if max_size is not None and encoder.saved and total + encoder.saved > max_size:
+        # Do not use compression to bypass the frame budget. Near the limit,
+        # try the original encoding in case only the codec tags pushed it over.
+        return encode(value, copy=copy, max_size=max_size)
     if max_size is not None and total > max_size:
         raise ValueError(f"Frame of {total} bytes exceeds the {max_size}-byte limit")
     return [header, document, *encoder.buffers], total
@@ -280,7 +355,16 @@ def _reject_constant(name: str) -> Any:
 def parse(document: Any) -> Any:
     """Parse the JSON part of a frame (strict JSON; tags are not resolved yet)."""
     try:
-        return json.loads(bytes(document), parse_constant=_reject_constant)
+        raw = bytes(document)
+        # orjson can round wide integers to float. Let the stdlib handle them.
+        # Error text also comes from there, including the rejection of named
+        # constants and overflow/Unicode cases orjson does not accept.
+        if _orjson is not None and _JSON_WIDE_INTEGER not in raw.translate(_JSON_DIGITS):
+            try:
+                return _orjson.loads(raw)
+            except _orjson.JSONDecodeError:
+                pass
+        return json.loads(raw, parse_constant=_reject_constant)
     except WireError:
         raise
     except (ValueError, RecursionError) as exc:
@@ -298,23 +382,46 @@ _FALLBACKS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def _resolve_backend_dtype(name: str, alternatives: Tuple[str, ...], backend: ComputeBackend,
+                           context: Optional[bool]) -> Tuple[Optional[str], Any]:
+    dtypes = _dtype_table(backend, context)
+    if name in dtypes:
+        return name, dtypes[name]
+    for alternative in alternatives:
+        if alternative in dtypes:
+            return alternative, dtypes[alternative]
+    return None, None
+
+
+@lru_cache(maxsize=128)
+def _cached_backend_dtype(name: str, alternatives: Tuple[str, ...], backend: ComputeBackend,
+                          context: bool) -> Tuple[Optional[str], Any]:
+    return _resolve_backend_dtype(name, alternatives, backend, context)
+
+
+def _backend_dtype(name: str, backend: ComputeBackend) -> Tuple[Optional[str], Any]:
+    context = _dtype_context(backend)
+    alternatives = _FALLBACKS.get(name, ())
+    if context is None:
+        return _resolve_backend_dtype(name, alternatives, backend, context)
+    return _cached_backend_dtype(name, alternatives, backend, context)
+
+
 def _backend_dtype_name(name: str, backend: ComputeBackend) -> Optional[str]:
     """The dtype name ``backend`` stores ``name`` data as (``None`` if it has no suitable one)."""
-    dtypes = backend.__array_namespace_info__().dtypes()
-    if name in dtypes:
-        return name
-    return next((alternative for alternative in _FALLBACKS.get(name, ()) if alternative in dtypes), None)
+    return _backend_dtype(name, backend)[0]
 
 
 def _to_backend(array: np.ndarray, backend: ComputeBackend, device: Optional[object]) -> Any:
     if not array.dtype.isnative:
         array = array.astype(array.dtype.newbyteorder("="))
-    name = _backend_dtype_name(array.dtype.name, backend)
+    source = array.dtype.name
+    name, dtype = _backend_dtype(source, backend)
     if name is None:
-        raise TypeError(f"{backend.simplified_name} cannot represent dtype {array.dtype.name}")
-    if name != array.dtype.name:
+        raise TypeError(f"{backend.simplified_name} cannot represent dtype {source}")
+    if name != source:
         array = array.astype(name)
-    return backend.from_numpy(array, dtype=backend.__array_namespace_info__().dtypes()[name], device=device)
+    return backend.from_numpy(array, dtype=dtype, device=device)
 
 
 def _space_document_for(document: Any, backend: ComputeBackend) -> Any:
@@ -343,14 +450,18 @@ class SpaceError:
 
 
 class _Decoder:
-    __slots__ = ("buffers", "used", "backend", "device", "convert", "allow_codecs", "lenient_spaces")
+    __slots__ = ("buffers", "used", "backend", "device", "convert", "allow_codecs", "lenient_spaces",
+                 "lossless", "lossless_budget")
 
     def __init__(self, buffers: Sequence[Any], backend: Optional[ComputeBackend], device: Optional[object],
-                 allow_codecs: bool = True, lenient_spaces: bool = False) -> None:
+                 allow_codecs: bool = True, lenient_spaces: bool = False, *,
+                 lossless: Optional[str] = None, max_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self.buffers = buffers
         self.used = [False] * len(buffers)
         self.set_backend(backend, device)
         self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
+        self.lossless = lossless
+        self.lossless_budget = max_size - sum(map(len, buffers)) if lossless is not None else 0
 
     def set_backend(self, backend: Optional[ComputeBackend], device: Optional[object]) -> None:
         self.backend, self.device = backend, device
@@ -376,12 +487,19 @@ class _Decoder:
                 raise WireError("Array shape and dtype do not match the buffer length")
             array = np.frombuffer(data, dtype=dtype).reshape(shape)
         else:
-            if not self.allow_codecs:
+            if codec == LOSSLESS_CODEC:
+                if codec != self.lossless:
+                    raise WireError("Lossless compression was not negotiated")
+            elif not self.allow_codecs:
                 raise WireError("Compressed arrays are not accepted here")
             indices, options = node.get("b"), node.get("o", {})
             if type(indices) is not list or type(options) is not dict:
                 raise WireError("Invalid codec array")
             blobs = [self.take(index) for index in indices]
+            if codec == LOSSLESS_CODEC:
+                self.lossless_budget -= max(0, math.prod(shape) * dtype.itemsize - sum(map(len, blobs)))
+                if self.lossless_budget < 0:
+                    raise WireError("Lossless arrays exceed the decoded frame size limit")
             decoder = get_codec(codec)
             try:
                 array = decoder.decode(blobs, dtype, shape, options)
@@ -452,21 +570,21 @@ class _Decoder:
 
 
 def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend] = None,
-            device: Optional[object] = None, *, allow_codecs: bool = True, lenient_spaces: bool = False) -> Any:
+            device: Optional[object] = None, *, allow_codecs: bool = True, lenient_spaces: bool = False,
+            lossless: Optional[str] = None, max_size: int = DEFAULT_MAX_FRAME_SIZE) -> Any:
     """Resolve the tags of a parsed frame; arrays become ``backend`` arrays on ``device``.
 
     Every buffer must be referenced exactly once. Arrays share memory with the
     (writable) buffers when no backend conversion is needed. With ``allow_codecs=False``
-    compressed (codec) arrays are rejected: the server decodes requests that way, since
-    only server-to-client data is ever compressed and a small compressed array can
-    decode to far more than the frame size limit.
+    codecs are rejected except for the negotiated ``lossless`` codec, whose decoded
+    attachments must also fit within ``max_size``.
 
     Data of a dtype ``backend`` lacks is converted to the closest one it has (e.g.
     float64 -> float32 for JAX without x64), spaces included. With ``lenient_spaces``
     a space that still cannot be rebuilt decodes to a :class:`SpaceError` instead of
     failing the whole frame.
     """
-    decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces)
+    decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces, lossless=lossless, max_size=max_size)
     value = decoder.value(node, 0)
     decoder.finish()
     return value

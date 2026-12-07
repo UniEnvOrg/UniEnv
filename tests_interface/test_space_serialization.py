@@ -114,3 +114,32 @@ def test_jax_default_float_dtype_serializes() -> None:
         space = BoxSpace(J, 0, 1, dtype, shape=(2,))
         assert json_to_space(space_to_json(space), J, None) == space
         assert space == BoxSpace(J, 0, 1, space.dtype, shape=(2,))
+
+
+@pytest.mark.parametrize("shape", [(), (3, 2), (0, 3)])
+@pytest.mark.parametrize("dtype, low, high", [
+    ("uint8", 0, 255), ("int32", -2**31, 2**31 - 1),
+    ("float32", -0.0, 0.1), ("float64", -float("inf"), float("inf")),
+    ("int64", -2**63, 2**63 - 1),
+])
+def test_scalar_box_rebuild_matches_array_path(backend_device, shape, dtype, low, high, monkeypatch):
+    from unienv_interface.space.space_utils import serialization_utils as serialization
+
+    backend, device = backend_device
+    original = BoxSpace(B, low, high, np.dtype(dtype), shape=shape, metadata={1: {"unit": "m"}})
+    doc = space_to_json(original)
+    actual = json_to_space(doc, backend, device)
+    monkeypatch.setattr(serialization, "_scalar_box_bounds", lambda *_: None)
+    reference = json_to_space(doc, backend, device)
+    assert actual == reference
+    for attr in ("_low", "_high"):
+        result = backend.to_numpy(getattr(actual, attr))
+        expected = backend.to_numpy(getattr(reference, attr))
+        assert result.dtype == expected.dtype and result.shape == expected.shape
+        assert result.tobytes() == expected.tobytes()
+
+
+def test_invalid_singleton_bounds_still_use_array_validation():
+    doc = dict(type="BoxSpace", shape=[2], dtype="float32", low=[[1.0]], high=[[2.0]])
+    with pytest.raises(AssertionError, match="not broadcastable"):
+        json_to_space(doc, B, None)

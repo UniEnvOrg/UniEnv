@@ -156,7 +156,8 @@ UniEnv includes multiple storage implementations, each useful for a different tr
 - `HDF5Storage`: HDF5-backed persistence
 - `FlattenedStorage`: storage built around flattened samples, often paired with another inner storage
 - `PytorchTensorStorage`: tensor or memmap-backed PyTorch storage
-- `NPZStorage`: `.npz`-based storage
+- `NPZStorage`: `.npz`-based storage, compressed by default. Set
+  `compressed=False` to trade larger files for less CPU spent compressing writes.
 - `ImageStorage` and `VideoStorage`: media-oriented storage
 - `DictStorage`: structured composition over multiple sub-storages
 

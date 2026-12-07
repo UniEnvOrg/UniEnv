@@ -8,6 +8,7 @@ frame per :meth:`Transport.send` (thread-safe) and returns
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
@@ -29,6 +30,7 @@ __all__ = ["Transport", "StreamTransport", "MemoryTransport", "WebSocketTranspor
            "parse_address"]
 
 _MAX_IOV = 512
+_SMALL_FRAME_BYTES = 64 * 1024
 _ACCEPT_RETRY_DELAY = 0.05  # seconds between retries after a failed accept()
 _log = logging.getLogger(__name__)
 _NONBLOCKING_SEND = (hasattr(socket, "MSG_DONTWAIT") and hasattr(select, "poll")
@@ -84,6 +86,18 @@ def _send_with_timeout(sock: socket.socket, parts: Sequence[Any], timeout: float
             raise _SendIdleTimeout(f"The peer has read nothing for {timeout} s")
 
 
+def _non_loopback(sock: Optional[socket.socket]) -> bool:
+    if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return False
+    try:
+        peer = ipaddress.ip_address(sock.getpeername()[0])
+    except (OSError, ValueError):
+        return False
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+        peer = peer.ipv4_mapped
+    return not peer.is_loopback
+
+
 class Transport:
     """A reliable, ordered connection carrying whole frames."""
 
@@ -102,6 +116,11 @@ class Transport:
     def send_timeout(self, value: Optional[float]) -> None:
         self._send_timeout = _normalize_send_timeout(value)
 
+    @property
+    def non_loopback(self) -> bool:
+        """Whether this transport has a connected non-loopback IP peer."""
+        return False
+
     def send(self, parts: Sequence[Any], size: int) -> None:
         """Send the frame ``parts`` (``size`` bytes in total). Thread-safe."""
         raise NotImplementedError
@@ -117,6 +136,10 @@ class Transport:
 
 class StreamTransport(Transport):
     """Frames over a connected stream socket; each frame goes out in one ``sendmsg``."""
+
+    @property
+    def non_loopback(self) -> bool:
+        return _non_loopback(self.sock)
 
     def __init__(self, sock: socket.socket, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self.sock, self.max_frame_size = sock, max_frame_size
@@ -176,8 +199,19 @@ class StreamTransport(Transport):
             if overhead > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
             sizes = struct.unpack(f"<{count}Q", self._read(8 * count)) if count else ()
-            if overhead + sum(sizes) > self.max_frame_size:
+            total = overhead + sum(sizes)
+            if total > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
+            if count and total < _SMALL_FRAME_BYTES:
+                body = bytearray(total - 8 - 8 * count)
+                self._read_into(body)
+                view = memoryview(body)
+                offset = length
+                buffers = []
+                for size in sizes:
+                    buffers.append(view[offset:offset + size])
+                    offset += size
+                return bytes(view[:length]), buffers
             document = self._read(length)
             buffers = []
             for size in sizes:
@@ -266,6 +300,10 @@ class _WebSocketSocket:
 
 class WebSocketTransport(Transport):
     """One frame per binary WebSocket message (requires ``websockets``)."""
+
+    @property
+    def non_loopback(self) -> bool:
+        return _non_loopback(self.connection.socket)
 
     def __init__(self, connection: Any, max_frame_size: int = DEFAULT_MAX_FRAME_SIZE) -> None:
         self.connection, self.max_frame_size = connection, max_frame_size
