@@ -339,8 +339,8 @@ class HDF5Storage(SpaceStorage[
 
     - Fixed capacity, no compression, `chunks=None` (the default): contiguous datasets, the fastest layout for
       per-step appends and random reads.
-    - With compression, `chunks=None` targets about 4 KiB per chunk of whole rows in new files (or one row when
-      the row itself exceeds 4 KiB). Smaller chunks reduce the work to update part of a chunk at the cost of more
+    - With compression, `chunks=None` targets about 16 KiB per chunk of whole rows in new files (or one row when
+      the row itself exceeds 16 KiB). Smaller chunks reduce the work to update part of a chunk at the cost of more
       chunk metadata, and can increase file size.
     - Unbounded uncompressed storage and `chunks=True` use the whole-row, approximately 64 KiB layout
       (`CHUNK_TARGET_BYTES`). A tuple is padded with the row shape: `chunks=(16,)` groups 16 rows,
@@ -629,7 +629,7 @@ class HDF5Storage(SpaceStorage[
 
     #: Target size of one chunk with `chunks=True` or unbounded uncompressed storage.
     CHUNK_TARGET_BYTES : int = 64 * 1024
-    _COMPRESSED_CHUNK_TARGET_BYTES = 4 * 1024
+    _COMPRESSED_CHUNK_TARGET_BYTES = 16 * 1024
 
     @staticmethod
     def _row_aligned_chunks(

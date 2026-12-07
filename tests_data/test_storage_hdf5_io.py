@@ -192,11 +192,12 @@ def test_default_layouts(tmp_path):
 
     images = DictSpace(B, {"image": BoxSpace(B, 0, 255, np.uint8, shape=(128, 128, 3)),
                            "pos": BoxSpace(B, -1.0, 1.0, np.float32, shape=(7,))})
-    for kwargs in (dict(compression="gzip"), dict(chunks=True), dict(chunks=None, compression="lzf")):
+    for kwargs in (dict(compression="gzip"), dict(chunks=True), dict(chunks=True, compression="lzf"),
+                   dict(chunks=None, compression="lzf")):
         storage = HDF5Storage.create(images, capacity=1000, cache_path=str(tmp_path / "c.hdf5"), **kwargs)
         datasets = _leaves(storage.root)
         assert datasets["image"].chunks == (1, 128, 128, 3)
-        assert datasets["pos"].chunks == ((1000 if kwargs.get("chunks") is True else 4096 // 28), 7)
+        assert datasets["pos"].chunks == ((1000 if kwargs.get("chunks") is True else (16 * 1024) // 28), 7)
         assert datasets["image"].maxshape[0] == 1000
         storage.close()
 
@@ -620,9 +621,11 @@ finally:
     subprocess.run([sys.executable, '-c', probe, str(tmp_path / 'rows.hdf5'), reentry], check=True, timeout=15)
 
 
-def test_hdf5_parent_and_column_serialize_writers(tmp_path):
+@pytest.mark.parametrize('pickled', [False, True], ids=['direct', 'pickled'])
+def test_hdf5_parent_and_column_serialize_writers(tmp_path, pickled):
+    import pickle
     from concurrent.futures import ThreadPoolExecutor
-    from contextlib import closing
+    from contextlib import ExitStack, closing
     from threading import Event
 
     space = DictSpace(B, {'x': BoxSpace(B, -10, 10, np.float32, shape=(2,))})
@@ -640,23 +643,36 @@ def test_hdf5_parent_and_column_serialize_writers(tmp_path):
             second_entered.set()
             return second_rows
 
-    with closing(HDF5Storage.create(space, capacity=2, cache_path=tmp_path / 'rows.hdf5')) as storage:
-        with closing(storage.get_column(('x',))) as column, ThreadPoolExecutor(2) as pool:
-            def write_column():
-                second_started.set()
-                column.set(slice(1, 2), Second())
+    with ExitStack() as stack:
+        storage = stack.enter_context(closing(HDF5Storage.create(space, capacity=2,
+                                                                 cache_path=tmp_path / 'rows.hdf5')))
+        column = stack.enter_context(closing(storage.get_column(('x',))))
+        if pickled:
+            # Serialize both in the same object graph so the restored view
+            # refers to the same restored parent, not a separate file owner.
+            restored = pickle.dumps((storage, column))
+            column.close()
+            storage.close()
+            storage, column = pickle.loads(restored)
+            stack.enter_context(closing(storage))
+            stack.enter_context(closing(column))
+        pool = stack.enter_context(ThreadPoolExecutor(2))
 
-            first = pool.submit(storage.set, slice(0, 1), {'x': First()})
-            try:
-                assert first_entered.wait(5)
-                second = pool.submit(write_column)
-                assert second_started.wait(5)
-                assert not second_entered.wait(0.2), 'column writer entered while parent held the writer lock'
-            finally:
-                release.set()
-            first.result(timeout=5)
-            second.result(timeout=5)
-            np.testing.assert_array_equal(storage.get(slice(None))['x'], np.concatenate((first_rows, second_rows)))
+        def write_column():
+            second_started.set()
+            column.set(slice(1, 2), Second())
+
+        first = pool.submit(storage.set, slice(0, 1), {'x': First()})
+        try:
+            assert first_entered.wait(5)
+            second = pool.submit(write_column)
+            assert second_started.wait(5)
+            assert not second_entered.wait(0.2), 'column writer entered while parent held the writer lock'
+        finally:
+            release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+        np.testing.assert_array_equal(storage.get(slice(None))['x'], np.concatenate((first_rows, second_rows)))
 
 
 def test_hdf5_default_lzf_small_leaves_do_not_bloat_or_scan_all_chunks(tmp_path):
@@ -685,8 +701,13 @@ def test_hdf5_default_lzf_small_leaves_do_not_bloat_or_scan_all_chunks(tmp_path)
         assert perf_counter() - started < 0.8
 
 
-def test_hdf5_sparse_reads_do_not_scan_tiny_chunks(tmp_path, monkeypatch):
-    indices = np.array([9, 1001, 1700], dtype=np.int64)
+@pytest.mark.parametrize('chunk_rows, rows, expected_reads', [
+    (1, [9, 1001, 1700], [9, 1001, 1700]),
+    (10, [9, 79], [slice(9, 80)]),  # Eight chunks fit the budget for two runs.
+    (10, [9, 80], [9, 80]),  # Nine chunks: both partially covered endpoints count.
+])
+def test_hdf5_sparse_reads_do_not_scan_tiny_chunks(tmp_path, monkeypatch, chunk_rows, rows, expected_reads):
+    indices = np.array(rows, dtype=np.int64)
     reads = []
     getitem = h5py.Dataset.__getitem__
 
@@ -696,7 +717,7 @@ def test_hdf5_sparse_reads_do_not_scan_tiny_chunks(tmp_path, monkeypatch):
 
     with h5py.File(tmp_path / 'tiny-chunks.hdf5', 'w') as f:
         data = np.arange(2000, dtype=np.int32)
-        dataset = f.create_dataset('x', data=data, chunks=(1,), compression='lzf')
+        dataset = f.create_dataset('x', data=data, chunks=(chunk_rows,), compression='lzf')
         monkeypatch.setattr(h5py.Dataset, '__getitem__', trace)
         np.testing.assert_array_equal(read_sorted_unique_rows(dataset, indices), data[indices])
-        assert reads == indices.tolist()
+        assert reads == expected_reads
