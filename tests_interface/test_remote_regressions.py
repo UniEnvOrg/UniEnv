@@ -210,20 +210,83 @@ def test_subscribe_processed_after_the_connection_closed_is_ignored():
 
 # ---------------------------------------------------------------------------- 5: a peer that stops reading
 
+def _stall_websocket_pong(server, address, healthy_cam, entered, release):
+    import select
+    import socket
+    from urllib.parse import urlsplit
+
+    from websockets.client import ClientProtocol
+    from websockets.protocol import OPEN
+    from websockets.uri import parse_uri
+
+    # A Sans-I/O client doesn't run a background reader. After the upgrade it
+    # sends requests and pings without consuming a single reply.
+    endpoint = urlsplit(address)
+    with socket.socket() as raw:
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        raw.settimeout(3)
+        raw.connect((endpoint.hostname, endpoint.port))
+        peer = ClientProtocol(parse_uri(address))
+        peer.send_request(peer.connect())
+        raw.sendall(b"".join(peer.data_to_send()))
+        while peer.state != OPEN:
+            data = raw.recv(65536)
+            assert data, "WebSocket upgrade failed"
+            peer.receive_data(data)
+        wait_for(lambda: len(server._connections) == 2)
+        sock = server._connections[-1].transport.connection.socket
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT)
+        action = np.zeros(3, np.float32)
+        peer.send_binary(b"".join(wire.encode([1, "cam", "step", [action], {}])[0]))
+        raw.sendall(b"".join(peer.data_to_send()))
+        try:
+            assert entered.wait(3)  # The worker has not tried to send its reply yet.
+            for _ in range(4096):
+                peer.send_ping(bytes(125))
+            raw.sendall(b"".join(peer.data_to_send()))
+            # Fill the receive window with pongs, not RPC replies. The next pong
+            # can block the WS receive thread while it holds the protocol lock.
+            wait_for(lambda: len(server._connections) == 1 or not poller.poll(0))
+            release.set()
+            healthy_cam.step(action)
+            wait_for(lambda: len(server._connections) == 1)
+        finally:
+            release.set()
+            # Even if the regression reproduces, unblock server teardown.
+            try:
+                raw.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 @pytest.mark.skipif(not _NONBLOCKING_SEND, reason="requires nonblocking socket writes")
-@pytest.mark.parametrize("scheme", ["tcp", "ws"])
-def test_a_peer_that_stops_reading_does_not_stall_the_other_clients(scheme, caplog):
+@pytest.mark.parametrize("scheme, ping", [("tcp", False), ("ws", False), ("ws", True)],
+                         ids=["tcp", "ws", "ws-pongs"])
+def test_a_peer_that_stops_reading_does_not_stall_the_other_clients(scheme, ping, caplog):
     from unienv_interface.remote.transport import connect as transport_connect
     from tests_common.remote_envs import LiveImageEnv
 
     if scheme == "ws":
         pytest.importorskip("websockets")
+    entered, release = threading.Event(), threading.Event()
+
+    class GatedCamera(LiveImageEnv):
+        def step(self, action):
+            entered.set()
+            assert release.wait(10)
+            return super().step(action)
+
     with RemoteServer(send_timeout=0.5) as server:
-        server.register("cam", LiveImageEnv(image_shape=(512, 512, 3)))
+        server.register("cam", (GatedCamera if ping else LiveImageEnv)(image_shape=(512, 512, 3)))
         address = server.listen(f"{scheme}://127.0.0.1:0")
-        with RemoteClient.connect(address, timeout=10) as client:
+        with RemoteClient.connect(address, timeout=3 if ping else 10) as client:
             env = client.env("cam")
             env.reset(seed=0)
+            if ping:
+                _stall_websocket_pong(server, address, env, entered, release)
+                return
             stalled = transport_connect(address)  # sends ~30 MB of replies' worth of requests, reads nothing
             try:
                 wait_for(lambda: len(server._connections) == 2)
@@ -293,7 +356,7 @@ def test_rpc_preserves_local_send_timeout(monkeypatch):
             assert client.closed
 
 
-@pytest.mark.parametrize("invalid", [0, -1, float("nan"), -float("inf")])
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), -float("inf"), True, False, np.bool_(True)])
 def test_send_timeout_validation(invalid):
     from unienv_interface.remote import Transport
 

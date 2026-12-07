@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 - Added `ReplayBuffer.from_written_storage` to publish already-written contiguous rows and optional episode records in the standard replay format. When the storage tracks segment boundaries, adoption uses or validates them. HDF5 small appends now skip redundant resize and slice bookkeeping without changing the file format.
-- Plain WebSocket sends now honor `send_timeout` (server default: 60 seconds without write progress, as for streams) on supported platforms. Only the stalled connection closes; local send timeouts surface as `TimeoutError`. Positive infinity disables the timeout, like `None`.
+- Plain WebSocket sends, including automatic control replies, now honor `send_timeout` (server default: 60 seconds without write progress, as for streams) on supported platforms. Only the stalled connection closes; local send timeouts surface as `TimeoutError`. Positive infinity disables the timeout, like `None`.
 - Exported `DEFAULT_MAX_FRAME_SIZE` and exposed the effective ceiling as `RemoteClient.max_frame_size`, using an optional handshake reply field without changing the protocol version.
 - Space metadata now accepts string and integer keys, including in nested maps. Space JSON, remote descriptions, replay metadata, and HDF5 attributes preserve key types; legacy string-only space JSON keeps its format.
 

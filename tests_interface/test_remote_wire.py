@@ -281,8 +281,9 @@ def test_stream_timeout_closes_the_socket_and_prevents_sending_another_frame():
         left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         right.settimeout(1)
         data = b"x" * (1024 * 1024)
-        with pytest.raises(TimeoutError, match="read nothing"):
+        with pytest.raises(TimeoutError, match="read nothing") as exc:
             transport.send([data], len(data))
+        assert type(exc.value) is TimeoutError
         with pytest.raises(ConnectionError, match="Connection closed"):
             transport.send(*wire.encode("no more frames"))
         partial = bytearray()
@@ -314,3 +315,28 @@ def test_websocket_close_is_idempotent_and_guards_subsequent_sends():
     assert connection.closes == 1
     with pytest.raises(ConnectionError, match="Connection closed"):
         transport.send(*wire.encode("no more frames"))
+
+
+@pytest.mark.parametrize("source", ["server", "stream", "websocket"])
+def test_unsupported_send_timeout_warns_once(monkeypatch, caplog, source):
+    from unienv_interface.remote import RemoteServer, transport as transports
+
+    monkeypatch.setattr(transports, "_NONBLOCKING_SEND", False)
+    monkeypatch.setattr(transports, "_warned_unsupported_send_timeout", False)
+    left, right = socket.socketpair()
+    with left, right, RemoteServer(send_timeout=None) as server:
+        stream = StreamTransport(left)
+        websocket = WebSocketTransport(type("Connection", (), {"socket": left})())
+        target = {"server": server, "stream": stream, "websocket": websocket}[source]
+        try:
+            target.send_timeout = None
+            target.send_timeout = float("inf")
+            assert not caplog.records
+            target.send_timeout = 1
+            assert len(caplog.records) == 1
+            server.send_timeout = stream.send_timeout = websocket.send_timeout = 2
+            assert [record.message for record in caplog.records] == [
+                "send_timeout is set but cannot be enforced on this platform or socket"
+            ]
+        finally:
+            stream.close()

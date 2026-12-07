@@ -166,6 +166,8 @@ never close those; it releases objects hosted with `register_factory`.
   (`None` or positive infinity: wait forever). The timeout bounds time without
   write progress, not the total duration of a send, on TCP, Unix and plain
   WebSocket sockets on platforms with `MSG_DONTWAIT`, `sendmsg` and `poll`.
+  This includes WebSocket control writes, such as automatic pong replies. An
+  unsupported socket or platform logs a warning once if a timeout is set.
   Clients can set `client.transport.send_timeout` too; if their send times out it
   raises `TimeoutError` and the connection cannot be reused. A timed-out send
   may or may not have been delivered, so don't blindly retry the call.

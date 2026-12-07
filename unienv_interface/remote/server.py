@@ -20,7 +20,8 @@ from unienv_interface.world.world import World
 from . import wire
 from .protocol import (ATTRIBUTES, ERROR, EVENT, METHODS, OK, OPTIONAL_METHODS, PRIORITIES, PROTOCOL_VERSION,
                        PUBLISHED_METHODS, RESET_METHODS, SPACES)
-from .transport import Listener, MemoryTransport, Transport, _normalize_send_timeout, listen
+from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
+                        listen)
 
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
@@ -270,6 +271,7 @@ class RemoteServer:
     @send_timeout.setter
     def send_timeout(self, value: Optional[float]) -> None:
         self._send_timeout = _normalize_send_timeout(value)
+        _check_send_timeout_supported(self._send_timeout)
 
     def __init__(self, *, max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
                  send_timeout: Optional[float] = 60.0) -> None:
