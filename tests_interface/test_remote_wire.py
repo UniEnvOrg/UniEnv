@@ -407,6 +407,7 @@ def test_small_stream_frame_reads_one_writable_body():
         assert same(decoded, value)
         assert decoded[2].flags.aligned and decoded[2].flags.writeable
         assert decoded[2].ctypes.data % decoded[2].dtype.alignment == 0
+        assert np.shares_memory(decoded[0], np.frombuffer(buffers[0], np.uint8))
         decoded[0][:] = 9
         assert same(decoded[1:], value[1:])
     finally:
@@ -428,3 +429,16 @@ def test_wire_dtype_cache_respects_jax_x64_context():
             want = np.dtype("float64" if enabled else "float32")
             assert wire.loads(packed, backend=JaxComputeBackend).dtype == want
             assert deserialize_dtype(JaxComputeBackend, "float64") == want
+
+
+
+def test_unaligned_websocket_array_copy_is_dtype_specific():
+    # WebSocketTransport splits its mutable bytearray the same way.
+    payload = [b"x", np.arange(8, dtype=np.uint8), np.arange(8, dtype=np.float64)]
+    data = bytearray(wire.dumps(payload))
+    document, buffers = wire.split(data)
+    assert not np.frombuffer(buffers[2], np.float64).flags.aligned
+    decoded = wire.restore(wire.parse(document), buffers)
+    assert same(decoded, payload)
+    assert decoded[2].flags.aligned and decoded[2].flags.writeable
+    assert np.shares_memory(decoded[1], np.frombuffer(buffers[1], np.uint8))

@@ -38,7 +38,8 @@ import re
 import struct
 import sys
 from functools import lru_cache
-from threading import Lock
+from threading import Condition
+from time import monotonic
 from typing import Callable, Any, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 import numpy as np
@@ -98,34 +99,77 @@ class FrameBuffers(list):
         self.overhead = overhead
 
 
+_decode_capacity = Condition()
+_decode_limit = 4 * DEFAULT_MAX_FRAME_SIZE
+_decode_used = 0
+
+
+def set_lossless_decode_budget(max_bytes: int) -> None:
+    """Set the process-wide cap for outstanding lossless decodes, in bytes.
+
+    A valid frame larger than the cap can run alone. Already admitted decodes
+    are unaffected. This does not count arrays retained by application code.
+    """
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("Lossless decode budget must be a positive number of bytes")
+    global _decode_limit
+    with _decode_capacity:
+        _decode_limit = max_bytes
+        _decode_capacity.notify_all()
+
+
 class DecodeBudget:
-    """Bound decoded lossless arrays owned by concurrent work on one connection."""
+    """Per-connection slice of the process-wide lossless decode budget."""
 
     def __init__(self) -> None:
-        self._lock = Lock()
         self.used = 0
+        self.closed = False
 
-    def reservation(self, frame_limit: int) -> _DecodeReservation:
-        return _DecodeReservation(self, 2 * frame_limit)
+    def reservation(self, frame_limit: int, deadline: Optional[float] = None) -> _DecodeReservation:
+        return _DecodeReservation(self, 2 * frame_limit, deadline)
+
+    def close(self) -> None:
+        with _decode_capacity:
+            self.closed = True
+            _decode_capacity.notify_all()
+
+
+class _DecodeWaitTimeout(TimeoutError):
+    pass
 
 
 class _DecodeReservation:
-    def __init__(self, budget: DecodeBudget, limit: int) -> None:
-        self.budget, self.limit = budget, limit
+    def __init__(self, budget: DecodeBudget, limit: int, deadline: Optional[float]) -> None:
+        self.budget, self.limit, self.deadline = budget, limit, deadline
         self.size = 0
 
     def reserve(self, size: int) -> None:
-        with self.budget._lock:
-            if self.budget.used + size > self.limit:
-                raise WireError(f"In-flight lossless arrays exceed the {self.limit}-byte connection limit")
-            self.budget.used += size
-            self.size += size
+        # Reserve the entire frame atomically. Incremental waits could leave
+        # several readers each holding half a frame and unable to finish.
+        assert not self.size
+        global _decode_used
+        with _decode_capacity:
+            while not self.budget.closed:
+                left = None if self.deadline is None else self.deadline - monotonic()
+                if left is not None and left <= 0:
+                    raise _DecodeWaitTimeout("Timed out waiting for lossless decode capacity")
+                if (self.budget.used + size <= self.limit
+                        and (_decode_used == 0 or _decode_used + size <= _decode_limit)):
+                    _decode_used += size
+                    self.budget.used += size
+                    self.size = size
+                    return
+                _decode_capacity.wait(left)
+            raise ConnectionError("Connection closed while waiting for lossless decode capacity")
 
     def close(self) -> None:
         if self.size:
-            with self.budget._lock:
+            global _decode_used
+            with _decode_capacity:
+                _decode_used -= self.size
                 self.budget.used -= self.size
                 self.size = 0
+                _decode_capacity.notify_all()
 
 
 class SpaceJSON:
@@ -218,7 +262,7 @@ def _copy_planar_image(array: np.ndarray) -> np.ndarray:
 
 
 class _Encoder:
-    __slots__ = ("buffers", "sizes", "copy", "lossless", "lossless_rate", "lossless_backoff", "saved", "stdlib_json")
+    __slots__ = ("buffers", "sizes", "copy", "lossless", "lossless_rate", "lossless_backoff", "saved", "lossless_bytes", "stdlib_json")
 
     def __init__(self, copy: bool, lossless: Optional[str], lossless_rate: Optional[int],
                  lossless_backoff: Optional[CompressionBackoff]) -> None:
@@ -226,7 +270,7 @@ class _Encoder:
         self.sizes: List[int] = []
         self.copy, self.lossless, self.lossless_rate = copy, lossless, lossless_rate
         self.lossless_backoff = lossless_backoff
-        self.saved = 0
+        self.saved = self.lossless_bytes = 0
         self.stdlib_json = False
 
     def attach(self, data: Any, size: int) -> int:
@@ -245,6 +289,7 @@ class _Encoder:
                 blob, options = encoded
                 size = len(blob)
                 self.saved += array.nbytes - size
+                self.lossless_bytes += size
                 return {TAG: "nd", "d": dtype.str, "s": list(array.shape), "c": self.lossless,
                         "o": options, "b": [self.attach(blob, size)]}
         if not array.flags.c_contiguous and _planar_image(array):
@@ -343,6 +388,10 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
     if sizes:
         header += struct.pack(f"<{len(sizes)}Q", *sizes)
     total = len(header) + len(document) + sum(sizes)
+    if encoder.saved:
+        from .lossless import expansion_limit
+        if encoder.saved + encoder.lossless_bytes > expansion_limit(encoder.lossless_bytes):
+            return encode(value, copy=copy, max_size=max_size)
     if max_size is not None and encoder.saved and total + encoder.saved > max_size:
         # Do not use compression to bypass the frame budget. Near the limit,
         # try the original encoding in case only the codec tags pushed it over.
@@ -491,21 +540,60 @@ class SpaceError:
         return f"SpaceError({self.message!r})"
 
 
+def _preflight_lossless(node: Any, buffers: Sequence[Any], max_size: int) -> int:
+    """Validate the entire lossless expansion before any array is allocated."""
+    from .lossless import expansion_limit
+
+    expanded = compressed = 0
+    indices = set()
+    # Stack depth follows JSON nesting; don't recurse into codec options.
+    end = object()
+    stack = [iter((node,))]
+    while stack:
+        item = next(stack[-1], end)
+        if item is end:
+            stack.pop()
+            continue
+        if type(item) is list:
+            stack.append(iter(item))
+        elif type(item) is dict:
+            if item.get(TAG) != "nd":
+                stack.append(iter(item.values()))
+                continue
+            if item.get("c") != LOSSLESS_CODEC:
+                continue
+            dtype = _dtype(item.get("d"))
+            shape = _shape(item.get("s"), dtype.itemsize)
+            refs = item.get("b")
+            if type(refs) is not list or len(refs) != 1:
+                raise WireError("Invalid codec array")
+            index = refs[0]
+            if type(index) is not int or not 0 <= index < len(buffers) or index in indices:
+                raise WireError(f"Invalid buffer reference {index!r}")
+            indices.add(index)
+            expanded += math.prod(shape) * dtype.itemsize
+            compressed += len(buffers[index])
+    if indices:
+        wire_size = getattr(buffers, "overhead", 8 + 8 * len(buffers)) + sum(map(len, buffers))
+        if wire_size + expanded - compressed > max_size:
+            raise WireError(f"Frame exceeds the {max_size}-byte limit")
+        if expanded > expansion_limit(compressed):
+            raise WireError(f"Lossless frame exceeds the {expansion_limit(compressed)}-byte expansion limit")
+    return expanded
+
+
 class _Decoder:
     __slots__ = ("buffers", "used", "backend", "device", "convert", "allow_codecs", "lenient_spaces",
-                 "lossless", "lossless_budget", "max_size", "reserve")
+                 "lossless")
 
     def __init__(self, buffers: Sequence[Any], backend: Optional[ComputeBackend], device: Optional[object],
                  allow_codecs: bool = True, lenient_spaces: bool = False, *,
-                 lossless: Optional[str] = None, max_size: int = DEFAULT_MAX_FRAME_SIZE,
-                 reserve: Optional[Callable[[int], None]] = None) -> None:
+                 lossless: Optional[str] = None) -> None:
         self.buffers = buffers
         self.used = [False] * len(buffers)
         self.set_backend(backend, device)
         self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
-        self.lossless, self.max_size, self.reserve = lossless, max_size, reserve
-        self.lossless_budget = (max_size - getattr(buffers, "overhead", 8 + 8 * len(buffers)) - sum(map(len, buffers))
-                                if lossless is not None else 0)
+        self.lossless = lossless
 
     def set_backend(self, backend: Optional[ComputeBackend], device: Optional[object]) -> None:
         self.backend, self.device = backend, device
@@ -530,6 +618,8 @@ class _Decoder:
             if math.prod(shape) * dtype.itemsize != len(data):
                 raise WireError("Array shape and dtype do not match the buffer length")
             array = np.frombuffer(data, dtype=dtype).reshape(shape)
+            if dtype.alignment > 1 and not array.flags.aligned:
+                array = array.copy()
         else:
             if codec == LOSSLESS_CODEC:
                 if codec != self.lossless:
@@ -540,16 +630,6 @@ class _Decoder:
             if type(indices) is not list or type(options) is not dict:
                 raise WireError("Invalid codec array")
             blobs = [self.take(index) for index in indices]
-            if codec == LOSSLESS_CODEC:
-                from .lossless import expansion_limit
-                expanded, compressed = math.prod(shape) * dtype.itemsize, sum(map(len, blobs))
-                self.lossless_budget -= max(0, expanded - compressed)
-                if self.lossless_budget < 0:
-                    raise WireError(f"Frame exceeds the {self.max_size}-byte limit")
-                if expanded > expansion_limit(compressed):
-                    raise WireError(f"Lossless array exceeds the {expansion_limit(compressed)}-byte expansion limit")
-                if self.reserve is not None:
-                    self.reserve(expanded)
             decoder = get_codec(codec)
             try:
                 array = decoder.decode(blobs, dtype, shape, options)
@@ -635,8 +715,11 @@ def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend]
     a space that still cannot be rebuilt decodes to a :class:`SpaceError` instead of
     failing the whole frame.
     """
-    decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces,
-                       lossless=lossless, max_size=max_size, reserve=reserve)
+    if lossless is not None and buffers:
+        size = _preflight_lossless(node, buffers, max_size)
+        if size and reserve is not None:
+            reserve(size)
+    decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces, lossless=lossless)
     value = decoder.value(node, 0)
     decoder.finish()
     return value

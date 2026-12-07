@@ -14,11 +14,11 @@ from .protocol import PROTOCOL_VERSION
 from .proxies import RemoteDataTransformation, RemoteEnv, RemotePolicy, RemoteWorld, RemoteWorldNode
 from .server import RemoteServer
 from .transport import MemoryTransport, StreamTransport, Transport, WebSocketTransport
-from .wire import DEFAULT_MAX_FRAME_SIZE, WireError
+from .wire import DEFAULT_MAX_FRAME_SIZE, WireError, set_lossless_decode_budget
 
 __all__: List[str] = [
     "RemoteServer", "RemoteClient", "RemoteEnv", "RemoteWorld", "RemoteWorldNode", "RemoteDataTransformation",
     "RemotePolicy", "Subscription",
     "SubscriptionEvent", "RemoteError", "WireError", "PROTOCOL_VERSION", "Transport", "StreamTransport",
-    "MemoryTransport", "WebSocketTransport", "DEFAULT_MAX_FRAME_SIZE",
+    "MemoryTransport", "WebSocketTransport", "DEFAULT_MAX_FRAME_SIZE", "set_lossless_decode_budget",
 ]

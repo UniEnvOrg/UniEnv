@@ -34,7 +34,7 @@ jobs:
         python -m pip install pytest
         python -m pip install tensordict h5py pyarrow
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-        pip install -e .[video,dev,gymnasium,network,calibration]
+        pip install -e ".[video,dev,gymnasium,network,calibration,fast-json,lossless]"
     - name: Test with pytest
       run: |
         pytest ${{ matrix.test_folder }}

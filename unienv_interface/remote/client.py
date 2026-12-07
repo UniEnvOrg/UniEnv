@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from itertools import count
 from queue import Empty, SimpleQueue
 from threading import Condition, Lock, RLock, Thread, current_thread
+from time import monotonic
 from typing import Any, Dict, Iterator, List, Literal, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
 from unienv_interface.backends.numpy import NumpyComputeBackend
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
 __all__ = ["RemoteClient", "Subscription", "SubscriptionEvent"]
 
 _LOST = ("Connection to the server was lost; a call in flight may or may not have run on the server")
+
+_decode_deadline: ContextVar[Optional[float]] = ContextVar("unienv_decode_deadline", default=None)
 
 
 def _unpack_spaces(descriptor: Dict[str, Any]) -> Dict[str, Any]:
@@ -92,6 +96,7 @@ class Subscription:
             self._condition.notify_all()
 
     def next(self, timeout: Optional[float] = None) -> SubscriptionEvent:
+        deadline = monotonic() + timeout if timeout is not None else None
         with self._condition:
             if not self._condition.wait_for(lambda: self.closed or self._error or self._latest, timeout):
                 raise TimeoutError(f"No new result from {self.name!r} within {timeout} s")
@@ -100,7 +105,14 @@ class Subscription:
             if self._latest is None:
                 raise self._error
             (message, buffers), self._latest = self._latest, None
-        kind, sequence, value = self.client._restore(message, buffers)
+        token = _decode_deadline.set(deadline) if deadline is not None and self.client._lossless is not None else None
+        try:
+            kind, sequence, value = self.client._restore(message, buffers)
+        except wire._DecodeWaitTimeout:
+            raise TimeoutError(f"No new result from {self.name!r} within {timeout} s") from None
+        finally:
+            if token is not None:
+                _decode_deadline.reset(token)
         return SubscriptionEvent(kind, sequence, value)
 
     def __iter__(self) -> Iterator[SubscriptionEvent]:
@@ -299,6 +311,7 @@ class RemoteClient:
                 item.lock.release()
         for subscription in subscriptions:
             subscription._fail(error)
+        self._decode_budget.close()
         if self._codec_link is not None:
             self._codec_link.close()
             self.transport._codec_link = None
@@ -319,6 +332,8 @@ class RemoteClient:
             self._shutdown(ConnectionError(_LOST))
 
     def _request_frame(self, request_id: int, target: str, method: str, args: List[Any], kwargs: Dict[str, Any]):
+        if self._lossless is None:
+            return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size)
         codec, rate = None, None
         if target or method == "batch":
             codec, rate = self._codec_link.encoding() if self._codec_link is not None else (self._lossless, None)
@@ -327,14 +342,15 @@ class RemoteClient:
                            lossless_backoff=self._codec_link.backoff if rate is not None else None)
 
     def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:
-        reservation = self._decode_budget.reservation(self.max_frame_size) if self._lossless is not None else None
+        if self._lossless is None or not buffers:
+            return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces)
+        reservation = self._decode_budget.reservation(self.max_frame_size, _decode_deadline.get())
         try:
             return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,
                                 lossless=self._lossless, max_size=self.max_frame_size,
-                                reserve=reservation.reserve if reservation is not None else None)
+                                reserve=reservation.reserve)
         finally:
-            if reservation is not None:
-                reservation.close()
+            reservation.close()
 
     @staticmethod
     def _response_timeout(target: str, method: str, timeout: Optional[float]) -> TimeoutError:
@@ -350,13 +366,22 @@ class RemoteClient:
         pending = _Pending()
         self._send_request(request_id, pending, frame)
         timeout = self.timeout if timeout == "default" else timeout
+        deadline = monotonic() + timeout if self._lossless is not None and timeout is not None else None
         if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
             with self._lock:
                 self._pending.pop(request_id, None)
             raise self._response_timeout(target, method, timeout)
         if pending.error is not None:
             raise ConnectionError(str(pending.error))
-        return self._decode_response(pending.message, pending.buffers, lenient_spaces)
+        if deadline is None:
+            return self._decode_response(pending.message, pending.buffers, lenient_spaces)
+        token = _decode_deadline.set(deadline)
+        try:
+            return self._decode_response(pending.message, pending.buffers, lenient_spaces)
+        except wire._DecodeWaitTimeout:
+            raise self._response_timeout(target, method, timeout) from None
+        finally:
+            _decode_deadline.reset(token)
 
     def _decode_response(self, message: List[Any], buffers: List[Any], lenient_spaces: bool = False) -> Any:
         if message[1] == ERROR:
@@ -420,6 +445,7 @@ class RemoteClient:
             sent = True
             for index, (target, method, *_) in enumerate(calls):
                 timeout = self.timeout
+                deadline = monotonic() + timeout if self._lossless is not None and timeout is not None else None
                 try:
                     reply = pending.replies.get(timeout=timeout)
                 except Empty:
@@ -447,7 +473,16 @@ class RemoteClient:
                     finished = True  # request was rejected before the batch started
                 elif message[1] != OK:
                     raise ConnectionError("Malformed batch reply")
-                results.append(self._decode_response(message, buffers))
+                token = _decode_deadline.set(deadline) if deadline is not None else None
+                try:
+                    results.append(self._decode_response(message, buffers))
+                except wire._DecodeWaitTimeout:
+                    error = self._response_timeout(target, method, timeout)
+                    error.batch_index = index
+                    raise error from None
+                finally:
+                    if token is not None:
+                        _decode_deadline.reset(token)
             # N successful entry frames already establish success; no additional
             # response deadline for the trailing success status.
             finished = True

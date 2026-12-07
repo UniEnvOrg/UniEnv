@@ -114,11 +114,11 @@ class CompressionBackoff:
 
 def try_encode(array: np.ndarray, rate: Optional[int] = None,
                backoff: Optional[CompressionBackoff] = None) -> Optional[Tuple[bytes, Dict[str, bool]]]:
-    if array.nbytes < MIN_BYTES or (backoff is not None and not backoff.ready()):
+    if array.nbytes < MIN_BYTES or (rate is not None and backoff is not None and not backoff.ready()):
         return None
     options = {"shuffle": True} if array.dtype.kind == "f" else {}
     (blob,) = _codec.encode(array, options)
-    if backoff is not None:
+    if rate is not None and backoff is not None:
         backoff.observe(array.nbytes, len(blob))
     saved = array.nbytes - len(blob)
     if saved < array.nbytes // 8 or array.nbytes > expansion_limit(len(blob)):
@@ -134,8 +134,8 @@ def try_encode(array: np.ndarray, rate: Optional[int] = None,
 
 # Off/on bands are narrower than the hot codec break-even: synchronous RPC
 # adds scheduling/copy overhead that the codec microbenchmark doesn't capture.
-_ENTER_RATE = 57_000_000
-_EXIT_RATE = 82_000_000
+_ENTER_RATE = 52_000_000
+_EXIT_RATE = 90_000_000
 _RATE_BUCKET = 5_000_000
 _REPORT_EVERY = 0.75
 _REPORT_TTL = 2.0

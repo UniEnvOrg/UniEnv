@@ -270,6 +270,7 @@ class _Connection:
             self.closed = True
             self._events.clear()
             self._condition.notify_all()
+        self.decode_budget.close()
         if self.codec_link is not None:
             self.codec_link.close()
             self.transport._codec_link = None
@@ -809,9 +810,11 @@ class RemoteServer:
             if (type(args) is not list or len(args) != 1 or type(args[0]) is not list or kwargs != {}
                     or not 1 <= len(args[0]) <= MAX_BATCH_CALLS):
                 raise wire.WireError(f"A batch needs a list of 1 to {MAX_BATCH_CALLS} calls and no kwargs")
-            decoder = wire._Decoder(buffers, None, None, allow_codecs=False,
-                                    lossless=connection.lossless, max_size=connection.max_frame_size,
-                                    reserve=reservation.reserve if reservation is not None else None)
+            if reservation is not None and buffers:
+                size = wire._preflight_lossless(args, buffers, connection.max_frame_size)
+                if size:
+                    reservation.reserve(size)
+            decoder = wire._Decoder(buffers, None, None, allow_codecs=False, lossless=connection.lossless)
             group, calls = None, []
             for index, entry in enumerate(args[0]):
                 if (type(entry) is not list or len(entry) not in (4, 5) or type(entry[0]) is not str
@@ -883,11 +886,14 @@ class RemoteServer:
             result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0))
             if stop_on_none and result[0] is None:
                 return None, [MISSING_ELAPSED_TIME]
-            codec, rate = connection.encoding()
-            link = connection.codec_link
-            frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size,
-                                lossless=codec, lossless_rate=rate,
-                                lossless_backoff=link.backoff if rate is not None and link is not None else None)
+            if connection.lossless is None:
+                frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size)
+            else:
+                codec, rate = connection.encoding()
+                link = connection.codec_link
+                frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size,
+                                    lossless=codec, lossless_rate=rate,
+                                    lossless_backoff=link.backoff if rate is not None and link is not None else None)
             connection.seen[group] = group.version
             return frame, None
         except BaseException as exc:  # e.g. SystemExit from the hosted object: still answer, keep the worker

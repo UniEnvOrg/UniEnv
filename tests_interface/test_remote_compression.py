@@ -302,7 +302,8 @@ def test_lossless_negotiation_requests_replies_and_events(transport, client_flag
                 assert [item.get("c") for item in encoded] == [code, code, None, None]
 
 
-def test_non_loopback_ip_offers_lossless_by_default(monkeypatch):
+@pytest.mark.parametrize("scheme", ["tcp", "ws"])
+def test_non_loopback_ip_offers_lossless_by_default(monkeypatch, scheme):
     pytest.importorskip("zstandard")
     from unienv_interface.remote import transport
     from unienv_interface.remote.protocol import LOSSLESS_CODEC
@@ -319,8 +320,10 @@ def test_non_loopback_ip_offers_lossless_by_default(monkeypatch):
     assert not transport._non_loopback(Peer("::ffff:127.0.0.1"))
     assert not transport._non_loopback(Peer("::1"))
     assert transport._non_loopback(Peer("::ffff:192.168.1.2"))
+    if scheme == "ws":
+        pytest.importorskip("websockets")
     monkeypatch.setattr(transport, "_non_loopback", lambda sock: True)
-    with RemoteServer() as server, connect(server, "tcp") as client, connect(server, "tcp", lossless=False) as raw:
+    with RemoteServer() as server, connect(server, scheme) as client, connect(server, scheme, lossless=False) as raw:
         assert client._lossless == LOSSLESS_CODEC
         assert client._codec_link is not None
         assert raw._lossless is None
@@ -390,15 +393,15 @@ def test_link_hysteresis_prediction_and_expiry(monkeypatch):
     def sample(rate):
         receive.observe(size, size / (rate * 1e6))
 
-    for rate in (50, 50, 61, 51, 51):
+    for rate in (50, 50, 53, 51, 51):
         sample(rate)
     assert reports == []
     sample(50)
     assert send.encoding() == (LOSSLESS_CODEC, 55_000_000)
-    for rate in (74, 83, 74, 83):
+    for rate in (74, 92, 74, 92):
         sample(rate)
     assert len(reports) == 1  # no flapping around the exit threshold
-    sample(83)
+    sample(92)
     assert reports[-1] == 0 and send.encoding() == (None, None)
     for _ in range(3):
         sample(25)
@@ -561,50 +564,64 @@ def test_request_bomb_is_refused_before_decompression(monkeypatch, caplog):
             assert "expansion limit" in caplog.text
 
 
-def test_connection_decoded_budget_bounds_queued_requests(monkeypatch, caplog):
+@pytest.mark.parametrize("per_connection", [False, True])
+def test_decode_budget_backpressures_queued_requests(monkeypatch, per_connection):
     pytest.importorskip("zstandard")
-    from threading import Event
-    from unienv_interface.remote import lossless
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from contextlib import ExitStack
+    from threading import Condition, Event
+    from unienv_interface.remote import lossless, set_lossless_decode_budget
 
-    limit = 700_000
-    item = np.zeros(510_000, np.uint8)
+    limit = 16 << 20
+    # Highly compressible but safely below the expansion cap.
+    rng = np.random.default_rng(11)
+    item = np.tile(rng.integers(0, 256, 128 << 10, dtype=np.uint8), 88)  # 11 MiB
     entered, unblock = Event(), Event()
+    condition, admitted = Condition(), []
 
     class Slow(EchoArrays):
         def step(self, action):
             entered.set()
-            assert unblock.wait(5)
-            return None
+            assert unblock.wait(8)
+            return len(action)
 
-    with RemoteServer(max_frame_size=limit) as server:
+    if not per_connection:
+        monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+        set_lossless_decode_budget(2 * limit)
+    with RemoteServer(max_frame_size=limit) as server, ExitStack() as stack, ThreadPoolExecutor() as pool:
         server.register("env", Slow())
-        with connect(server, "tcp", lossless="always") as client:
-            connection = server._connections[0]
-            decode = lossless._codec.decode
-            admitted = []
+        clients = [stack.enter_context(connect(server, "tcp", lossless="always", timeout=10))
+                   for _ in range(1 if per_connection else 3)]
+        decode = lossless._codec.decode
+        calls = []
 
-            def record(*args):
-                admitted.append(connection.decode_budget.used)
-                return decode(*args)
+        def record(*args):
+            with condition:
+                admitted.append(wire._decode_used)
+                condition.notify_all()
+            return decode(*args)
 
-            monkeypatch.setattr(lossless._codec, "decode", record)
-            frame = client._request_frame(20, "env", "step", [item], {})
-            try:
-                client.transport.send(*frame)
-                assert entered.wait(3)
-                # Queue a compressed batch behind a blocked single call, then
-                # send one more single. Only two fit in the 2-frame budget.
-                batch = client._request_frame(21, "", "batch", [[["env", "step", [item], {}]]], {})
-                client.transport.send(*batch)
-                client.transport.send(*frame)
-                client._reader.join(3)
-                assert client.closed and admitted == [item.nbytes, 2 * item.nbytes]
-                assert connection.decode_budget.used == 2 * item.nbytes
-                assert "In-flight lossless arrays exceed" in caplog.text
-            finally:
-                unblock.set()
-        # The worker has drained its queue when the server closes below.
-    assert connection.decode_budget.used == 0
+        monkeypatch.setattr(lossless._codec, "decode", record)
+        try:
+            for index in range(3):
+                client = clients[index % len(clients)]
+                if index == 1:
+                    calls.append(pool.submit(client._batch, [("env", "step", [item], {})]))
+                else:
+                    calls.append(pool.submit(client.env("env").step, item))
+            assert entered.wait(4)
+            with condition:
+                assert condition.wait_for(lambda: len(admitted) >= 2, 4)
+            assert not wait(calls, timeout=0.1).done
+            assert admitted == [item.nbytes, 2 * item.nbytes]
+            assert wire._decode_used == 2 * item.nbytes
+            assert not any(client.closed for client in clients)
+        finally:
+            unblock.set()
+        assert [f.result(5) for f in calls] == [item.nbytes, [item.nbytes], item.nbytes]
+        for client in clients:
+            assert client.env("env").step(item[:1]) == 1
+    assert wire._decode_used == 0
 
 
 @pytest.mark.parametrize("transport", ["tcp", "ws"])
@@ -704,3 +721,199 @@ def test_adaptive_incompressible_backoff_is_per_connection(monkeypatch):
     clock += 0.5
     lossless.try_encode(array, 20_000_000, a)
     assert attempts == [10.0, 10.0, 10.5, 11.5]
+
+
+def test_aggregate_expansion_is_rejected_before_any_decode(monkeypatch):
+    zstd = pytest.importorskip("zstandard")
+    from unienv_interface.remote import lossless
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    n = 4 << 20
+    blob = zstd.ZstdCompressor(level=-4).compress(bytes(n))
+    assert len(blob) < 256
+    arrays = [{wire.TAG: "nd", "d": "|u1", "s": [n], "c": LOSSLESS_CODEC, "b": [i]} for i in range(63)]
+    calls = []
+    monkeypatch.setattr(lossless._codec, "decode", lambda *args: calls.append(args))
+    # The unrelated raw attachment must not buy extra expansion credit.
+    raw = bytes(250_000)
+    header = {wire.TAG: "bytes", "b": len(arrays)}
+    with pytest.raises(WireError, match="Lossless frame exceeds .* expansion limit"):
+        wire.restore([None, header, arrays], [blob] * len(arrays) + [raw], lossless=LOSSLESS_CODEC)
+    assert calls == []
+    # An honest encoder falls back to a raw frame if the total exceeds the ratio.
+    array = np.zeros(n, np.uint8)
+    parts, _ = wire.encode([None, array, array], lossless=LOSSLESS_CODEC)
+    assert all("c" not in item for item in wire.parse(parts[1])[1:])
+
+
+def test_lossless_window_check_precedes_decompression(monkeypatch):
+    zstd = pytest.importorskip("zstandard")
+    from types import SimpleNamespace
+    from unienv_interface.remote import lossless
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    item = np.zeros(lossless.MIN_BYTES, np.uint8)
+    parts, _ = wire.encode(item, lossless=LOSSLESS_CODEC)
+    monkeypatch.setattr(zstd, "get_frame_parameters", lambda _: SimpleNamespace(
+        content_size=item.nbytes, window_size=item.nbytes + 1))
+    with pytest.raises(WireError, match="does not match the Zstandard frame"):
+        wire.restore(wire.parse(parts[1]), parts[2:], lossless=LOSSLESS_CODEC)
+
+
+def test_lossless_minimum_savings_and_small_frames(monkeypatch):
+    from unienv_interface.remote import lossless
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    size = lossless.MIN_BYTES
+    attempts = []
+    saved = size // 8 - 1
+
+    def encode(array, options):
+        attempts.append(array.nbytes)
+        return [bytes(size - saved)]
+
+    monkeypatch.setattr(lossless._codec, "encode", encode)
+    for rate in (None, 20_000_000):
+        parts, _ = wire.encode(np.zeros((128 << 10) - 1024, np.uint8), lossless=LOSSLESS_CODEC, lossless_rate=rate)
+        assert "c" not in wire.parse(parts[1])
+    assert attempts == []  # not even a compression attempt on small frames
+    parts, _ = wire.encode(np.zeros(size, np.uint8), lossless=LOSSLESS_CODEC)
+    assert "c" not in wire.parse(parts[1])
+    saved += 1
+    parts, _ = wire.encode(np.zeros(size, np.uint8), lossless=LOSSLESS_CODEC)
+    assert wire.parse(parts[1])["c"] == LOSSLESS_CODEC
+
+
+def test_link_sampling_floor_and_jitter_do_not_switch_modes(monkeypatch):
+    from unienv_interface.remote import lossless
+
+    clock = 10.0
+    monkeypatch.setattr(lossless, "monotonic", lambda: clock)
+    tuner = lossless.LinkTuner(None)
+    reports = []
+    monkeypatch.setattr(tuner, "_report", reports.append)
+    for _ in range(3):
+        tuner.observe(lossless.MIN_BYTES, lossless.MIN_BYTES / 20e6)
+    assert reports == [20_000_000]
+    too_small = lossless.MIN_BYTES // 2 - 1
+    for _ in range(10):
+        clock += 0.1
+        tuner.observe(too_small, too_small / 250e6)
+    assert reports == [20_000_000, 20_000_000]  # refresh, but no speed change
+    for _ in range(2):
+        tuner.observe(lossless.MIN_BYTES // 2, lossless.MIN_BYTES // 2 / 250e6)
+    assert reports[-1] == 0
+    for center, variation in [(70, .25), (75, .30)]:
+        for factor in (1 - variation, 1 + variation) * 50:
+            clock += 0.1
+            tuner.observe(lossless.MIN_BYTES, lossless.MIN_BYTES / (center * factor * 1e6))
+    assert reports == [20_000_000, 20_000_000, 0]
+
+
+def test_backoff_is_wired_per_peer_and_only_in_auto(monkeypatch):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote import lossless
+    from unienv_interface.remote.protocol import CODEC_LINK
+
+    item = np.zeros(lossless.MIN_BYTES, np.uint8)
+    with RemoteServer() as server:
+        server.register("env", EchoArrays())
+        with connect(server, "tcp", lossless="auto") as first, \
+                connect(server, "tcp", lossless="auto") as second, \
+                connect(server, "tcp", lossless="always") as always:
+            hosts = server._connections[:]
+            for link in (first._codec_link, second._codec_link, hosts[0].codec_link, hosts[1].codec_link):
+                link.receive([0, CODEC_LINK, 20_000_000], [])
+            attempts = []
+
+            def encode(array, options):
+                attempts.append(array.nbytes)
+                return [bytes(array.nbytes)]
+
+            monkeypatch.setattr(lossless._codec, "encode", encode)
+            for n, client in enumerate((first, first, second, second, always, always)):
+                client.env("env").step(item)
+                assert len(attempts) == [2, 2, 4, 4, 6, 8][n]
+
+
+def test_six_threads_fetch_lossless_replies_without_failures():
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    a = np.tile(np.random.default_rng(2).integers(0, 256, 128 << 10, dtype=np.uint8), 88)
+    start = Barrier(6)
+
+    class Images(EchoArrays):
+        def step(self, action):
+            return a
+
+    with RemoteServer(max_frame_size=16 << 20) as server:
+        server.register("env", Images())
+        with connect(server, "tcp", lossless="always", timeout=10) as client, ThreadPoolExecutor(6) as pool:
+            env = client.env("env")
+
+            def calls(_):
+                start.wait(timeout=4)
+                for _ in range(30):
+                    reply = env.step(None)
+                    assert reply.shape == a.shape and reply[-1] == a[-1]
+                return 30
+
+            assert sum(pool.map(calls, range(6))) == 180
+            assert not client.closed and client._decode_budget.used == 0
+
+
+def test_lossless_reservations_release_after_cancel_and_timeout():
+    pytest.importorskip("zstandard")
+    from threading import Event
+    from time import monotonic, sleep
+
+    entered, release = Event(), Event()
+    item = np.zeros(1 << 20, np.uint8)
+    calls = []
+
+    class Slow(EchoArrays):
+        def step(self, action):
+            calls.append(len(action))
+            if len(action) > 1:
+                entered.set()
+                assert release.wait(5)
+            return len(action)
+
+    with RemoteServer(max_frame_size=16 << 20) as server:
+        server.register("env", Slow())
+        with connect(server, "tcp", lossless="always", timeout=0.5) as client:
+            connection = server._connections[0]
+            env = client.env("env")
+            try:
+                with pytest.raises(TimeoutError) as exc:
+                    client._batch([("env", "step", [item], {}), ("env", "step", [item], {})])
+                assert exc.value.batch_index == 0 and entered.is_set()
+                assert connection.decode_budget.used == 2 * item.nbytes
+                deadline = monotonic() + 3
+                while 0 not in connection.batch_limits.values() and monotonic() < deadline:
+                    sleep(.001)
+                assert 0 in connection.batch_limits.values()
+            finally:
+                release.set()
+            assert env.step(item[:1]) == 1 and calls == [item.nbytes, 1]
+            assert connection.decode_budget.used == 0
+
+
+def test_decode_wait_uses_timeout_and_alone_can_exceed_global_budget(monkeypatch):
+    from time import monotonic
+    from unienv_interface.remote import set_lossless_decode_budget
+
+    monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    set_lossless_decode_budget(8)
+    budget = wire.DecodeBudget()
+    one, two = budget.reservation(16), budget.reservation(16, monotonic() + .025)
+    one.reserve(16)
+    try:
+        with pytest.raises(TimeoutError, match="waiting for lossless decode"):
+            two.reserve(8)
+        assert one.size == 16 and two.size == 0
+    finally:
+        one.close()
+    assert wire._decode_used == 0

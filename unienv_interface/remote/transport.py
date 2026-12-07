@@ -242,17 +242,16 @@ class StreamTransport(Transport):
             total = overhead + sum(sizes)
             if total > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
-            if count and total < _SMALL_FRAME_BYTES:
+            # One attachment already needs just one body readinto. Read it
+            # directly into aligned storage rather than stage/copy it.
+            if count > 1 and total < _SMALL_FRAME_BYTES:
                 body = bytearray(total - 8 - 8 * count)
                 self._read_into(body)
                 view = memoryview(body)
                 offset = length
                 buffers = FrameBuffers(overhead) if link is not None or self._exact_sizes else []
                 for size in sizes:
-                    part = view[offset:offset + size]
-                    # The malloc-backed body is aligned, but the JSON and
-                    # earlier attachments can leave this slice unaligned.
-                    buffers.append(np.frombuffer(part, np.uint8).copy() if size and offset % 8 else part)
+                    buffers.append(view[offset:offset + size])
                     offset += size
                 if link is not None:
                     link.observe(total, measured.elapsed)

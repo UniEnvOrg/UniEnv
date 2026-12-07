@@ -309,15 +309,15 @@ and in-process connections skip it by default.
 - `lossless="auto"` explicitly enables adaptive mode, including on loopback or
   Unix sockets. The connection starts raw. Each peer estimates the speed at
   which it receives large frames and reports sustained slow delivery to the
-  sender. Three consecutive samples at or below 57 MB/s turn compression on;
-  two at or above 82 MB/s turn it off. Samples use transmitted bytes, not the
+  sender. Three consecutive samples at or below 52 MB/s turn compression on;
+  two at or above 90 MB/s turn it off. Samples use transmitted bytes, not the
   original array size. Tiny frames cannot classify the link, but keep an
   active estimate fresh without sending full raw probes. Feedback expires
   after two seconds without updates. A sender keeps an attachment raw if its
   estimated transfer savings do not cover the codec cost, and backs off for
   incompressible data. This is a heuristic, not a guarantee on noisy links.
-- `lossless="always"` (also `True`) skips link estimation and compresses eligible
-  attachments regardless of link speed. Use it to opt in on a known slow link
+- `lossless="always"` (also `True`) always attempts compression on eligible
+  attachments, without link estimation or incompressibility backoff. Use it to opt in on a known slow link
   or when traffic is too sparse to estimate speed. `lossless=False` disables it;
   `RemoteServer(lossless=False)` declines it for every client.
 
@@ -326,10 +326,15 @@ fast mode with byte-shuffling for floats (including depth), but stay raw if the
 codec saves less than 12.5%. Negotiation is separate from the opt-in JPEG
 `compress` option. Peers without the matching hello feature or the extra use
 uncompressed frames. Decoded lossless frames must also fit the negotiated
-frame limit. Each attachment can expand to at most 256× its compressed size
-(with a 4 MiB allowance for flat images). Each connection can hold at most
-twice its frame limit in outstanding lossless decodes; peers exceeding
-that budget are disconnected rather than allocating more memory.
+frame limit. The compressed attachments in one frame can expand in total to
+at most 256× their combined wire size (with a 4 MiB allowance for flat images).
+Outstanding lossless decodes are limited to twice the negotiated frame size
+per connection and four times `DEFAULT_MAX_FRAME_SIZE` across the process.
+Use `unienv_interface.remote.set_lossless_decode_budget(max_bytes)` to tune the
+process-wide cap. A valid frame larger than that cap can decode alone.
+Concurrent calls wait for capacity instead of disconnecting; the client's
+normal call timeout still applies. Arrays already handed to application code
+are not counted.
 
 `unienv[fast-json]` optionally speeds up compatible JSON envelopes. UniEnv falls
 back to the standard library to preserve v2 bytes and strict parsing.
