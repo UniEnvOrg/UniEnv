@@ -323,7 +323,9 @@ and in-process connections skip it by default.
 
 Attachments below 256 KiB stay raw in either mode; larger ones use Zstandard
 fast mode with byte-shuffling for floats (including depth), but stay raw if the
-codec saves less than 12.5%. Negotiation is separate from the opt-in JPEG
+codec saves less than 12.5% or the resulting wire frame would be below 128 KiB.
+That floor avoids relying on frames too small for a useful link-speed sample,
+and applies to `always` too. Negotiation is separate from the opt-in JPEG
 `compress` option. Peers without the matching hello feature or the extra use
 uncompressed frames. Decoded lossless frames must also fit the negotiated
 frame limit. The compressed attachments in one frame can expand in total to
@@ -331,10 +333,19 @@ at most 256× their combined wire size (with a 4 MiB allowance for flat images).
 Outstanding lossless decodes are limited to twice the negotiated frame size
 per connection and four times `DEFAULT_MAX_FRAME_SIZE` across the process.
 Use `unienv_interface.remote.set_lossless_decode_budget(max_bytes)` to tune the
-process-wide cap. A valid frame larger than that cap can decode alone.
-Concurrent calls wait for capacity instead of disconnecting; the client's
-normal call timeout still applies. Arrays already handed to application code
-are not counted.
+process-wide cap. It must be at least the largest negotiated lossless frame
+limit in the process. Decode-ready work waits for capacity in FIFO order;
+reservations end before the hosted method runs, so the method can make its own
+remote calls. Arrays already handed to application code are not counted.
+
+While a compressed request waits for its resource group or decode capacity, the
+server keeps it compressed and continues reading control traffic. A parked
+request that misses its admission deadline fails with `TimeoutError` without
+running the hosted method. The deadline uses the client's call timeout, or 30
+seconds for an unlimited call timeout or a peer without deadline negotiation.
+The server caps each connection's parked queue at 64 requests and four times
+its negotiated frame limit in wire bytes. A full queue rejects further
+compressed requests with a remote error; it does not close the connection.
 
 `unienv[fast-json]` optionally speeds up compatible JSON envelopes. UniEnv falls
 back to the standard library to preserve v2 bytes and strict parsing.

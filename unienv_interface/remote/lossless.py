@@ -17,6 +17,7 @@ from .wire import ArrayCodec, WireError, encode, register_codec
 # payloads around 1 MiB do on 1 GbE/Wi-Fi. Try only large attachments, and
 # transmit raw if they save less than 1/8 of the original bytes.
 MIN_BYTES = 256 * 1024
+MIN_WIRE_BYTES = 128 * 1024
 # The fast strategy measured a higher break-even bandwidth than level 1
 # on the audit's RGB and float-depth data, at a modest cost in wire bytes.
 _LEVEL = -4
@@ -163,8 +164,8 @@ class LinkTuner:
         now = monotonic()
         # Tiny frames are too noisy to classify a link, but their arrival is
         # evidence the link is active. Keep the last estimate fresh rather
-        # than forcing full raw frames when a camera compresses to a few KB.
-        reliable = size >= (MIN_BYTES // 2 if self._incoming_slow else MIN_BYTES) and elapsed > 0
+        # than forcing full raw probes during a stream of small control frames.
+        reliable = size >= (MIN_WIRE_BYTES if self._incoming_slow else MIN_BYTES) and elapsed > 0
         if not reliable and not self._incoming_slow:
             return
         if self._last_sample and now - self._last_sample >= _REPORT_TTL:

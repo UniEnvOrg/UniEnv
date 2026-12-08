@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from itertools import count
+from math import isfinite
 from queue import Empty, SimpleQueue
-from threading import Condition, Lock, RLock, Thread, current_thread
+from threading import Condition, Lock, RLock, Thread, TIMEOUT_MAX, current_thread
 from time import monotonic
 from typing import Any, Dict, Iterator, List, Literal, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
@@ -13,7 +14,8 @@ from unienv_interface.backends.numpy import NumpyComputeBackend
 
 from . import wire
 from .errors import RemoteError
-from .protocol import (ADAPTIVE_CODEC, BATCH_END, BATCH_VERSION, CODEC_LINK, ELAPSED_TIME_ERROR,
+from .protocol import (ADAPTIVE_CODEC, BATCH_END, BATCH_VERSION, CODEC_LINK, DECODE_QUEUE_TIMEOUT,
+                       DECODE_QUEUE_VERSION, DEFAULT_DECODE_WAIT, ELAPSED_TIME_ERROR,
                        ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION)
 from .transport import Transport, connect
 
@@ -169,6 +171,7 @@ class RemoteClient:
         self._max_frame_size = transport.max_frame_size
         self._lossless: Optional[str] = None
         self._decode_budget = wire.DecodeBudget()
+        self._decode_queue = False
         self._codec_link: Optional[LinkTuner] = None
         offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
         if lossless is None:
@@ -182,6 +185,7 @@ class RemoteClient:
             from .lossless import available
             if available():
                 offer["codecs"] = [ADAPTIVE_CODEC if lossless == "auto" else LOSSLESS_CODEC]
+                offer["decode_queue"] = [DECODE_QUEUE_VERSION]
         self._codec_offer = offer.get("codecs")
         self.closed = False
         self._ids = count(1)
@@ -202,12 +206,14 @@ class RemoteClient:
             features = hello.get("features")
             batch = features.get("batch") if isinstance(features, dict) else None
             self._supports_batch = type(batch) is int and batch == BATCH_VERSION
+            server_limit = hello.get("max_frame_size")
+            if type(server_limit) is int and server_limit > 0:
+                self._max_frame_size = min(self._max_frame_size, server_limit)
+            if self._lossless is not None:
+                self._decode_budget.configure(self.max_frame_size)
         except BaseException:
             self.close()
             raise
-        server_limit = hello.get("max_frame_size")
-        if type(server_limit) is int and server_limit > 0:
-            self._max_frame_size = min(self._max_frame_size, server_limit)
         self.resources: Dict[str, Dict[str, Any]] = hello["resources"]
         """Descriptor of every hosted resource, by name (``kind`` is ``None`` for a factory not opened yet).
 
@@ -258,6 +264,8 @@ class RemoteClient:
         selected = features.get("codecs") if isinstance(features, dict) else None
         if selected is not None and selected == self._codec_offer:
             self._lossless = LOSSLESS_CODEC
+            version = features.get("decode_queue")
+            self._decode_queue = type(version) is int and version == DECODE_QUEUE_VERSION
             self.transport._exact_sizes = True
             if selected == [ADAPTIVE_CODEC]:
                 from .lossless import LinkTuner
@@ -331,20 +339,35 @@ class RemoteClient:
         except (ConnectionError, OSError):
             self._shutdown(ConnectionError(_LOST))
 
-    def _request_frame(self, request_id: int, target: str, method: str, args: List[Any], kwargs: Dict[str, Any]):
+    def _request_frame(self, request_id: int, target: str, method: str, args: List[Any], kwargs: Dict[str, Any],
+                       timeout: Optional[float] = None):
         if self._lossless is None:
             return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size)
         codec, rate = None, None
         if target or method == "batch":
             codec, rate = self._codec_link.encoding() if self._codec_link is not None else (self._lossless, None)
+        wait = None
+        if codec and self._decode_queue:
+            wait = (min(TIMEOUT_MAX, max(0.0, float(timeout)))
+                    if timeout is not None and isfinite(timeout) else DEFAULT_DECODE_WAIT)
         return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size,
-                           lossless=codec, lossless_rate=rate,
+                           lossless=codec, lossless_rate=rate, lossless_wait=wait,
                            lossless_backoff=self._codec_link.backoff if rate is not None else None)
+
+    @staticmethod
+    def _decode_admission_error(message: List[Any], target: str, method: str,
+                                timeout: Optional[float]) -> TimeoutError:
+        if len(message) != 3 or message[2] is not None:
+            raise ConnectionError("Malformed lossless admission response")
+        if timeout is None:
+            return TimeoutError(f"{target or 'server'}.{method}: lossless request was not admitted within "
+                                f"{DEFAULT_DECODE_WAIT:g} s (the call did not run)")
+        return RemoteClient._response_timeout(target, method, timeout)
 
     def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:
         if self._lossless is None or not buffers:
             return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces)
-        reservation = self._decode_budget.reservation(self.max_frame_size, _decode_deadline.get())
+        reservation = self._decode_budget.reservation(_decode_deadline.get())
         try:
             return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,
                                 lossless=self._lossless, max_size=self.max_frame_size,
@@ -362,10 +385,10 @@ class RemoteClient:
         if target == "" and method == "batch":
             return self._request_batch(args[0])
         request_id = next(self._ids)
-        frame = self._request_frame(request_id, target, method, args, kwargs)
+        timeout = self.timeout if timeout == "default" else timeout
+        frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
         pending = _Pending()
         self._send_request(request_id, pending, frame)
-        timeout = self.timeout if timeout == "default" else timeout
         deadline = monotonic() + timeout if self._lossless is not None and timeout is not None else None
         if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
             with self._lock:
@@ -373,6 +396,8 @@ class RemoteClient:
             raise self._response_timeout(target, method, timeout)
         if pending.error is not None:
             raise ConnectionError(str(pending.error))
+        if self._decode_queue and pending.message[1] == DECODE_QUEUE_TIMEOUT:
+            raise self._decode_admission_error(pending.message, target, method, timeout)
         if deadline is None:
             return self._decode_response(pending.message, pending.buffers, lenient_spaces)
         token = _decode_deadline.set(deadline)
@@ -429,7 +454,7 @@ class RemoteClient:
     def _request_batch(self, calls: Sequence) -> List[Any]:
         request_id = next(self._ids)
         try:
-            frame = self._request_frame(request_id, "", "batch", [calls], {})
+            frame = self._request_frame(request_id, "", "batch", [calls], {}, self.timeout)
         except (TypeError, ValueError):
             # Nothing has been sent. A request can be too large/deep when combined
             # even though the calls work individually. Never fall back after send.
@@ -469,6 +494,11 @@ class RemoteClient:
                         raise ConnectionError("Malformed batch error response")
                     finished = True
                     raise RemoteError(*fields, batch_index=failed, batch_results=results)
+                if self._decode_queue and message[1] == DECODE_QUEUE_TIMEOUT:
+                    finished = True
+                    error = self._decode_admission_error(message, target, method, timeout)
+                    error.batch_index = index
+                    raise error
                 if message[1] == ERROR:
                     finished = True  # request was rejected before the batch started
                 elif message[1] != OK:

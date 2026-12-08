@@ -6,7 +6,8 @@ import logging
 import traceback
 from itertools import count
 from queue import SimpleQueue
-from threading import Condition, Event, Lock, Thread, Timer
+from threading import Condition, Event, Lock, Thread, Timer, TIMEOUT_MAX
+from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
 from urllib.parse import quote
 
@@ -19,7 +20,8 @@ from unienv_interface.world.node import WorldNode
 from unienv_interface.world.world import World
 
 from . import wire
-from .protocol import (ADAPTIVE_CODEC, ATTRIBUTES, BATCH_END, BATCH_VERSION, CODEC_LINK, ERROR, EVENT,
+from .protocol import (ADAPTIVE_CODEC, ATTRIBUTES, BATCH_END, BATCH_VERSION, CODEC_LINK, DECODE_QUEUE_TIMEOUT,
+                       DECODE_QUEUE_VERSION, DEFAULT_DECODE_WAIT, ERROR, EVENT,
                        LOSSLESS_CODEC, MAX_BATCH_CALLS,
                        METHODS, MISSING_ELAPSED_TIME, OK, OPTIONAL_METHODS,
                        PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES)
@@ -176,6 +178,17 @@ def _error(request_id: Any, exc: BaseException) -> Tuple[List[Any], int]:
     return wire.encode([request_id, ERROR, _error_fields(exc)])
 
 
+class _ParkedDecode:
+    """A group job with a detachable, still-compressed request payload."""
+
+    def __init__(self, request_id: int, payload: Tuple, size: int, wire_size: int,
+                 reservation: wire._DecodeReservation, batch: bool, timeout_reply: bool) -> None:
+        self.request_id, self.payload = request_id, payload
+        self.size, self.wire_size = size, wire_size
+        self.reservation, self.batch = reservation, batch
+        self.timeout_reply = timeout_reply
+
+
 class _Connection:
     """Per-client state. Events go out through a lazily started writer (latest wins)."""
 
@@ -189,6 +202,12 @@ class _Connection:
         self.lossless: Optional[str] = None
         self.codec_link: Optional[LinkTuner] = None
         self.decode_budget = wire.DecodeBudget()
+        self.decode_queue = False
+        self._parked: Dict[int, _ParkedDecode] = {}
+        self._parked_bytes = 0
+        self._decode_jobs = 0
+        self._decode_condition = Condition()
+        self._decode_timer: Optional[Thread] = None
         self.batch = False
         self.batch_lock = Lock()
         self.batch_limits: Dict[int, int] = {}  # live request ID -> last entry allowed to start
@@ -201,31 +220,121 @@ class _Connection:
         self._writer: Optional[Thread] = None
 
     def restore(self, message: List[Any], buffers: List[Any], backend: Optional[ComputeBackend] = None,
-                device: Optional[Any] = None, *, reservation: Optional[wire._DecodeReservation] = None) -> Any:
+                device: Optional[Any] = None, *, lossless: Optional[str] = None) -> Any:
         # Only the negotiated lossless codec is accepted in requests, never JPEG
-        # or other codecs registered in the hosting process.
-        return wire.restore(message[3:], buffers, backend, device, allow_codecs=False,
-                            lossless=self.lossless, max_size=self.max_frame_size,
-                            reserve=reservation.reserve if reservation is not None else None)
+        # or other codecs registered in the hosting process. The reader has
+        # preflighted the entire frame before allowing this codec in a worker.
+        return wire._restore_preflighted(message[3:5], buffers, backend, device, False, False, lossless)
 
     def encoding(self) -> Tuple[Optional[str], Optional[int]]:
         link = self.codec_link
         return link.encoding() if link is not None else (self.lossless, None)
 
-    def enqueue(self, group: _Group, function: Callable, args: Tuple,
-                reservation: Optional[wire._DecodeReservation]) -> bool:
-        if reservation is None or not reservation.size:
-            group.queue.put((function, args))
-            return False
-        group.queue.put((self._run_decoded, (function, args, reservation)))
-        return True
+    def park(self, group: _Group, request_id: int, payload: Tuple, size: int, wire_size: int,
+             deadline: float, batch_count: int = 0) -> None:
+        with self._decode_condition:
+            if self.closed:
+                return
+            if request_id in self._parked:
+                raise wire.WireError("Request ID already in use")
+            # The reader stays available for control frames even under load.
+            # Bound the compressed backlog too; never drop the connection for it.
+            if self._decode_jobs < 64 and self._parked_bytes + wire_size <= 4 * self.max_frame_size:
+                if batch_count:
+                    self.start_batch(request_id, batch_count)
+                job = _ParkedDecode(request_id, payload, size, wire_size,
+                                    self.decode_budget.reservation(deadline), bool(batch_count), self.decode_queue)
+                self._parked[request_id] = job
+                self._parked_bytes += wire_size
+                self._decode_jobs += 1
+                if self._decode_timer is None:
+                    self._decode_timer = Thread(target=self._expire_decodes, name="unienv-remote-decode-deadlines",
+                                                daemon=True)
+                    self._decode_timer.start()
+                self._decode_condition.notify()
+                group.queue.put((self._decode_parked, (job,)))
+                return
+        self.send(_error(request_id, RuntimeError("Pending lossless request queue is full")))
 
-    @staticmethod
-    def _run_decoded(function: Callable, args: Tuple, reservation: wire._DecodeReservation) -> None:
+    def start_batch(self, request_id: int, count: int) -> None:
+        with self.batch_lock:
+            if request_id in self.batch_limits:
+                raise ValueError("Batch request ID already in use")
+            self.batch_limits[request_id] = count - 1
+
+    def _take_parked(self, job: _ParkedDecode) -> Optional[Tuple]:
+        # Caller holds _decode_condition. Queued tasks retain only the empty
+        # job after expiry or disconnect, never the compressed attachments.
+        if self._parked.get(job.request_id) is not job:
+            return None
+        del self._parked[job.request_id]
+        self._parked_bytes -= job.wire_size
+        payload, job.payload = job.payload, None
+        return payload
+
+    def _expire_decodes(self) -> None:
+        while True:
+            with self._decode_condition:
+                self._decode_condition.wait_for(lambda: self.closed or self._parked)
+                if self.closed:
+                    return
+                now = monotonic()
+                first = min(job.reservation.deadline for job in self._parked.values())
+                if first > now:
+                    self._decode_condition.wait(min(first - now, TIMEOUT_MAX))
+                    continue
+                expired = [job for job in self._parked.values() if job.reservation.deadline <= now]
+                for job in expired:
+                    self._take_parked(job)
+                    job.reservation.cancel()
+                    if job.batch:
+                        with self.batch_lock:
+                            self.batch_limits.pop(job.request_id, None)
+            for job in expired:
+                if self.closed:
+                    return
+                frame = (wire.encode([job.request_id, DECODE_QUEUE_TIMEOUT, None]) if job.timeout_reply else
+                         _error(job.request_id, TimeoutError("Timed out waiting for lossless decode capacity")))
+                self.send(frame)
+
+    def _decode_parked(self, job: _ParkedDecode) -> None:
+        # Take a FIFO ticket only when this group's worker is ready to decode.
+        # Neither queued group calls nor already-decoded handler arguments hold
+        # process budget. In particular, a gateway handler can make a nested RPC.
+        payload = None
+        keeps_batch = False
         try:
-            function(*args)
+            if self.closed or job.reservation.cancelled:
+                return
+            try:
+                job.reservation.reserve(job.size)
+            except (wire._DecodeWaitTimeout, ConnectionError):
+                return  # the deadline monitor or connection teardown owns the response
+            with self._decode_condition:
+                payload = self._take_parked(job)
+            if payload is None or self.closed:
+                return
+            prepare, args = payload
+            function, call_args = prepare(*args)
+            keeps_batch = job.batch and function == self.server._execute_batch
+        except wire.WireError as exc:
+            _log.warning("Closing a connection that sent a malformed frame: %s", exc)
+            self.close()
+            return
+        except Exception as exc:
+            function, call_args = self.send, (_error(job.request_id, exc),)
         finally:
-            reservation.close()
+            job.reservation.close()
+            with self._decode_condition:
+                self._decode_jobs -= 1  # includes expired placeholders until the group consumes them
+            if job.batch and payload is not None and not keeps_batch:
+                # If still parked, expiry owns this ID. Otherwise only a live
+                # _execute_batch job will clear its own cancellation state.
+                with self.batch_lock:
+                    self.batch_limits.pop(job.request_id, None)
+        # _execute_batch also owns cleanup if close races the end of decoding.
+        if not self.closed or keeps_batch:
+            function(*call_args)
 
     def send(self, frame: Tuple[List[Any], int]) -> None:
         try:
@@ -271,6 +380,13 @@ class _Connection:
             self._events.clear()
             self._condition.notify_all()
         self.decode_budget.close()
+        with self._decode_condition:
+            for job in tuple(self._parked.values()):
+                self._take_parked(job)
+                if job.batch:
+                    with self.batch_lock:
+                        self.batch_limits.pop(job.request_id, None)
+            self._decode_condition.notify_all()
         if self.codec_link is not None:
             self.codec_link.close()
             self.transport._codec_link = None
@@ -636,6 +752,7 @@ class RemoteServer:
                     connection.codec_link.receive(message, buffers)
                     continue
                 self._dispatch(connection, message, buffers)
+                del document, message, buffers
         except wire.WireError as exc:
             _log.warning("Closing a connection that sent a malformed frame: %s", exc)
         except (ConnectionError, OSError):
@@ -649,23 +766,26 @@ class RemoteServer:
                     self._connections.remove(connection)
 
     def _dispatch(self, connection: _Connection, message: Any, buffers: List[Any]) -> None:
-        reservation = (connection.decode_budget.reservation(connection.max_frame_size)
-                       if connection.lossless is not None else None)
-        queued = False
-        try:
-            queued = self._dispatch_request(connection, message, buffers, reservation)
-        finally:
-            if reservation is not None and not queued:
-                reservation.close()
-
-    def _dispatch_request(self, connection: _Connection, message: Any, buffers: List[Any],
-                          reservation: Optional[wire._DecodeReservation]) -> Optional[bool]:
-        if (type(message) is not list or len(message) != 5 or type(message[0]) is not int
+        if (type(message) is not list or len(message) not in (5, 6) or type(message[0]) is not int
                 or type(message[1]) is not str or type(message[2]) is not str):
             raise wire.WireError("Requests must be [id, target, method, args, kwargs]")
+        received = monotonic() if buffers and connection.lossless is not None else None
         request_id, target, method = message[:3]
+        batch = target == "" and method == "batch"
+        size = 0
+        if received is not None and (target or batch):
+            size = wire._preflight_lossless(message[3:5], buffers, connection.max_frame_size)
+        wait = DEFAULT_DECODE_WAIT
+        if len(message) == 6:
+            wait = message.pop()
+            if (not size or not connection.decode_queue or type(wait) not in (int, float)
+                    or not 0 <= wait <= TIMEOUT_MAX):
+                raise wire.WireError("Invalid lossless request admission timeout")
+        if size:
+            wire_size = getattr(buffers, "overhead", 8 + 8 * len(buffers)) + sum(map(len, buffers))
+            deadline = received + wait
         if target == "" and method in ("open", "release"):
-            args = connection.restore(message, buffers, reservation=reservation)[0]
+            args = connection.restore(message, buffers)[0]
             valid = type(args) is list and len(args) == 1 and type(args[0]) is str
             record = self._factories.get(args[0]) if valid else None
             if record is None:
@@ -676,17 +796,38 @@ class RemoteServer:
                 self._release_use(connection, record)
                 connection.send(wire.encode([request_id, OK, None]))
             return
-        if target == "" and method == "batch":
-            return self._dispatch_batch(connection, message, buffers, reservation)
+        if batch:
+            try:
+                group, plan = self._plan_batch(connection, message)
+                if plan is None:
+                    return
+                args = connection, request_id, plan, buffers, LOSSLESS_CODEC if size else None
+                if size:
+                    connection.park(group, request_id, (self._prepare_batch, args), size, wire_size, deadline,
+                                    batch_count=len(plan))
+                else:
+                    invoke = self._prepare_batch(*args)
+                    if invoke[0] == self._execute_batch:
+                        connection.start_batch(request_id, len(plan))
+                        group.queue.put(invoke)
+                    else:
+                        invoke[0](*invoke[1])
+            except wire.WireError:
+                raise
+            except Exception as exc:
+                connection.send(_error(request_id, exc))
+            return
         if target == "":
             try:
-                value = self._protocol_call(connection, method, *connection.restore(message, buffers, reservation=reservation))
+                value = self._protocol_call(connection, method, *connection.restore(message, buffers))
                 if method == "hello":
                     negotiated = {}
                     if connection.batch:
                         negotiated["batch"] = BATCH_VERSION
                     if connection.lossless is not None:
                         negotiated["codecs"] = [ADAPTIVE_CODEC if connection.codec_link is not None else LOSSLESS_CODEC]
+                    if connection.decode_queue:
+                        negotiated["decode_queue"] = DECODE_QUEUE_VERSION
                     if negotiated:
                         value["features"] = negotiated
                 connection.send(wire.encode([request_id, OK, value], max_size=connection.max_frame_size))
@@ -696,34 +837,41 @@ class RemoteServer:
                 connection.send(_error(request_id, exc))
             return
         resource = self._resources.get(target)
-        if resource is not None and resource.factory is not None and connection not in resource.factory.users:
-            connection.restore(message, buffers, reservation=reservation)
-            connection.send(_error(request_id, _not_open(target)))
-            return
-        if resource is None and target in self._factories:
-            connection.restore(message, buffers, reservation=reservation)
-            connection.send(_error(request_id, _not_open(target)))
-            return
-        if resource is None or method not in resource.methods:
-            exc: Exception = (KeyError(f"No resource named {target!r}") if resource is None else
-                              AttributeError(f"{resource.kind} {target!r} does not expose {method!r}"))
-            connection.restore(message, buffers, reservation=reservation)  # still validate the frame
+        exc = None
+        if ((resource is not None and resource.factory is not None and connection not in resource.factory.users)
+                or (resource is None and target in self._factories)):
+            exc = _not_open(target)
+        elif resource is None or method not in resource.methods:
+            exc = (KeyError(f"No resource named {target!r}") if resource is None else
+                   AttributeError(f"{resource.kind} {target!r} does not expose {method!r}"))
+        if exc is not None:
+            if not size:
+                connection.restore(message, buffers)  # validate without admitting an unauthorized decode
             connection.send(_error(request_id, exc))
             return
-        try:
-            args, kwargs = connection.restore(message, buffers, resource.backend, resource.device, reservation=reservation)
-        except wire.WireError:
-            raise
-        except Exception as exc:  # e.g. the hosted backend cannot represent a dtype
-            connection.send(_error(request_id, exc))
-            return
+        args = connection, resource, message, buffers, LOSSLESS_CODEC if size else None
+        if size:
+            connection.park(resource.group, request_id, (self._prepare_call, args), size, wire_size, deadline)
+        else:
+            try:
+                resource.group.queue.put(self._prepare_call(*args))
+            except wire.WireError:
+                raise
+            except Exception as exc:  # e.g. the hosted backend cannot represent a dtype
+                connection.send(_error(request_id, exc))
+
+    def _prepare_call(self, connection: _Connection, resource: _Resource, message: List[Any],
+                      buffers: List[Any], codec: Optional[str]) -> Tuple:
+        request_id, _, method = message[:3]
+        args, kwargs = connection.restore(message, buffers, resource.backend, resource.device, lossless=codec)
         if type(args) is not list or type(kwargs) is not dict:
             raise wire.WireError("Request args must be a list and kwargs a dict")
-        return connection.enqueue(resource.group, self._execute,
-                                  (connection, resource, request_id, method, args, kwargs), reservation)
+        return self._execute, (connection, resource, request_id, method, args, kwargs)
 
     def _protocol_call(self, connection: _Connection, method: str, args: Any, kwargs: Any) -> Any:
         if method == "hello":
+            if connection.lossless is not None:
+                raise ValueError("Cannot renegotiate a lossless connection")
             version = kwargs.get("version")
             if version != PROTOCOL_VERSION:
                 raise ValueError(f"Protocol version {version!r} is not supported (server: {PROTOCOL_VERSION})")
@@ -741,13 +889,18 @@ class RemoteServer:
                 connection.codec_link.close()
                 connection.codec_link = connection.transport._codec_link = None
             connection.lossless = None
+            connection.decode_queue = False
             connection.transport._exact_sizes = False
             if self.lossless and isinstance(codecs, list):
                 adaptive = ADAPTIVE_CODEC in codecs
                 if adaptive or LOSSLESS_CODEC in codecs:
                     from .lossless import available, LinkTuner
                     if available():
+                        connection.decode_budget.configure(connection.max_frame_size)
                         connection.lossless = LOSSLESS_CODEC
+                        queue_versions = features.get("decode_queue")
+                        connection.decode_queue = (isinstance(queue_versions, list) and any(
+                            type(v) is int and v == DECODE_QUEUE_VERSION for v in queue_versions))
                         connection.transport._exact_sizes = True
                         if adaptive:
                             connection.codec_link = connection.transport._codec_link = LinkTuner(connection.transport)
@@ -800,63 +953,60 @@ class RemoteServer:
 
     # ------------------------------------------------------------------ worker side
 
-    def _dispatch_batch(self, connection: _Connection, message: List[Any], buffers: List[Any],
-                        reservation: Optional[wire._DecodeReservation]) -> Optional[bool]:
-        """Preflight one group's entire batch before queueing any of it."""
+    def _plan_batch(self, connection: _Connection, message: List[Any]) -> Tuple[Any, Optional[List]]:
+        """Validate routing before queueing a raw or compressed batch."""
         request_id, args, kwargs = message[0], message[3], message[4]
-        try:
-            if not connection.batch:
-                raise ValueError("The batch feature was not negotiated")
-            if (type(args) is not list or len(args) != 1 or type(args[0]) is not list or kwargs != {}
-                    or not 1 <= len(args[0]) <= MAX_BATCH_CALLS):
-                raise wire.WireError(f"A batch needs a list of 1 to {MAX_BATCH_CALLS} calls and no kwargs")
-            if reservation is not None and buffers:
-                size = wire._preflight_lossless(args, buffers, connection.max_frame_size)
-                if size:
-                    reservation.reserve(size)
-            decoder = wire._Decoder(buffers, None, None, allow_codecs=False, lossless=connection.lossless)
-            group, calls = None, []
-            for index, entry in enumerate(args[0]):
-                if (type(entry) is not list or len(entry) not in (4, 5) or type(entry[0]) is not str
-                        or type(entry[1]) is not str or (len(entry) == 5 and entry[4] is not True)):
-                    raise wire.WireError("Batch entries must be [target, method, args, kwargs, optional tick flag]")
-                target, method, raw_args, raw_kwargs = entry[:4]
-                stop_on_none = len(entry) == 5
-                try:
-                    resource = self._resources.get(target)
-                    if resource is None:
-                        if target in self._factories:
-                            raise _not_open(target)
-                        raise KeyError(f"No resource named {target!r}")
-                    self._check_batch_access(connection, resource)
-                    if method not in resource.methods:
-                        raise AttributeError(f"{resource.kind} {target!r} does not expose {method!r}")
-                    if stop_on_none and (resource.kind != "world" or method != "step"):
-                        raise ValueError("Only a World.step call can require elapsed time")
-                    if group is not None and resource.group is not group:
-                        raise ValueError("Batch calls must share one resource group")
-                    group = resource.group
-                    decoder.set_backend(resource.backend, resource.device)
-                    entry_args, entry_kwargs = decoder.value(raw_args, 4), decoder.value(raw_kwargs, 4)
-                    if (type(entry_args) is not list or type(entry_kwargs) is not dict
-                            or not all(type(k) is str for k in entry_kwargs)):
-                        raise wire.WireError("Batch call args must be a list and kwargs a string-keyed dict")
-                    calls.append((resource, method, entry_args, entry_kwargs, stop_on_none))
-                except wire.WireError:
-                    raise
-                except Exception as exc:
-                    self._end_batch(connection, request_id, [index, *_error_fields(exc)])
-                    return
-            decoder.finish()
-            with connection.batch_lock:
-                if request_id in connection.batch_limits:
-                    raise ValueError("Batch request ID already in use")
-                connection.batch_limits[request_id] = len(calls) - 1
-            return connection.enqueue(group, self._execute_batch, (connection, request_id, calls), reservation)
-        except wire.WireError:
-            raise
-        except Exception as exc:
-            connection.send(_error(request_id, exc))
+        if not connection.batch:
+            raise ValueError("The batch feature was not negotiated")
+        if (type(args) is not list or len(args) != 1 or type(args[0]) is not list or kwargs != {}
+                or not 1 <= len(args[0]) <= MAX_BATCH_CALLS):
+            raise wire.WireError(f"A batch needs a list of 1 to {MAX_BATCH_CALLS} calls and no kwargs")
+        group, plan = None, []
+        for index, entry in enumerate(args[0]):
+            if (type(entry) is not list or len(entry) not in (4, 5) or type(entry[0]) is not str
+                    or type(entry[1]) is not str or (len(entry) == 5 and entry[4] is not True)):
+                raise wire.WireError("Batch entries must be [target, method, args, kwargs, optional tick flag]")
+            target, method, raw_args, raw_kwargs = entry[:4]
+            stop_on_none = len(entry) == 5
+            try:
+                resource = self._resources.get(target)
+                if resource is None:
+                    if target in self._factories:
+                        raise _not_open(target)
+                    raise KeyError(f"No resource named {target!r}")
+                self._check_batch_access(connection, resource)
+                if method not in resource.methods:
+                    raise AttributeError(f"{resource.kind} {target!r} does not expose {method!r}")
+                if stop_on_none and (resource.kind != "world" or method != "step"):
+                    raise ValueError("Only a World.step call can require elapsed time")
+                if group is not None and resource.group is not group:
+                    raise ValueError("Batch calls must share one resource group")
+                group = resource.group
+                plan.append((resource, method, raw_args, raw_kwargs, stop_on_none))
+            except Exception as exc:
+                self._end_batch(connection, request_id, [index, *_error_fields(exc)])
+                return None, None
+        return group, plan
+
+    def _prepare_batch(self, connection: _Connection, request_id: int, plan: List,
+                       buffers: List[Any], codec: Optional[str]) -> Tuple:
+        # Validate the entire batch before running any entry.
+        decoder = wire._Decoder(buffers, None, None, allow_codecs=False, lossless=codec)
+        calls = []
+        for index, (resource, method, raw_args, raw_kwargs, stop_on_none) in enumerate(plan):
+            try:
+                decoder.set_backend(resource.backend, resource.device)
+                args, kwargs = decoder.value(raw_args, 4), decoder.value(raw_kwargs, 4)
+                if (type(args) is not list or type(kwargs) is not dict or not all(type(k) is str for k in kwargs)):
+                    raise wire.WireError("Batch call args must be a list and kwargs a string-keyed dict")
+                calls.append((resource, method, args, kwargs, stop_on_none))
+            except wire.WireError:
+                raise
+            except Exception as exc:
+                self._end_batch(connection, request_id, [index, *_error_fields(exc)])
+                return None
+        decoder.finish()
+        return self._execute_batch, (connection, request_id, calls)
 
     @staticmethod
     def _check_batch_access(connection: _Connection, resource: _Resource) -> None:

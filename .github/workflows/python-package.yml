@@ -39,6 +39,22 @@ jobs:
       run: |
         pytest ${{ matrix.test_folder }}
 
+  bare-serialization:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v3
+      with:
+        python-version: "3.12"
+    - name: Install UniEnv without extras
+      run: |
+        python -m pip install -e . pytest pytest-timeout 'websockets>=15,<16'
+        python -c "from importlib.util import find_spec; assert all(find_spec(name) is None for name in ('orjson', 'zstandard'))"
+    - name: Test the serialization fallbacks
+      run: |
+        pytest tests_interface/test_remote_wire.py tests_interface/test_remote_compression.py
+
   coverage:
     runs-on: ubuntu-latest
     steps:

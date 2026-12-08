@@ -250,6 +250,12 @@ class EchoArrays(CameraEnv):
         return action, 0.0, False, False, {}
 
 
+def _compressible(repeats=4, seed=11):
+    # Around 132 KiB on the wire: above the frame floor, but well below raw.
+    tile = np.random.default_rng(seed).integers(0, 256, 132 << 10, dtype=np.uint8)
+    return np.tile(tile, repeats)
+
+
 @pytest.mark.parametrize("transport", ["tcp", "ws", "unix"])
 @pytest.mark.parametrize("client_flag, server_flag, negotiated", [
     (None, True, False), (True, True, True), ("always", True, True), (True, False, False), (False, True, False),
@@ -263,7 +269,7 @@ def test_lossless_negotiation_requests_replies_and_events(transport, client_flag
     rng = np.random.default_rng(11)
     # Test bit-exact NaN payloads, endianness and negative strides, not just ==.
     floats = np.tile(np.array([0, 0x80000000, 0x7fc09911, 0x3F800000], dtype=">u4"), 32768).view(">f4")[::-1]
-    action = [np.zeros((512, 512), np.uint8), floats,
+    action = [_compressible().reshape(528, 1024), floats,
               rng.integers(0, 256, 1 << 18, dtype=np.uint8), np.zeros(8192, np.uint8)]
     with RemoteServer(lossless=server_flag) as server:
         server.register("camera", EchoArrays())
@@ -272,7 +278,9 @@ def test_lossless_negotiation_requests_replies_and_events(transport, client_flag
                 client.subscribe("camera") as viewer, raw.subscribe("camera") as raw_viewer:
             assert (client._lossless == LOSSLESS_CODEC) is negotiated
             assert raw._lossless is None
-            payload = wire.parse(client._request_frame(1, "camera", "step", [action], {})[0][1])[3][0]
+            request = wire.parse(client._request_frame(1, "camera", "step", [action], {}, 1.5)[0][1])
+            assert request[5:] == ([1.5] if negotiated else [])
+            payload = request[3][0]
             code = LOSSLESS_CODEC if negotiated else None
             assert [item.get("c") for item in payload] == [code, code, None, None]
             assert payload[1].get("o") == ({"shuffle": True} if negotiated else None)
@@ -355,7 +363,7 @@ def test_lossless_decode_limits_and_size_validation():
     pytest.importorskip("zstandard")
     from unienv_interface.remote.protocol import LOSSLESS_CODEC
 
-    array = np.zeros(1 << 18, np.uint8)
+    array = _compressible()
     parts, size = wire.encode([array, array], lossless=LOSSLESS_CODEC)
     node = wire.parse(parts[1])
     assert size < array.nbytes
@@ -443,7 +451,7 @@ def test_adaptive_feedback_controls_only_the_receivers_direction(transport, monk
             sleep(0.001)
         assert condition()
 
-    data = np.zeros(512 * 1024, np.uint8)
+    data = _compressible()
     with RemoteServer() as server:
         server.register("camera", EchoArrays())
         with connect(server, transport, lossless="auto") as client:
@@ -481,8 +489,7 @@ def test_adaptive_feedback_controls_only_the_receivers_direction(transport, monk
             assert peer.encoding() == (None, None)
             np.testing.assert_array_equal(env.step(data)[0], data)
             assert results[-1] == LOSSLESS_CODEC
-            # Supply two reliable fast samples (the zero-filled compressed
-            # reply is now too small); the sender must go back to raw.
+            # Supply two reliable fast samples; the sender must go back to raw.
             speed = 250e6
             for _ in range(2):
                 peer.observe(MIN_BYTES, 0)
@@ -538,6 +545,24 @@ def test_adaptive_hello_does_not_enable_pre_adaptive_peers():
         thread.join(3)
 
 
+def test_lossless_requests_interoperate_without_deadline_feature(monkeypatch):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote import client as client_module
+    from unienv_interface.remote.protocol import LOSSLESS_CODEC
+
+    # An older client still offers the same codec, but not the deadline version.
+    monkeypatch.setattr(client_module, "DECODE_QUEUE_VERSION", 0)
+    with RemoteServer() as server:
+        server.register("env", EchoArrays())
+        with connect(server, "tcp", lossless="always", timeout=2) as client:
+            item = _compressible()
+            assert client._lossless == LOSSLESS_CODEC and not client._decode_queue
+            frame, _ = client._request_frame(2, "env", "step", [item], {}, .1)
+            request = wire.parse(frame[1])
+            assert len(request) == 5 and request[3][0]["c"] == LOSSLESS_CODEC
+            np.testing.assert_array_equal(client.env("env").step(item)[0], item)
+
+
 def test_request_bomb_is_refused_before_decompression(monkeypatch, caplog):
     zstd = pytest.importorskip("zstandard")
     from unienv_interface.remote import lossless
@@ -564,68 +589,47 @@ def test_request_bomb_is_refused_before_decompression(monkeypatch, caplog):
             assert "expansion limit" in caplog.text
 
 
-@pytest.mark.parametrize("per_connection", [False, True])
-def test_decode_budget_backpressures_queued_requests(monkeypatch, per_connection):
+def test_process_decode_budget_backpressures_three_connections(monkeypatch):
     pytest.importorskip("zstandard")
-    from concurrent.futures import ThreadPoolExecutor, wait
+    from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
-    from threading import Condition, Event
+    from threading import Event
     from unienv_interface.remote import lossless, set_lossless_decode_budget
 
     limit = 16 << 20
-    # Highly compressible but safely below the expansion cap.
-    rng = np.random.default_rng(11)
-    item = np.tile(rng.integers(0, 256, 128 << 10, dtype=np.uint8), 88)  # 11 MiB
+    item = _compressible(85)  # approximately 11 MiB
     entered, unblock = Event(), Event()
-    condition, admitted = Condition(), []
-
-    class Slow(EchoArrays):
-        def step(self, action):
-            entered.set()
-            assert unblock.wait(8)
-            return len(action)
-
-    if not per_connection:
-        monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
-        set_lossless_decode_budget(2 * limit)
-    with RemoteServer(max_frame_size=limit) as server, ExitStack() as stack, ThreadPoolExecutor() as pool:
-        server.register("env", Slow())
-        clients = [stack.enter_context(connect(server, "tcp", lossless="always", timeout=10))
-                   for _ in range(1 if per_connection else 3)]
+    monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    set_lossless_decode_budget(limit)
+    with RemoteServer(max_frame_size=limit) as server, ExitStack() as stack, ThreadPoolExecutor(3) as pool:
+        for i in range(3):
+            server.register(f"env{i}", EchoArrays())
+        clients = [stack.enter_context(connect(server, "tcp", lossless="always", timeout=10)) for _ in range(3)]
         decode = lossless._codec.decode
-        calls = []
+        admitted = []
 
         def record(*args):
-            with condition:
-                admitted.append(wire._decode_used)
-                condition.notify_all()
+            admitted.append(wire._decode_used)
+            entered.set()
+            assert unblock.wait(5)
             return decode(*args)
 
         monkeypatch.setattr(lossless._codec, "decode", record)
         try:
-            for index in range(3):
-                client = clients[index % len(clients)]
-                if index == 1:
-                    calls.append(pool.submit(client._batch, [("env", "step", [item], {})]))
-                else:
-                    calls.append(pool.submit(client.env("env").step, item))
-            assert entered.wait(4)
-            with condition:
-                assert condition.wait_for(lambda: len(admitted) >= 2, 4)
-            assert not wait(calls, timeout=0.1).done
-            assert admitted == [item.nbytes, 2 * item.nbytes]
-            assert wire._decode_used == 2 * item.nbytes
+            futures = [pool.submit(client.env(f"env{i}").step, item) for i, client in enumerate(clients)]
+            assert entered.wait(3)
+            _wait_until(lambda: len(wire._decode_tickets) >= 2)
+            assert admitted == [item.nbytes] and wire._decode_used == item.nbytes
             assert not any(client.closed for client in clients)
         finally:
             unblock.set()
-        assert [f.result(5) for f in calls] == [item.nbytes, [item.nbytes], item.nbytes]
-        for client in clients:
-            assert client.env("env").step(item[:1]) == 1
-    assert wire._decode_used == 0
+        for future in futures:
+            np.testing.assert_array_equal(future.result(5)[0], item)
+    assert wire._decode_used == 0 and not wire._decode_tickets
 
 
 @pytest.mark.parametrize("transport", ["tcp", "ws"])
-def test_slow_flat_images_refresh_from_small_wire_frames(transport, monkeypatch):
+def test_slow_link_refreshes_without_raw_probes(transport, monkeypatch):
     pytest.importorskip("zstandard")
     if transport == "ws":
         pytest.importorskip("websockets")
@@ -635,7 +639,7 @@ def test_slow_flat_images_refresh_from_small_wire_frames(transport, monkeypatch)
 
     clock = 10.0
     monkeypatch.setattr(lossless, "monotonic", lambda: clock)
-    data = np.zeros((480, 640, 3), np.uint8)
+    data = _compressible(7)
     with RemoteServer() as server:
         server.register("env", EchoArrays())
         with connect(server, transport, lossless="auto") as client:
@@ -662,13 +666,13 @@ def test_slow_flat_images_refresh_from_small_wire_frames(transport, monkeypatch)
             wait_for_report()
             sizes.clear()
             # Refresh right at 0.75 seconds, then keep walking across multiple
-            # old TTLs. Tiny attachments are measured by their wire size.
+            # old TTLs. Compressed frames are measured by their real wire size.
             for _ in range(8):
                 clock += 0.75
                 result = env.step(data)[0]
                 assert result.tobytes() == data.tobytes()
                 wait_for_report()
-            assert len(sizes) == 8 and max(sizes) < 8192
+            assert len(sizes) == 8 and lossless.MIN_WIRE_BYTES <= min(sizes) <= max(sizes) < 144 << 10
 
 
 def test_adaptive_rate_reaches_requests_replies_and_events(monkeypatch):
@@ -738,7 +742,8 @@ def test_aggregate_expansion_is_rejected_before_any_decode(monkeypatch):
     raw = bytes(250_000)
     header = {wire.TAG: "bytes", "b": len(arrays)}
     with pytest.raises(WireError, match="Lossless frame exceeds .* expansion limit"):
-        wire.restore([None, header, arrays], [blob] * len(arrays) + [raw], lossless=LOSSLESS_CODEC)
+        wire.restore({"obs": {"frames": arrays, "raw": header}}, [blob] * len(arrays) + [raw],
+                     lossless=LOSSLESS_CODEC)
     assert calls == []
     # An honest encoder falls back to a raw frame if the total exceeds the ratio.
     array = np.zeros(n, np.uint8)
@@ -752,7 +757,7 @@ def test_lossless_window_check_precedes_decompression(monkeypatch):
     from unienv_interface.remote import lossless
     from unienv_interface.remote.protocol import LOSSLESS_CODEC
 
-    item = np.zeros(lossless.MIN_BYTES, np.uint8)
+    item = _compressible()
     parts, _ = wire.encode(item, lossless=LOSSLESS_CODEC)
     monkeypatch.setattr(zstd, "get_frame_parameters", lambda _: SimpleNamespace(
         content_size=item.nbytes, window_size=item.nbytes + 1))
@@ -782,6 +787,10 @@ def test_lossless_minimum_savings_and_small_frames(monkeypatch):
     saved += 1
     parts, _ = wire.encode(np.zeros(size, np.uint8), lossless=LOSSLESS_CODEC)
     assert wire.parse(parts[1])["c"] == LOSSLESS_CODEC
+    saved = size - (lossless.MIN_WIRE_BYTES - 1024)
+    for rate in (None, 20_000_000):
+        parts, _ = wire.encode(np.zeros(size, np.uint8), lossless=LOSSLESS_CODEC, lossless_rate=rate)
+        assert "c" not in wire.parse(parts[1])  # compressed candidate was under 128 KiB
 
 
 def test_link_sampling_floor_and_jitter_do_not_switch_modes(monkeypatch):
@@ -841,7 +850,7 @@ def test_six_threads_fetch_lossless_replies_without_failures():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
-    a = np.tile(np.random.default_rng(2).integers(0, 256, 128 << 10, dtype=np.uint8), 88)
+    a = _compressible(85, seed=2)
     start = Barrier(6)
 
     class Images(EchoArrays):
@@ -870,7 +879,7 @@ def test_lossless_reservations_release_after_cancel_and_timeout():
     from time import monotonic, sleep
 
     entered, release = Event(), Event()
-    item = np.zeros(1 << 20, np.uint8)
+    item = _compressible(8)
     calls = []
 
     class Slow(EchoArrays):
@@ -890,7 +899,7 @@ def test_lossless_reservations_release_after_cancel_and_timeout():
                 with pytest.raises(TimeoutError) as exc:
                     client._batch([("env", "step", [item], {}), ("env", "step", [item], {})])
                 assert exc.value.batch_index == 0 and entered.is_set()
-                assert connection.decode_budget.used == 2 * item.nbytes
+                assert connection.decode_budget.used == 0
                 deadline = monotonic() + 3
                 while 0 not in connection.batch_limits.values() and monotonic() < deadline:
                     sleep(.001)
@@ -901,19 +910,299 @@ def test_lossless_reservations_release_after_cancel_and_timeout():
             assert connection.decode_budget.used == 0
 
 
-def test_decode_wait_uses_timeout_and_alone_can_exceed_global_budget(monkeypatch):
-    from time import monotonic
+def _wait_until(predicate, timeout=3):
+    from time import monotonic, sleep
+
+    deadline = monotonic() + timeout
+    while not predicate() and monotonic() < deadline:
+        sleep(.001)
+    assert predicate()
+
+
+def test_decode_budget_configuration_and_fifo(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
     from unienv_interface.remote import set_lossless_decode_budget
 
     monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    with pytest.raises(ValueError, match="positive"):
+        set_lossless_decode_budget(0)
     set_lossless_decode_budget(8)
-    budget = wire.DecodeBudget()
-    one, two = budget.reservation(16), budget.reservation(16, monotonic() + .025)
-    one.reserve(16)
-    try:
-        with pytest.raises(TimeoutError, match="waiting for lossless decode"):
-            two.reserve(8)
-        assert one.size == 16 and two.size == 0
-    finally:
-        one.close()
+    peer = wire.DecodeBudget()
+    with pytest.raises(ValueError, match="cannot cover"):
+        peer.configure(9)
+    peer.configure(8)
+    with pytest.raises(ValueError, match="every negotiated"):
+        set_lossless_decode_budget(7)
+    hold, big, small = (peer.reservation() for _ in range(3))
+    hold.reserve(1)
+    release = Event()
+
+    def acquire(reservation, size):
+        try:
+            reservation.reserve(size)
+            assert release.wait(3)
+        finally:
+            reservation.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            a = pool.submit(acquire, big, 8)
+            _wait_until(lambda: list(wire._decode_tickets) == [big])
+            b = pool.submit(acquire, small, 1)
+            _wait_until(lambda: list(wire._decode_tickets) == [big, small])
+            assert not (big.size or small.size)
+            hold.close()
+            _wait_until(lambda: big.size == 8)
+            assert not small.size
+            set_lossless_decode_budget(9)  # must wake the next FIFO ticket
+            _wait_until(lambda: small.size == 1)
+        finally:
+            release.set()
+            hold.close()
+        a.result(3)
+        b.result(3)
+        peer.close()
+    assert wire._decode_used == 0 and not wire._decode_tickets
+
+
+def test_parked_requests_do_not_block_batch_cancel_or_control():
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    item = _compressible(111)  # ~14 MiB per individual request at a 16 MiB limit
+    batch_item = _compressible(14)
+    entered, release = Event(), Event()
+    calls = []
+
+    class Gate(EchoArrays):
+        def step(self, action):
+            calls.append(action.nbytes)
+            entered.set()
+            assert release.wait(5)
+            return action.nbytes
+
+    class Control(EchoArrays):
+        def step(self, action):
+            release.set()
+            return action
+
+    with RemoteServer(max_frame_size=16 << 20) as server:
+        server.register("gate", Gate())
+        server.register("ctl", Control())
+        with connect(server, "tcp", lossless="always", timeout=1) as client, ThreadPoolExecutor(3) as pool:
+            host = server._connections[0]
+            batch = pool.submit(client._batch, [("gate", "step", [batch_item], {})] * 5)
+            try:
+                assert entered.wait(2)
+                parked = [pool.submit(client._request, "gate", "step", [item], {}, 4) for _ in range(2)]
+                _wait_until(lambda: len(host._parked) == 2)
+                with pytest.raises(TimeoutError) as exc:
+                    batch.result(2)
+                assert exc.value.batch_index == 0
+                _wait_until(lambda: list(host.batch_limits.values()) == [0])
+                assert client._request("ctl", "step", ["released"], {}, .25) == "released"
+                assert [job.result(2) for job in parked] == [item.nbytes] * 2
+            finally:
+                release.set()
+            assert calls == [batch_item.nbytes, item.nbytes, item.nbytes]
+            assert not host._parked and not host.batch_limits and host.decode_budget.used == 0
+
+
+def test_parked_deadline_uses_call_override_and_expires_queued_batch():
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unienv_interface.remote.protocol import DECODE_QUEUE_TIMEOUT
+
+    item = _compressible()
+    entered, release, expired = Event(), Event(), Event()
+    hosted = []
+
+    class Gate(EchoArrays):
+        def step(self, action):
+            hosted.append(action)
+            entered.set()
+            assert release.wait(5)
+            return True
+
+    with RemoteServer(max_frame_size=4 << 20) as server:
+        server.register("gate", Gate())
+        with connect(server, "tcp", lossless="always", timeout=.35) as client, ThreadPoolExecutor(2) as pool:
+            host = server._connections[0]
+            holder = pool.submit(client._request, "gate", "step", [None], {}, 4)
+            send = host.send
+
+            def record(frame):
+                if wire.parse(frame[0][1])[1] == DECODE_QUEUE_TIMEOUT:
+                    expired.set()
+                send(frame)
+
+            host.send = record
+            try:
+                assert entered.wait(2)
+                with pytest.raises(TimeoutError, match="within 0.03 s"):
+                    client._request("gate", "step", [item], {}, .03)
+                assert expired.wait(.22) and not host._parked
+                expired.clear()
+                with pytest.raises(TimeoutError) as exc:
+                    client._batch([("gate", "step", [item], {})] * 2)
+                assert exc.value.batch_index == 0
+                assert expired.wait(.5) and not host._parked and not host.batch_limits
+                assert not client.closed
+            finally:
+                release.set()
+            assert holder.result(2) and client.env("gate").step("still open")
+            assert hosted == [None, "still open"]
+
+
+def test_gateway_decodes_nested_reply_with_tight_process_budget(monkeypatch):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote import set_lossless_decode_budget
+
+    limit = 4 << 20
+    item = _compressible(27)  # one fits; two do not
+    monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    set_lossless_decode_budget(limit)
+
+    class Gateway(EchoArrays):
+        def step(self, action):
+            assert wire._decode_used == 0
+            return source.env("source").step(None)[0] + action
+
+    class Source(EchoArrays):
+        def step(self, action):
+            return item, 0.0, False, False, {}
+
+    with RemoteServer(max_frame_size=limit) as upstream, RemoteServer(max_frame_size=limit) as server:
+        upstream.register("source", Source())
+        with connect(upstream, "tcp", lossless="always", timeout=2) as source:
+            server.register("gateway", Gateway())
+            with connect(server, "tcp", lossless="always", timeout=3) as client:
+                np.testing.assert_array_equal(client.env("gateway").step(item), item + item)
     assert wire._decode_used == 0
+
+
+@pytest.mark.parametrize("server_closes", [False, True], ids=["disconnect", "server-close"])
+def test_parked_decode_waiters_wake_on_disconnect_and_close(monkeypatch, server_closes):
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from unienv_interface.remote import set_lossless_decode_budget
+
+    limit = 2 << 20
+    monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    set_lossless_decode_budget(limit)
+    blocker = wire.DecodeBudget()
+    blocker.configure(limit)
+    hold = blocker.reservation()
+    hold.reserve(limit)
+    item = _compressible()
+    hosted = []
+
+    class Recorder(EchoArrays):
+        def step(self, action):
+            hosted.append(action)
+
+    with RemoteServer(max_frame_size=limit) as server:
+        for i in range(3):
+            server.register(f"env{i}", Recorder())
+        with connect(server, "tcp", lossless="always", timeout=None) as client, ThreadPoolExecutor(4) as pool:
+            host = server._connections[0]
+            waiting = [pool.submit(client.env(f"env{i}").step, item) for i in range(3)]
+            try:
+                _wait_until(lambda: len(wire._decode_tickets) == 3)
+                (pool.submit(server.close) if server_closes else pool.submit(client.close)).result(2)
+                _wait_until(lambda: not wire._decode_tickets and not host._parked)
+                host._decode_timer.join(1)
+                assert not host._decode_timer.is_alive() and host._parked_bytes == 0
+                assert not hosted and wire._decode_used == limit
+                for future in waiting:
+                    with pytest.raises(ConnectionError):
+                        future.result(1)
+            finally:
+                hold.close()
+                blocker.close()
+    assert wire._decode_used == 0
+
+
+@pytest.mark.parametrize("operation", ["call", "batch", "subscription", "client-close"])
+def test_client_decode_wait_honours_deadline_and_close(monkeypatch, operation):
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from unienv_interface.remote import set_lossless_decode_budget
+
+    limit = 2 << 20
+    monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    set_lossless_decode_budget(limit)
+    blocker = wire.DecodeBudget()
+    blocker.configure(limit)
+    hold = blocker.reservation()
+    hold.reserve(limit)
+    item = _compressible()
+
+    class Camera(EchoArrays):
+        def step(self, action):
+            return item, 0, False, False, {}
+
+    with RemoteServer(max_frame_size=limit) as server:
+        server.register("env", Camera())
+        with connect(server, "tcp", lossless="always", timeout=.25) as client, ThreadPoolExecutor(1) as pool:
+            event = client.subscribe("env") if operation == "subscription" else None
+            try:
+                if operation == "subscription":
+                    server.publish("env", "step", item)
+                    _wait_until(lambda: event._latest is not None)
+                    work = pool.submit(event.next, .25)
+                elif operation == "batch":
+                    work = pool.submit(client._batch, [("env", "step", [None], {})])
+                else:
+                    wait = None if operation == "client-close" else .25
+                    work = pool.submit(client._request, "env", "step", [None], {}, wait)
+                _wait_until(lambda: len(wire._decode_tickets) == 1)
+                if operation == "client-close":
+                    client.close()
+                    with pytest.raises(ConnectionError):
+                        work.result(1)
+                else:
+                    expected = "No new result" if event is not None else "env.step did not answer"
+                    with pytest.raises(TimeoutError, match=expected) as exc:
+                        work.result(1)
+                    if operation == "batch":
+                        assert exc.value.batch_index == 0
+                    assert not client.closed
+                assert not wire._decode_tickets and client._decode_budget.used == 0
+            finally:
+                hold.close()
+                blocker.close()
+                if event is not None:
+                    event.close()
+            if not client.closed:
+                np.testing.assert_array_equal(client.env("env").step(None)[0], item)
+    assert wire._decode_used == 0
+
+
+def test_unlimited_client_receives_typed_server_admission_timeout(monkeypatch):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote import client as client_module, set_lossless_decode_budget
+
+    limit = 2 << 20
+    monkeypatch.setattr(wire, "_decode_limit", wire._decode_limit)
+    set_lossless_decode_budget(limit)
+    monkeypatch.setattr(client_module, "DEFAULT_DECODE_WAIT", .05)
+    blocker = wire.DecodeBudget()
+    blocker.configure(limit)
+    hold = blocker.reservation()
+    hold.reserve(limit)
+    with RemoteServer(max_frame_size=limit) as server:
+        server.register("env", EchoArrays())
+        with connect(server, "tcp", lossless="always", timeout=None) as client:
+            item = _compressible()
+            try:
+                with pytest.raises(TimeoutError, match="lossless request was not admitted within 0.05 s"):
+                    client.env("env").step(item)
+                assert not client.closed and not server._connections[0]._parked
+                assert client.env("env").step("raw")[0] == "raw"
+            finally:
+                hold.close()
+                blocker.close()

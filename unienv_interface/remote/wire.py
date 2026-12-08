@@ -37,10 +37,13 @@ import math
 import re
 import struct
 import sys
+from collections import deque
 from functools import lru_cache
-from threading import Condition
+from threading import Condition, TIMEOUT_MAX
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
+
+from weakref import WeakSet
 
 import numpy as np
 
@@ -102,18 +105,23 @@ class FrameBuffers(list):
 _decode_capacity = Condition()
 _decode_limit = 4 * DEFAULT_MAX_FRAME_SIZE
 _decode_used = 0
+_decode_tickets = deque()
+_decode_connections = WeakSet()
 
 
 def set_lossless_decode_budget(max_bytes: int) -> None:
     """Set the process-wide cap for outstanding lossless decodes, in bytes.
 
-    A valid frame larger than the cap can run alone. Already admitted decodes
-    are unaffected. This does not count arrays retained by application code.
+    The cap must cover the frame limit of every lossless connection. Configure
+    smaller frame limits when using a smaller budget. Already admitted decodes
+    are unaffected, and arrays retained by application code are not counted.
     """
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("Lossless decode budget must be a positive number of bytes")
     global _decode_limit
     with _decode_capacity:
+        if any(peer.frame_limit > max_bytes for peer in _decode_connections):
+            raise ValueError("Lossless decode budget must cover every negotiated frame limit")
         _decode_limit = max_bytes
         _decode_capacity.notify_all()
 
@@ -124,13 +132,25 @@ class DecodeBudget:
     def __init__(self) -> None:
         self.used = 0
         self.closed = False
+        self.frame_limit = 0
 
-    def reservation(self, frame_limit: int, deadline: Optional[float] = None) -> _DecodeReservation:
-        return _DecodeReservation(self, 2 * frame_limit, deadline)
+    def configure(self, frame_limit: int) -> None:
+        with _decode_capacity:
+            if self.closed:
+                raise ConnectionError("Connection closed while configuring lossless decode capacity")
+            if frame_limit > _decode_limit:
+                raise ValueError(f"Lossless decode budget of {_decode_limit} bytes cannot cover "
+                                 f"the negotiated {frame_limit}-byte frame limit")
+            self.frame_limit = frame_limit
+            _decode_connections.add(self)
+
+    def reservation(self, deadline: Optional[float] = None) -> _DecodeReservation:
+        return _DecodeReservation(self, deadline)
 
     def close(self) -> None:
         with _decode_capacity:
             self.closed = True
+            _decode_connections.discard(self)
             _decode_capacity.notify_all()
 
 
@@ -139,28 +159,39 @@ class _DecodeWaitTimeout(TimeoutError):
 
 
 class _DecodeReservation:
-    def __init__(self, budget: DecodeBudget, limit: int, deadline: Optional[float]) -> None:
-        self.budget, self.limit, self.deadline = budget, limit, deadline
+    def __init__(self, budget: DecodeBudget, deadline: Optional[float]) -> None:
+        self.budget, self.deadline = budget, deadline
         self.size = 0
+        self.cancelled = False
 
     def reserve(self, size: int) -> None:
-        # Reserve the entire frame atomically. Incremental waits could leave
-        # several readers each holding half a frame and unable to finish.
-        assert not self.size
+        # Admit whole frames in ticket order. Only decode-ready jobs take a
+        # ticket; a job behind a running handler must not block other groups.
         global _decode_used
+        assert not self.size and 0 < size <= self.budget.frame_limit
         with _decode_capacity:
-            while not self.budget.closed:
-                left = None if self.deadline is None else self.deadline - monotonic()
-                if left is not None and left <= 0:
-                    raise _DecodeWaitTimeout("Timed out waiting for lossless decode capacity")
-                if (self.budget.used + size <= self.limit
-                        and (_decode_used == 0 or _decode_used + size <= _decode_limit)):
-                    _decode_used += size
-                    self.budget.used += size
-                    self.size = size
-                    return
-                _decode_capacity.wait(left)
-            raise ConnectionError("Connection closed while waiting for lossless decode capacity")
+            _decode_tickets.append(self)
+            try:
+                while not (self.budget.closed or self.cancelled):
+                    left = None if self.deadline is None else self.deadline - monotonic()
+                    if left is not None and left <= 0:
+                        raise _DecodeWaitTimeout("Timed out waiting for lossless decode capacity")
+                    if (_decode_tickets[0] is self and self.budget.used + size <= 2 * self.budget.frame_limit
+                            and _decode_used + size <= _decode_limit):
+                        _decode_used += size
+                        self.budget.used += size
+                        self.size = size
+                        return
+                    _decode_capacity.wait(None if left is None else min(left, TIMEOUT_MAX))
+                raise ConnectionError("Connection closed or request cancelled while waiting for lossless decode capacity")
+            finally:
+                _decode_tickets.remove(self)
+                _decode_capacity.notify_all()
+
+    def cancel(self) -> None:
+        with _decode_capacity:
+            self.cancelled = True
+            _decode_capacity.notify_all()
 
     def close(self) -> None:
         if self.size:
@@ -374,16 +405,22 @@ def _json_bytes(value: Any, stdlib: bool) -> bytes:
 
 def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
            lossless: Optional[str] = None, lossless_rate: Optional[int] = None,
-           lossless_backoff: Optional[CompressionBackoff] = None) -> Tuple[List[Any], int]:
+           lossless_backoff: Optional[CompressionBackoff] = None,
+           lossless_wait: Optional[float] = None) -> Tuple[List[Any], int]:
     """Encode ``value`` into frame parts ``[header, json, *buffers]`` and the frame size.
 
     Large arrays are attached zero-copy unless ``copy`` is set, so the parts must be
     sent before those arrays change. ``lossless`` selects a negotiated codec for
     eligible attachments without increasing the frame budget. Raises ``TypeError``
     for unsupported values. ``lossless_rate`` supplies an adaptive bandwidth estimate.
+    For a negotiated request envelope, ``lossless_wait`` adds an admission timeout
+    only if the resulting frame has lossless attachments.
     """
     encoder = _Encoder(copy, lossless, lossless_rate, lossless_backoff)
     node = encoder.value(value, 0)
+    if encoder.saved and lossless_wait is not None:
+        node.append(lossless_wait)  # negotiated request-only admission deadline
+        encoder.stdlib_json = True
     document = _dumps(node).encode() if _orjson is None else _json_bytes(node, encoder.stdlib_json)
     sizes = encoder.sizes
     header = _HEAD.pack(len(sizes), len(document))
@@ -391,8 +428,9 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
         header += struct.pack(f"<{len(sizes)}Q", *sizes)
     total = len(header) + len(document) + sum(sizes)
     if encoder.saved:
-        from .lossless import expansion_limit
-        if encoder.saved + encoder.lossless_bytes > expansion_limit(encoder.lossless_bytes):
+        from .lossless import MIN_WIRE_BYTES, expansion_limit
+        if (total < MIN_WIRE_BYTES
+                or encoder.saved + encoder.lossless_bytes > expansion_limit(encoder.lossless_bytes)):
             return encode(value, copy=copy, max_size=max_size)
     if max_size is not None and encoder.saved and total + encoder.saved > max_size:
         # Do not use compression to bypass the frame budget. Near the limit,
@@ -723,6 +761,10 @@ def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend]
         size = _preflight_lossless(node, buffers, max_size)
         if size and reserve is not None:
             reserve(size)
+    return _restore_preflighted(node, buffers, backend, device, allow_codecs, lenient_spaces, lossless)
+
+
+def _restore_preflighted(node, buffers, backend, device, allow_codecs, lenient_spaces, lossless):
     decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces, lossless=lossless)
     value = decoder.value(node, 0)
     decoder.finish()
