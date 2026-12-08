@@ -1020,6 +1020,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#ordered-sensor-stream-codecs-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordered sensor stream codecs (opt-in)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Ordered sensor stream codecs (opt-in)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#choosing-a-codec-by-link-and-sensor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choosing a codec by link and sensor
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#performance" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2103,6 +2131,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -2338,6 +2370,62 @@
     
   
     server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/stream_codecs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_codecs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/stream_video/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_video
   
 
     
@@ -6679,6 +6767,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#ordered-sensor-stream-codecs-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordered sensor stream codecs (opt-in)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Ordered sensor stream codecs (opt-in)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#choosing-a-codec-by-link-and-sensor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choosing a codec by link and sensor
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#performance" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7016,6 +7132,210 @@ across servers and connections. A full queue rejects further compressed
 requests with a remote error; it does not close the connection.</p>
 <p><code>unienv[fast-json]</code> optionally speeds up compatible JSON envelopes. UniEnv falls
 back to the standard library to preserve v2 bytes and strict parsing.</p>
+<h2 id="ordered-sensor-stream-codecs-opt-in">Ordered sensor stream codecs (opt-in)<a class="headerlink" href="#ordered-sensor-stream-codecs-opt-in" title="Permanent link">&para;</a></h2>
+<p>Use <code>stream_codecs</code> for <code>RemoteEnv.step()</code>, <code>reset()</code>, and <code>reload()</code> replies.
+The mapping selects leaves by their space's <code>metadata["kind"]</code>, like JPEG:</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_interface.remote</span><span class="w"> </span><span class="kn">import</span> <span class="n">RemoteClient</span>
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>
+<a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="k">with</span> <span class="n">RemoteClient</span><span class="o">.</span><span class="n">connect</span><span class="p">(</span>
+<a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a>    <span class="n">address</span><span class="p">,</span>
+<a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a>    <span class="n">compress</span><span class="o">=</span><span class="p">{</span><span class="s2">"image"</span><span class="p">:</span> <span class="s2">"jpeg:90"</span><span class="p">},</span>  <span class="c1"># fallback and latest-wins subscriptions</span>
+<a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>    <span class="n">stream_codecs</span><span class="o">=</span><span class="p">{</span>
+<a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a>        <span class="s2">"image"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"codec"</span><span class="p">:</span> <span class="s2">"rgb-delta"</span><span class="p">,</span> <span class="s2">"key_interval"</span><span class="p">:</span> <span class="mi">60</span><span class="p">},</span>
+<a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a>        <span class="s2">"depth"</span><span class="p">:</span> <span class="s2">"depth-xor"</span><span class="p">,</span>
+<a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a>    <span class="p">},</span>
+<a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a><span class="p">)</span> <span class="k">as</span> <span class="n">client</span><span class="p">:</span>
+<a id="__codelineno-11-11" name="__codelineno-11-11" href="#__codelineno-11-11"></a>    <span class="n">env</span> <span class="o">=</span> <span class="n">client</span><span class="o">.</span><span class="n">env</span><span class="p">(</span><span class="s2">"camera"</span><span class="p">)</span>
+<a id="__codelineno-11-12" name="__codelineno-11-12" href="#__codelineno-11-12"></a>    <span class="n">context</span><span class="p">,</span> <span class="n">observation</span><span class="p">,</span> <span class="n">info</span> <span class="o">=</span> <span class="n">env</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Codec</th>
+<th>Leaf</th>
+<th>Precision and requirements</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rgb-delta</code></td>
+<td><code>image</code> (<code>uint8</code>)</td>
+<td>Bit-exact modulo-256 differences + Zstandard.</td>
+</tr>
+<tr>
+<td><code>depth-xor</code></td>
+<td><code>depth</code> (<code>float32</code>)</td>
+<td>Bit-exact float-bit XOR + byte-shuffled Zstandard, including endianness and NaN payloads.</td>
+</tr>
+<tr>
+<td><code>depth-mm</code></td>
+<td><code>depth</code> (<code>float32</code>, metres)</td>
+<td>Stateless Zstandard on absolute <code>uint16</code> distances; lossy.</td>
+</tr>
+<tr>
+<td><code>depth-mm-delta</code></td>
+<td><code>depth</code> (<code>float32</code>, metres)</td>
+<td>Same quantisation, then modulo-65536 differences + Zstandard; error does not accumulate.</td>
+</tr>
+<tr>
+<td><code>h264</code></td>
+<td><code>image</code> (three-channel <code>uint8</code> RGB/BGR, HWC or CHW)</td>
+<td>Lossy low-latency I/P frames using PyAV 19 (<code>unienv[stream-video]</code> on Python 3.12+).</td>
+</tr>
+</tbody>
+</table>
+<p>The Zstandard codecs use <code>unienv[lossless]</code> on both peers. Lossless predictors
+skip full-frame compression for deltas much smaller than the last measured
+key size. Otherwise they compare both and use the smaller payload. For depth quantisation, set <code>scale</code> to metres per
+code (default <code>0.001</code>). Rounding introduces at most <strong>half a code</strong> (0.5 mm at
+the default), plus the rounding needed to represent the result as float32.
+Codes 0–65534 cover 0–65.534 m at the default, and code 65535 means positive
+infinity. A leaf containing a NaN, negative depth or out-of-range finite value
+falls back to ordinary encoding rather than clipping or changing the invalid
+mask. Segmentation stays stateless.</p>
+<p>Set <code>{"codec": "h264", "encoder": "auto", "qp": 20}</code> for NVENC with libx264
+fallback, or <code>encoder="cpu"</code> to use libx264 without probing the GPU. An ordered
+reply uses one mosaic per video leaf, not one encoder per environment. A
+masked reset returns only the selected rows but uses the same full-batch
+canvas, so switching back does not reopen the encoder. The encoder replicates
+tile edges into padding to avoid chroma bleed, and the decoder crops each tile.
+Canvases are at least 160×128. All H.264 encoders tag BT.601 limited range. With PyAV CUDA support and PyTorch, CUDA
+DLPack tensors can stay on the source device for NV12 conversion and NVENC;
+otherwise input is converted on the host. A CPU decoder reconstructs the
+mosaic and the normal backend conversion still applies. H.264 uses chroma
+subsampling, so even a low QP is not bit-exact.</p>
+<p>The <code>stream_codecs</code> hello feature is separate from <code>compress</code>: old peers and
+peers missing an optional dependency use the established raw, JPEG or lossless
+frame path. No temporal encoding applies to actions, component proxies,
+<code>render()</code>, or latest-wins subscriptions. Ordered calls and their decodes are
+serialised <strong>per hosted env</strong> on a connection. Other resources can run in
+parallel. References are kept on both peers for each resource, leaf and
+active row. Leaves with unsupported shapes, inputs, or more than 512 rows
+fall back to stateless encoding with a warning.</p>
+<p><code>RemoteServer(stream_codecs=False)</code> declines all ordered codecs; pass a set
+of codec names to allow only those codecs. <code>max_nvenc_sessions</code> caps live
+hardware encoders across all connections to that server (default 2, 0 for
+CPU-only). The audited driver used about 556 MiB per session, even for small
+frames, and creating a session adds first-frame latency. At the cap, H.264
+falls back to libx264. Check <code>client.negotiated_stream_codecs</code> for the accepted
+options. To extend the protocol, register a <code>StreamCodec</code> under the same
+unique name on both peers before connecting. The name identifies its wire
+format; duplicate registrations are rejected.</p>
+<p>Keys are sent on start, reset/reload, row membership or shape change, reconnect,
+resync, and every <code>key_interval</code> frames (default 60). Each stream leaf carries
+its sequence and key status. A missing reference raises <code>StreamSyncError</code>
+instead of returning a corrupt observation; the next call asks for a key.
+A timeout, cancelled batch or error drops the affected references. Resync
+never retries a mutating call: whether to step again or reset is the caller's
+choice. On a slow link, budget separately for larger reset/key frames.</p>
+<h3 id="choosing-a-codec-by-link-and-sensor">Choosing a codec by link and sensor<a class="headerlink" href="#choosing-a-codec-by-link-and-sensor" title="Permanent link">&para;</a></h3>
+<p>These are modeled p50 milliseconds for one leaf per <code>RemoteEnv</code> step, from
+loopback TCP RPC measurements plus the actual reply bytes at the indicated
+link rate. They cover 300-frame MuJoCo FR3 static/wrist traces, one 640×480
+camera or sixteen 128×128 cameras. The ranges are across those four cases;
+real links add RTT, jitter, and contention. The replay driver is
+<a href="https://github.com/UniEnvOrg/UniEnv/blob/main/benchmarks/remote_stream_codecs.py"><code>benchmarks/remote_stream_codecs.py</code></a>.</p>
+<table>
+<thead>
+<tr>
+<th>Sensor and codec</th>
+<th style="text-align: right;">KiB/reply (mean range)</th>
+<th style="text-align: right;">1 GbE p50 ms</th>
+<th style="text-align: right;">100 Mbit/s p50 ms</th>
+<th style="text-align: right;">20 Mbit/s Wi-Fi p50 ms</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>RGB, stateless zstd</td>
+<td style="text-align: right;">22.6–50.7</td>
+<td style="text-align: right;">1.4–4.0</td>
+<td style="text-align: right;">3.2–7.5</td>
+<td style="text-align: right;">11.3–23.9</td>
+</tr>
+<tr>
+<td>RGB, <code>rgb-delta</code></td>
+<td style="text-align: right;">10.8–33.9</td>
+<td style="text-align: right;">3.2–7.1</td>
+<td style="text-align: right;">5.0–7.9</td>
+<td style="text-align: right;">11.6–18.3</td>
+</tr>
+<tr>
+<td>RGB, JPEG 90</td>
+<td style="text-align: right;">12.3–39.4</td>
+<td style="text-align: right;">2.9–8.5</td>
+<td style="text-align: right;">4.2–10.6</td>
+<td style="text-align: right;">10.1–21.1</td>
+</tr>
+<tr>
+<td>RGB, H.264 NVENC (host input)</td>
+<td style="text-align: right;">1.3–3.5</td>
+<td style="text-align: right;">6.2–6.5</td>
+<td style="text-align: right;">6.3–6.7</td>
+<td style="text-align: right;">6.8–7.8</td>
+</tr>
+<tr>
+<td>RGB, H.264 libx264</td>
+<td style="text-align: right;">1.7–4.4</td>
+<td style="text-align: right;">2.8–6.0</td>
+<td style="text-align: right;">3.1–6.2</td>
+<td style="text-align: right;">3.9–7.1</td>
+</tr>
+<tr>
+<td>RGB, H.264 NVENC (CUDA RGB input)</td>
+<td style="text-align: right;">1.3–3.5</td>
+<td style="text-align: right;">2.2–5.7</td>
+<td style="text-align: right;">2.3–5.9</td>
+<td style="text-align: right;">2.7–7.0</td>
+</tr>
+<tr>
+<td>Depth, stateless zstd</td>
+<td style="text-align: right;">57.3–569.7</td>
+<td style="text-align: right;">3.6–17.5</td>
+<td style="text-align: right;">8.1–58.8</td>
+<td style="text-align: right;">27.6–245.2</td>
+</tr>
+<tr>
+<td>Depth, <code>depth-xor</code></td>
+<td style="text-align: right;">30.3–460.8</td>
+<td style="text-align: right;">6.3–25.4</td>
+<td style="text-align: right;">8.5–56.5</td>
+<td style="text-align: right;">18.5–203.9</td>
+</tr>
+<tr>
+<td>Depth, <code>depth-mm</code></td>
+<td style="text-align: right;">15.8–61.6</td>
+<td style="text-align: right;">12.4–17.5</td>
+<td style="text-align: right;">13.5–21.7</td>
+<td style="text-align: right;">18.7–40.8</td>
+</tr>
+<tr>
+<td>Depth, <code>depth-mm-delta</code></td>
+<td style="text-align: right;">7.3–33.5</td>
+<td style="text-align: right;">9.5–13.6</td>
+<td style="text-align: right;">12.1–15.1</td>
+<td style="text-align: right;">16.2–25.9</td>
+</tr>
+<tr>
+<td>Segmentation, stateless zstd</td>
+<td style="text-align: right;">3.5–8.5</td>
+<td style="text-align: right;">1.0–2.5</td>
+<td style="text-align: right;">1.6–2.9</td>
+<td style="text-align: right;">3.7–4.9</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>1 GbE:</strong> Start stateless (raw or zstd) for exact results. Use JPEG when
+  stateless lossy RGB fits your workload. Temporal exact RGB did not win here.</li>
+<li><strong>100 Mbit/s:</strong> Try H.264 if RGB can be lossy. For depth, benchmark both
+  exact modes against your camera motion; choose the stateless millimetre
+  option if the error is acceptable and independent frames matter.</li>
+<li><strong>Wi-Fi:</strong> H.264 helps bandwidth-heavy RGB. Exact temporal RGB and static
+  depth can pay off; moving exact depth may still dominate the control period.
+  For example, single static depth went from 75.1 ms (zstd) to 18.5 ms
+  (XOR) or 16.2 ms (millimetre delta). Keep segmentation frame-local.</li>
+</ul>
 <h2 id="performance">Performance<a class="headerlink" href="#performance" title="Permanent link">&para;</a></h2>
 <p>Arrays travel as raw attachments next to a small JSON header, with no pickling and
 no copies on the sending side; stream sockets send each frame with one <code>sendmsg</code>.
@@ -7027,8 +7347,8 @@ TCP call, depending on CPU clocks. These are local measurements, not latency
 estimates for a network link. Run
 <code>python benchmarks/envs/bench_remote.py</code> to measure your setup.</p>
 <h2 id="runnable-examples">Runnable examples<a class="headerlink" href="#runnable-examples" title="Permanent link">&para;</a></h2>
-<div class="language-bash highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>python<span class="w"> </span>examples/remote/environment.py
-<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>python<span class="w"> </span>examples/remote/components.py
+<div class="language-bash highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>python<span class="w"> </span>examples/remote/environment.py
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>python<span class="w"> </span>examples/remote/components.py
 </code></pre></div>
 <p>See the <a href="../../reference/remote-protocol/">protocol reference</a> for the wire format.</p>
 
