@@ -1557,9 +1557,15 @@ def test_ordered_stream_bits_keyframes_and_masks(transport, monkeypatch):
             check(env.reset()[1])
             assert {name for name, _, _ in frames[-1]} == {"rgb-delta", "depth-xor"}
             assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
-            check(env.step(None)[0])
+            held = env.step(None)[0]
+            check(held)
             assert any(not all(meta["keys"]) for _, meta, _ in frames[-1])
+            # User writes to a decoded frame must not change the next delta's
+            # reference, and later decodes must not overwrite retained arrays.
+            held["rgb"].fill(0)
+            held["depth"].fill(0)
             check(env.step(None)[0])
+            assert not held["rgb"].any() and not held["depth"].any()
             check(env.step(None)[0])
             rgb_keys = [meta["keys"] for name, meta, _ in frames[-1] if name == "rgb-delta"]
             assert rgb_keys and all(map(all, rgb_keys))

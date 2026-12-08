@@ -39,6 +39,8 @@ with RemoteClient.connect("tcp://robot-pc:7000") as client:
 `metadata` and timings. Results are converted to the client's backend and device
 (`RemoteClient.connect(address, backend=PyTorchComputeBackend, device="cuda")`);
 arguments are converted to the hosted object's backend and device on the server.
+Arrays returned by `step()` are independent of the caller's action buffer and
+are not overwritten by later replies.
 `server.connect()` returns an in-process client (same wire format, no sockets).
 
 The protocol has no authentication. Bind to loopback or a trusted network, or
