@@ -25,7 +25,7 @@ from .protocol import (ADAPTIVE_CODEC, ATTRIBUTES, BATCH_END, BATCH_VERSION, COD
                        DECODE_QUEUE_VERSION, DEFAULT_DECODE_WAIT, ERROR, EVENT,
                        LOSSLESS_CODEC, MAX_BATCH_CALLS,
                        METHODS, MISSING_ELAPSED_TIME, OK, OPTIONAL_METHODS,
-                       PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES)
+                       PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES, STREAM_VERSION)
 from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
                         listen)
 
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
     from .client import RemoteClient
     from .lossless import LinkTuner
+    from .stream_codecs import StreamEncoder
 
 __all__ = ["RemoteServer"]
 
@@ -245,6 +246,7 @@ class _Connection:
         self.codec_link: Optional[LinkTuner] = None
         self.decode_budget = wire.DecodeBudget()
         self.decode_queue = False
+        self.stream: Optional[StreamEncoder] = None
         self._parked: Dict[int, _ParkedDecode] = {}
         self._parked_bytes = 0
         self._decode_condition = Condition()
@@ -429,6 +431,8 @@ class _Connection:
             self._events.clear()
             self._condition.notify_all()
         self.decode_budget.close()
+        if self.stream is not None:
+            self.stream.close()
         with self._decode_condition:
             for job in tuple(self._parked.values()):
                 self._take_parked(job)
@@ -844,6 +848,8 @@ class RemoteServer:
                 record.group.queue.put((self._open, (connection, record, request_id)))
             else:
                 self._release_use(connection, record)
+                if connection.stream is not None:
+                    connection.stream.invalidate(args[0])
                 connection.send(wire.encode([request_id, OK, None]))
             return
         if batch:
@@ -869,7 +875,15 @@ class RemoteServer:
             return
         if target == "":
             try:
-                value = self._protocol_call(connection, method, *connection.restore(message, buffers))
+                args, kwargs = connection.restore(message, buffers)
+                if method == "stream_resync" and connection.stream is not None:
+                    if (type(args) is not list or not args or kwargs or len(args) > MAX_BATCH_CALLS
+                            or any(type(name) is not str or name not in self._resources for name in args)):
+                        raise ValueError("Invalid stream resync targets")
+                    connection.stream.resync(args, request_id)
+                    value = None
+                else:
+                    value = self._protocol_call(connection, method, args, kwargs)
                 if method == "hello":
                     negotiated = {}
                     if connection.batch:
@@ -878,6 +892,8 @@ class RemoteServer:
                         negotiated["codecs"] = [ADAPTIVE_CODEC if connection.codec_link is not None else LOSSLESS_CODEC]
                     if connection.decode_queue:
                         negotiated["decode_queue"] = DECODE_QUEUE_VERSION
+                    if connection.stream is not None:
+                        negotiated["stream_codecs"] = {"version": STREAM_VERSION, "leaves": connection.stream.spec}
                     if negotiated:
                         value["features"] = negotiated
                 connection.send(wire.encode([request_id, OK, value], max_size=connection.max_frame_size))
@@ -920,8 +936,9 @@ class RemoteServer:
 
     def _protocol_call(self, connection: _Connection, method: str, args: Any, kwargs: Any) -> Any:
         if method == "hello":
-            if connection.lossless is not None:
-                raise ValueError("Cannot renegotiate a lossless connection")
+            if connection.lossless is not None or connection.stream is not None:
+                raise ValueError("Cannot renegotiate a lossless connection" if connection.lossless is not None
+                                 else "Cannot renegotiate a stream codec connection")
             version = kwargs.get("version")
             if version != PROTOCOL_VERSION:
                 raise ValueError(f"Protocol version {version!r} is not supported (server: {PROTOCOL_VERSION})")
@@ -959,6 +976,18 @@ class RemoteServer:
                         connection.transport._exact_sizes = True
                         if adaptive:
                             connection.codec_link = connection.transport._codec_link = LinkTuner(connection.transport)
+            offer = features.get("stream_codecs") if isinstance(features, dict) else None
+            if type(offer) is dict and type(offer.get("version")) is int and offer["version"] == STREAM_VERSION:
+                from .stream_codecs import parse_spec, StreamEncoder
+                spec = parse_spec(offer.get("leaves"))
+                if spec:
+                    try:
+                        connection.decode_budget.configure(connection.max_frame_size)
+                    except ValueError as exc:
+                        _log.warning("Declining stream compression: %s", exc)
+                    else:
+                        connection.stream = StreamEncoder(spec)
+                        connection.transport._exact_sizes = True
             connection.batch = (isinstance(versions, list)
                                 and any(type(v) is int and v == BATCH_VERSION for v in versions))
             resources = {}
@@ -1069,13 +1098,16 @@ class RemoteServer:
             raise _not_open(resource.name)
 
     def _call_result(self, connection: _Connection, resource: _Resource, method: str,
-                     args: List[Any], kwargs: Dict[str, Any], seen: int) -> List[Any]:
+                     args: List[Any], kwargs: Dict[str, Any], seen: int, request_id: int) -> List[Any]:
         value = getattr(resource.obj, method)(*args, **kwargs)
         group = resource.group
         if method in RESET_METHODS:
             self._check_spaces(group)
         if resource.subscribers and method in PUBLISHED_METHODS and resource.publish_results:
             self._publish(resource, method, value)
+        if connection.stream is not None:
+            value = connection.stream.result(resource, method, value, kwargs.get("mask"),
+                                             connection.max_frame_size, request_id)
         result = [self._compress(connection, resource, method, value)]
         if group.version > seen:
             result.append({r.name: r.space_update() for r in group.resources if r.version > seen})
@@ -1088,7 +1120,7 @@ class RemoteServer:
             if resource.released:
                 raise _not_open(resource.name)
             group = resource.group
-            result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0))
+            result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0), request_id)
             if stop_on_none and result[0] is None:
                 return None, [MISSING_ELAPSED_TIME]
             if connection.lossless is None:
@@ -1102,6 +1134,8 @@ class RemoteServer:
             connection.seen[group] = group.version
             return frame, None
         except BaseException as exc:  # e.g. SystemExit from the hosted object: still answer, keep the worker
+            if connection.stream is not None:
+                connection.stream.invalidate(resource.name)
             return None, _error_fields(exc)
 
     def _execute(self, connection: _Connection, resource: _Resource, request_id: int, method: str,
@@ -1116,6 +1150,7 @@ class RemoteServer:
 
     def _execute_batch(self, connection: _Connection, request_id: int,
                        calls: List[Tuple[_Resource, str, List[Any], Dict[str, Any], bool]]) -> None:
+        complete = False
         try:
             if connection.closed:
                 return
@@ -1138,9 +1173,13 @@ class RemoteServer:
                 # for a single call. No aggregate frame or extra copy is needed.
                 connection.send(frame)
             self._end_batch(connection, request_id, None)
+            complete = True
         finally:
             with connection.batch_lock:
-                del connection.batch_limits[request_id]
+                cancelled = connection.batch_limits.pop(request_id) < len(calls) - 1
+            if connection.stream is not None and (cancelled or not complete):
+                for resource, *_ in calls:
+                    connection.stream.invalidate(resource.name)
 
     def _check_spaces(self, group: _Group) -> None:
         """Bump the version of resources whose spaces changed (cheap identity check first)."""

@@ -70,6 +70,7 @@ gymnasium = [
 ]
 video = [
     "moviepy>=2.1",
+    "av>=19,<20; python_version >= '3.12'",
 ]
 
 [project.scripts]

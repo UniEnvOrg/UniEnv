@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from .lossless import CompressionBackoff
 
 __all__ = [
-    "WireError", "SpaceJSON", "SpaceError", "CodecArray", "ArrayCodec", "register_codec", "get_codec",
+    "StreamCodec", "register_stream_codec", "WireError", "SpaceJSON", "SpaceError", "CodecArray", "ArrayCodec", "register_codec", "get_codec",
     "encode", "split", "parse", "restore", "dumps", "loads", "DEFAULT_MAX_FRAME_SIZE",
 ]
 
@@ -240,6 +240,47 @@ class CodecArray:
         self.array, self.codec, self.options = array, codec, options
 
 
+class StreamArray:
+    """A negotiated stream leaf with pre-encoded payloads and reference metadata."""
+
+    def __init__(self, dtype, shape, codec, options, blobs):
+        self.dtype, self.shape, self.codec, self.options, self.blobs = dtype, shape, codec, options, blobs
+
+
+class StreamCodec:
+    """Stateful array codec; each invocation gets its own opaque row reference.
+
+    ``encode`` returns ``(blob, new_reference, keyframe)`` (or None for a raw
+    fallback). ``decode`` returns ``(array, new_reference)``. A missing encoder
+    reference requires an independently decodable keyframe. References belong
+    to the connection, not the registered codec object.
+    """
+
+    kind: str
+    temporal = True
+    device_input = mosaic = False
+
+    def available(self):
+        return True
+
+    def supports(self, dtype, shape, options):
+        raise NotImplementedError
+
+    def encode(self, array, previous, options):
+        raise NotImplementedError
+
+    def decode(self, blob, dtype, shape, previous, key, options):
+        raise NotImplementedError
+
+
+_STREAM_CODECS: Dict[str, StreamCodec] = {}
+
+
+def register_stream_codec(name: str, codec: StreamCodec) -> None:
+    """Register a named ordered-stream codec on both peers."""
+    _STREAM_CODECS[name] = codec
+
+
 class ArrayCodec:
     """Interface of a pluggable array codec (see :func:`register_codec`)."""
 
@@ -397,6 +438,10 @@ class _Encoder:
             return {TAG: "space", "v": self.value(value.document, depth)}
         if isinstance(value, GraphInstance):
             return {TAG: "graph", "v": {name: self.value(getattr(value, name), depth) for name in _GRAPH_FIELDS}}
+        if isinstance(value, StreamArray):
+            self.stdlib_json = True
+            return {TAG: "nd", "d": value.dtype.str, "s": list(value.shape), "t": value.codec,
+                    "o": value.options, "b": [self.attach(blob, len(blob)) for blob in value.blobs]}
         if isinstance(value, CodecArray):
             self.stdlib_json = True  # options are already a JSON document
             array = value.array
@@ -601,12 +646,13 @@ class SpaceError:
         return f"SpaceError({self.message!r})"
 
 
-def _preflight_lossless(node: Any, buffers: Sequence[Any], max_size: int) -> int:
+def _preflight_lossless(node: Any, buffers: Sequence[Any], max_size: int, *, stream: bool = False) -> int:
     """Validate the entire lossless expansion before any array is allocated."""
     from .lossless import expansion_limit
 
     expanded = compressed = 0
     indices = set()
+    stream_expanded = stream_compressed = 0
     # Stack depth follows JSON nesting; don't recurse into codec options.
     end = object()
     stack = [iter((node,))]
@@ -621,40 +667,49 @@ def _preflight_lossless(node: Any, buffers: Sequence[Any], max_size: int) -> int
             if item.get(TAG) != "nd":
                 stack.append(iter(item.values()))
                 continue
-            if item.get("c") != LOSSLESS_CODEC:
+            stream_leaf = stream and "t" in item
+            if not stream_leaf and item.get("c") != LOSSLESS_CODEC:
                 continue
             dtype = _dtype(item.get("d"))
             shape = _shape(item.get("s"), dtype.itemsize)
             refs = item.get("b")
-            if type(refs) is not list or len(refs) != 1:
+            if type(refs) is not list or not refs or (not stream_leaf and len(refs) != 1):
                 raise WireError("Invalid codec array")
-            index = refs[0]
-            if type(index) is not int or not 0 <= index < len(buffers) or index in indices:
-                raise WireError(f"Invalid buffer reference {index!r}")
-            indices.add(index)
-            expanded += math.prod(shape) * dtype.itemsize
-            compressed += len(buffers[index])
+            length = 0
+            for index in refs:
+                if type(index) is not int or not 0 <= index < len(buffers) or index in indices:
+                    raise WireError(f"Invalid buffer reference {index!r}")
+                indices.add(index)
+                length += len(buffers[index])
+            size = math.prod(shape) * dtype.itemsize
+            if stream_leaf:
+                stream_expanded += size
+                stream_compressed += length
+            else:
+                expanded += size
+                compressed += length
     if indices:
         wire_size = getattr(buffers, "overhead", 8 + 8 * len(buffers)) + sum(map(len, buffers))
-        if wire_size + expanded - compressed > max_size:
+        if wire_size + expanded - compressed + stream_expanded - stream_compressed > max_size:
             raise WireError(f"Frame exceeds the {max_size}-byte limit")
         if expanded > expansion_limit(compressed):
             raise WireError(f"Lossless frame exceeds the {expansion_limit(compressed)}-byte expansion limit")
-    return expanded
+    return expanded + stream_expanded
 
 
 class _Decoder:
     __slots__ = ("buffers", "used", "backend", "device", "convert", "allow_codecs", "lenient_spaces",
-                 "lossless")
+                 "lossless", "stream")
 
     def __init__(self, buffers: Sequence[Any], backend: Optional[ComputeBackend], device: Optional[object],
                  allow_codecs: bool = True, lenient_spaces: bool = False, *,
-                 lossless: Optional[str] = None) -> None:
+                 lossless: Optional[str] = None, stream=None) -> None:
         self.buffers = buffers
         self.used = [False] * len(buffers)
         self.set_backend(backend, device)
         self.allow_codecs, self.lenient_spaces = allow_codecs, lenient_spaces
         self.lossless = lossless
+        self.stream = stream
 
     def set_backend(self, backend: Optional[ComputeBackend], device: Optional[object]) -> None:
         self.backend, self.device = backend, device
@@ -674,7 +729,14 @@ class _Decoder:
         dtype = _dtype(node.get("d"))
         shape = _shape(node.get("s"), dtype.itemsize)
         codec = node.get("c")
-        if codec is None:
+        if "t" in node:
+            if self.stream is None or codec is not None:
+                raise WireError("Stream codec was not negotiated")
+            indices, options = node.get("b"), node.get("o")
+            if type(indices) is not list or type(options) is not dict:
+                raise WireError("Invalid stream array")
+            array = self.stream(node["t"], dtype, shape, options, [self.take(index) for index in indices])
+        elif codec is None:
             data = self.take(node.get("b"))
             if math.prod(shape) * dtype.itemsize != len(data):
                 raise WireError("Array shape and dtype do not match the buffer length")
@@ -765,7 +827,7 @@ class _Decoder:
 def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend] = None,
             device: Optional[object] = None, *, allow_codecs: bool = True, lenient_spaces: bool = False,
             lossless: Optional[str] = None, max_size: int = DEFAULT_MAX_FRAME_SIZE,
-            reserve: Optional[Callable[[int], None]] = None) -> Any:
+            reserve: Optional[Callable[[int], None]] = None, stream=None) -> Any:
     """Resolve the tags of a parsed frame; arrays become ``backend`` arrays on ``device``.
 
     Every buffer must be referenced exactly once. Arrays share memory with the
@@ -778,15 +840,15 @@ def restore(node: Any, buffers: Sequence[Any], backend: Optional[ComputeBackend]
     a space that still cannot be rebuilt decodes to a :class:`SpaceError` instead of
     failing the whole frame.
     """
-    if lossless is not None and buffers:
-        size = _preflight_lossless(node, buffers, max_size)
+    if (lossless is not None or stream is not None) and buffers:
+        size = _preflight_lossless(node, buffers, max_size, stream=stream is not None)
         if size and reserve is not None:
             reserve(size)
-    return _restore_preflighted(node, buffers, backend, device, allow_codecs, lenient_spaces, lossless)
+    return _restore_preflighted(node, buffers, backend, device, allow_codecs, lenient_spaces, lossless, stream)
 
 
-def _restore_preflighted(node, buffers, backend, device, allow_codecs, lenient_spaces, lossless):
-    decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces, lossless=lossless)
+def _restore_preflighted(node, buffers, backend, device, allow_codecs, lenient_spaces, lossless, stream=None):
+    decoder = _Decoder(buffers, backend, device, allow_codecs, lenient_spaces, lossless=lossless, stream=stream)
     value = decoder.value(node, 0)
     decoder.finish()
     return value

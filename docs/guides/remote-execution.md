@@ -357,6 +357,102 @@ requests with a remote error; it does not close the connection.
 `unienv[fast-json]` optionally speeds up compatible JSON envelopes. UniEnv falls
 back to the standard library to preserve v2 bytes and strict parsing.
 
+## Ordered sensor stream codecs (opt-in)
+
+Use `stream_codecs` for `RemoteEnv.step()`, `reset()`, and `reload()` replies.
+The mapping selects leaves by their space's `metadata["kind"]`, like JPEG:
+
+```python
+from unienv_interface.remote import RemoteClient
+
+with RemoteClient.connect(
+    address,
+    compress={"image": "jpeg:90"},  # fallback and latest-wins subscriptions
+    stream_codecs={
+        "image": {"codec": "rgb-delta", "key_interval": 60},
+        "depth": "depth-xor",
+    },
+) as client:
+    env = client.env("camera")
+    context, observation, info = env.reset()
+```
+
+| Codec | Leaf | Precision and requirements |
+| --- | --- | --- |
+| `rgb-delta` | `image` (`uint8`) | Bit-exact modulo-256 differences + Zstandard. |
+| `depth-xor` | `depth` (`float32`) | Bit-exact float-bit XOR + byte-shuffled Zstandard, including endianness and NaN payloads. |
+| `depth-mm` | `depth` (`float32`, metres) | Stateless Zstandard on absolute `uint16` distances; lossy. |
+| `depth-mm-delta` | `depth` (`float32`, metres) | Same quantisation, then modulo-65536 differences + Zstandard; error does not accumulate. |
+| `h264` | `image` (three-channel `uint8` RGB/BGR, HWC or CHW) | Lossy low-latency I/P frames using PyAV 19 (`unienv[video]` on Python 3.12+). |
+
+The Zstandard codecs use `unienv[lossless]` on both peers. Lossless predictors
+compare the compressed delta against a full keyframe and send the key when
+the delta offers no savings. For depth quantisation, set `scale` to metres per
+code (default `0.001`). Rounding introduces at most **half a code** (0.5 mm at
+the default), plus the rounding needed to represent the result as float32.
+Codes 0–65534 cover 0–65.534 m at the default, and code 65535 means positive
+infinity. A leaf containing a NaN, negative depth or out-of-range finite value
+falls back to ordinary encoding rather than clipping or changing the invalid
+mask. Segmentation stays stateless.
+
+Set `{"codec": "h264", "encoder": "auto", "qp": 20}` for NVENC with libx264
+fallback, or `encoder="cpu"` to use libx264 without probing the GPU. An ordered
+reply uses one mosaic per video leaf, not one encoder per environment. A
+masked reset includes only the selected rows. Small mosaics are padded to at
+least 160×128 and cropped on decode. With PyAV CUDA support and PyTorch, CUDA
+DLPack tensors can stay on the source device for NV12 conversion and NVENC;
+otherwise input is converted on the host. A CPU decoder reconstructs the
+mosaic and the normal backend conversion still applies. H.264 uses chroma
+subsampling, so even a low QP is not bit-exact.
+
+The `stream_codecs` hello feature is separate from `compress`: old peers and
+peers missing an optional dependency use the established raw, JPEG or lossless
+frame path. No temporal encoding applies to actions, component proxies,
+`render()`, or latest-wins subscriptions. On an opted-in connection, ordered
+calls and their decodes are serialised so a reference cannot race a reply.
+References are kept on both peers for each resource, leaf and active row.
+
+Keys are sent on start, reset/reload, row membership or shape change, reconnect,
+resync, and every `key_interval` frames (default 60). Each stream leaf carries
+its sequence and key status. A missing reference raises `StreamSyncError`
+instead of returning a corrupt observation; the next call asks for a key.
+A timeout, cancelled batch or error drops the affected references. Resync
+never retries a mutating call: whether to step again or reset is the caller's
+choice. On a slow link, budget separately for larger reset/key frames.
+
+### Choosing a codec by link and sensor
+
+These are modeled p50 milliseconds for one leaf per `RemoteEnv` step, from
+loopback TCP RPC measurements plus the actual reply bytes at the indicated
+link rate. They cover 300-frame MuJoCo FR3 static/wrist traces, one 640×480
+camera or sixteen 128×128 cameras. The ranges are across those four cases;
+real links add RTT, jitter, and contention. The replay driver is
+[`benchmarks/remote_stream_codecs.py`](https://github.com/UniEnvOrg/UniEnv/blob/main/benchmarks/remote_stream_codecs.py).
+
+| Sensor and codec | KiB/reply (mean range) | 1 GbE p50 ms | 100 Mbit/s p50 ms | 20 Mbit/s Wi-Fi p50 ms |
+| --- | ---: | ---: | ---: | ---: |
+| RGB, stateless zstd | 22.6–50.7 | 1.4–4.0 | 3.2–7.5 | 11.3–23.9 |
+| RGB, `rgb-delta` | 10.8–33.9 | 4.6–6.6 | 5.4–8.1 | 9.1–18.7 |
+| RGB, JPEG 90 | 12.3–39.4 | 2.9–8.5 | 4.2–10.6 | 10.1–21.1 |
+| RGB, H.264 NVENC (host input) | 1.3–3.5 | 3.0–6.5 | 3.2–6.6 | 4.4–6.9 |
+| RGB, H.264 libx264 | 1.7–4.4 | 5.0–6.1 | 5.1–6.4 | 5.7–7.8 |
+| RGB, H.264 NVENC (CUDA RGB input) | 7.6–20.0 | 6.0–8.1 | 6.5–9.5 | 8.9–15.5 |
+| Depth, stateless zstd | 57.3–569.7 | 3.6–17.5 | 8.1–58.8 | 27.6–245.2 |
+| Depth, `depth-xor` | 30.3–460.8 | 7.0–22.3 | 10.2–54.7 | 24.4–207.3 |
+| Depth, `depth-mm` | 15.8–61.6 | 7.1–15.8 | 9.1–20.3 | 18.4–38.1 |
+| Depth, `depth-mm-delta` | 7.3–33.5 | 7.0–18.4 | 7.5–21.0 | 9.9–31.8 |
+| Segmentation, stateless zstd | 3.5–8.5 | 1.0–2.5 | 1.6–2.9 | 3.7–4.9 |
+
+- **1 GbE:** Start stateless (raw or zstd) for exact results. Use JPEG when
+  stateless lossy RGB fits your workload. Temporal exact RGB did not win here.
+- **100 Mbit/s:** Try H.264 if RGB can be lossy. For depth, benchmark both
+  exact modes against your camera motion; choose the stateless millimetre
+  option if the error is acceptable and independent frames matter.
+- **Wi-Fi:** H.264 helps bandwidth-heavy RGB. Exact temporal RGB and static
+  depth can pay off; moving exact depth may still dominate the control period.
+  For example, single static depth went from 75.1 ms (zstd) to 30.7 ms
+  (XOR) or 9.9 ms (millimetre delta). Keep segmentation frame-local.
+
 ## Performance
 
 Arrays travel as raw attachments next to a small JSON header, with no pickling and

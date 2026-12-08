@@ -17,12 +17,13 @@ from . import wire
 from .errors import RemoteError
 from .protocol import (ADAPTIVE_CODEC, BATCH_END, BATCH_VERSION, CODEC_LINK, DECODE_QUEUE_TIMEOUT,
                        DECODE_QUEUE_VERSION, ELAPSED_TIME_ERROR,
-                       ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION)
+                       ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION, STREAM_VERSION)
 from .transport import Transport, connect
 
 if TYPE_CHECKING:
     from unienv_interface.backends import ComputeBackend
     from .lossless import LinkTuner
+    from .stream_codecs import StreamDecoder
     from .proxies import RemoteDataTransformation, RemoteEnv, RemotePolicy, RemoteWorld, RemoteWorldNode
 
 __all__ = ["RemoteClient", "Subscription", "SubscriptionEvent"]
@@ -31,6 +32,7 @@ _log = logging.getLogger(__name__)
 _LOST = ("Connection to the server was lost; a call in flight may or may not have run on the server")
 
 _decode_deadline: ContextVar[Optional[float]] = ContextVar("unienv_decode_deadline", default=None)
+_stream_decoder: ContextVar[Optional["StreamDecoder"]] = ContextVar("unienv_stream_decoder", default=None)
 
 
 def _unpack_spaces(descriptor: Dict[str, Any]) -> Dict[str, Any]:
@@ -165,6 +167,7 @@ class RemoteClient:
 
     def __init__(self, transport: Transport, *, backend: ComputeBackend = NumpyComputeBackend,
                  device: Optional[Any] = None, timeout: Optional[float] = None,
+                 stream_codecs: Optional[Dict[str, Any]] = None,
                  compress: Optional[Dict[str, str]] = None, lossless: Union[bool, Literal["auto", "always"], None] = None) -> None:
         if compress:
             from .compression import parse_spec
@@ -176,6 +179,26 @@ class RemoteClient:
         self._decode_queue = False
         self._codec_link: Optional[LinkTuner] = None
         offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
+        self._stream_spec = {}
+        self._stream_lock = RLock()
+        self._streams: Dict[str, StreamDecoder] = {}
+        self._stream_resync = set()
+        stream_offer = {}
+        if stream_codecs:
+            from .stream_codecs import parse_spec
+            try:
+                stream_offer = parse_spec(stream_codecs)
+            except ValueError:
+                transport.close()
+                raise
+            if stream_offer:
+                try:
+                    self._decode_budget.configure(self.max_frame_size)
+                except ValueError as exc:
+                    _log.warning("Declining stream compression: %s", exc)
+                    stream_offer = {}
+            if stream_offer:
+                offer["stream_codecs"] = {"version": STREAM_VERSION, "leaves": stream_offer}
         if lossless is None:
             lossless = "auto" if getattr(transport, "non_loopback", False) else False
         if lossless is True:
@@ -218,8 +241,15 @@ class RemoteClient:
             server_limit = hello.get("max_frame_size")
             if type(server_limit) is int and server_limit > 0:
                 self._max_frame_size = min(self._max_frame_size, server_limit)
+            streams = features.get("stream_codecs") if isinstance(features, dict) else None
+            if (stream_offer and type(streams) is dict and type(streams.get("version")) is int
+                    and streams["version"] == STREAM_VERSION):
+                leaves = streams.get("leaves")
+                if type(leaves) is dict and leaves and all(stream_offer.get(k) == v for k, v in leaves.items()):
+                    self._stream_spec = leaves
+                    self.transport._exact_sizes = True
             if self._decode_budget.frame_limit:
-                self._decode_budget.configure(self.max_frame_size if self._lossless is not None else 0)
+                self._decode_budget.configure(self.max_frame_size if self._lossless is not None or self._stream_spec else 0)
         except BaseException:
             self.close()
             raise
@@ -245,12 +275,13 @@ class RemoteClient:
     @classmethod
     def connect(cls, address: str, *, timeout: Optional[float] = None, connect_timeout: float = 10.0,
                 backend: ComputeBackend = NumpyComputeBackend, device: Optional[Any] = None,
-                compress: Optional[Dict[str, str]] = None,
+                compress: Optional[Dict[str, str]] = None, stream_codecs: Optional[Dict[str, Any]] = None,
                 max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
                 lossless: Union[bool, Literal["auto", "always"], None] = None) -> RemoteClient:
         """Connect to ``tcp://host:port``, ``unix:///path`` or ``ws://host:port``.
 
-        ``compress`` opts into lossy compression of server-to-client data, e.g.
+        ``stream_codecs`` opts named observation kinds into ordered codecs;
+        subscriptions remain stateless. ``compress`` opts into lossy compression of server-to-client data, e.g.
         ``{"image": "jpeg:90"}`` JPEG-encodes uint8 image leaves (spaces whose
         ``metadata["kind"] == "image"``) at quality 90. ``max_frame_size`` sets the
         local limit; inspect the connected client's :attr:`max_frame_size` for
@@ -260,7 +291,8 @@ class RemoteClient:
         or ``False`` to disable it.
         """
         transport = connect(address, timeout=connect_timeout, max_frame_size=max_frame_size)
-        return cls(transport, backend=backend, device=device, timeout=timeout, compress=compress, lossless=lossless)
+        return cls(transport, backend=backend, device=device, timeout=timeout, compress=compress, lossless=lossless,
+                   stream_codecs=stream_codecs)
 
     # ------------------------------------------------------------------ requests
 
@@ -371,13 +403,14 @@ class RemoteClient:
         return RemoteClient._response_timeout(target, method, timeout)
 
     def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:
-        if self._lossless is None or not buffers:
+        stream = _stream_decoder.get() if self._stream_spec else None
+        if (self._lossless is None and stream is None) or not buffers:
             return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces)
         reservation = self._decode_budget.reservation(_decode_deadline.get())
         try:
             return wire.restore(message, buffers, self.backend, self.device, lenient_spaces=lenient_spaces,
                                 lossless=self._lossless, max_size=self.max_frame_size,
-                                reserve=reservation.reserve)
+                                reserve=reservation.reserve, stream=stream)
         finally:
             reservation.close()
 
@@ -390,25 +423,67 @@ class RemoteClient:
                  timeout: Union[float, None, str] = "default", lenient_spaces: bool = False) -> Any:
         if target == "" and method == "batch":
             return self._request_batch(args[0])
+        if self._stream_spec and target:
+            with self._stream_lock:
+                self._resync_streams([target])
+                try:
+                    return self._request_one(target, method, args, kwargs, timeout, lenient_spaces)
+                except BaseException:
+                    self._lose_streams([target])
+                    raise
+        return self._request_one(target, method, args, kwargs, timeout, lenient_spaces)
+
+    def _lose_streams(self, targets):
+        for name in targets:
+            self._streams.pop(name, None)
+            if name in self.resources and self.resources[name].get("kind") == "env":
+                self._stream_resync.add(name)
+
+    def _resync_streams(self, targets):
+        names = sorted(set(targets) & self._stream_resync)
+        if names:
+            self._request("", "stream_resync", names, {})
+            self._stream_resync.difference_update(names)
+
+    def _decode_for(self, target, method, message, buffers, *decode_options):
+        if (not self._stream_spec or method not in ("step", "reset", "reload")
+                or self.resources.get(target, {}).get("kind") != "env"):
+            return self._decode_response(message, buffers, *decode_options)
+        from .stream_codecs import StreamDecoder
+        stream = self._streams.get(target)
+        if stream is None:
+            self._streams[target] = stream = StreamDecoder(self._stream_spec)
+        token = _stream_decoder.set(stream)
+        try:
+            value = self._decode_response(message, buffers, *decode_options)
+            stream.finish()
+            return value
+        finally:
+            _stream_decoder.reset(token)
+
+    def _request_one(self, target, method, args, kwargs, timeout, lenient_spaces):
         request_id = next(self._ids)
         timeout = self.timeout if timeout == "default" else timeout
         frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
         pending = _Pending()
         self._send_request(request_id, pending, frame)
-        deadline = monotonic() + timeout if self._lossless is not None and timeout is not None else None
-        if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
+        deadline = monotonic() + timeout if (self._lossless is not None or self._stream_spec) and timeout is not None else None
+        try:
+            if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
+                raise self._response_timeout(target, method, timeout)
+        except BaseException:
             with self._lock:
                 self._pending.pop(request_id, None)
-            raise self._response_timeout(target, method, timeout)
+            raise
         if pending.error is not None:
             raise ConnectionError(str(pending.error))
         if self._decode_queue and pending.message[1] == DECODE_QUEUE_TIMEOUT:
             raise self._decode_admission_error(pending.message, target, method, timeout)
         if deadline is None:
-            return self._decode_response(pending.message, pending.buffers, lenient_spaces)
+            return self._decode_for(target, method, pending.message, pending.buffers, lenient_spaces)
         token = _decode_deadline.set(deadline)
         try:
-            return self._decode_response(pending.message, pending.buffers, lenient_spaces)
+            return self._decode_for(target, method, pending.message, pending.buffers, lenient_spaces)
         except wire._DecodeWaitTimeout:
             raise self._response_timeout(target, method, timeout) from None
         finally:
@@ -458,6 +533,18 @@ class RemoteClient:
             self._shutdown(ConnectionError(_LOST))
 
     def _request_batch(self, calls: Sequence) -> List[Any]:
+        if not self._stream_spec:
+            return self._request_batch_ordered(calls)
+        names = [call[0] for call in calls]
+        with self._stream_lock:
+            self._resync_streams(names)
+            try:
+                return self._request_batch_ordered(calls)
+            except BaseException:
+                self._lose_streams(names)
+                raise
+
+    def _request_batch_ordered(self, calls: Sequence) -> List[Any]:
         request_id = next(self._ids)
         try:
             frame = self._request_frame(request_id, "", "batch", [calls], {}, self.timeout)
@@ -476,7 +563,7 @@ class RemoteClient:
             sent = True
             for index, (target, method, *_) in enumerate(calls):
                 timeout = self.timeout
-                deadline = monotonic() + timeout if self._lossless is not None and timeout is not None else None
+                deadline = monotonic() + timeout if (self._lossless is not None or self._stream_spec) and timeout is not None else None
                 try:
                     reply = pending.replies.get(timeout=timeout)
                 except Empty:
@@ -511,7 +598,7 @@ class RemoteClient:
                     raise ConnectionError("Malformed batch reply")
                 token = _decode_deadline.set(deadline) if deadline is not None else None
                 try:
-                    results.append(self._decode_response(message, buffers))
+                    results.append(self._decode_for(target, method, message, buffers))
                 except wire._DecodeWaitTimeout:
                     error = self._response_timeout(target, method, timeout)
                     error.batch_index = index
@@ -576,6 +663,10 @@ class RemoteClient:
         descriptor = self.resources.get(name)
         if descriptor is None or not descriptor.get("factory"):
             return
+        if self._stream_spec:
+            with self._stream_lock:
+                self._streams.pop(name, None)
+                self._stream_resync.discard(name)
         with self._open_lock:
             if not self.resources[name].get("open"):
                 return
@@ -681,6 +772,9 @@ class RemoteClient:
         self._shutdown(ConnectionError("Client is closed"))
         if current_thread() is not self._reader:
             self._reader.join()
+        with self._stream_lock:
+            self._streams.clear()
+            self._stream_resync.clear()
 
     def __enter__(self) -> RemoteClient:
         return self

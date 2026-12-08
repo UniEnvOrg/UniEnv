@@ -21,3 +21,7 @@ class RemoteError(RuntimeError):
     def __str__(self) -> str:
         text = super().__str__()
         return f"{text}\n\nRemote traceback:\n{self.remote_traceback}" if self.remote_traceback else text
+
+
+class StreamSyncError(ValueError):
+    """An ordered stream lost its reference; the next call requests a keyframe."""

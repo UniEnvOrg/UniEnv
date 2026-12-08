@@ -9,16 +9,16 @@ Host objects with :class:`RemoteServer` and use them through
 from typing import List
 
 from .client import RemoteClient, Subscription, SubscriptionEvent
-from .errors import RemoteError
+from .errors import RemoteError, StreamSyncError
 from .protocol import PROTOCOL_VERSION
 from .proxies import RemoteDataTransformation, RemoteEnv, RemotePolicy, RemoteWorld, RemoteWorldNode
 from .server import RemoteServer
 from .transport import MemoryTransport, StreamTransport, Transport, WebSocketTransport
-from .wire import DEFAULT_MAX_FRAME_SIZE, WireError, set_lossless_decode_budget
+from .wire import DEFAULT_MAX_FRAME_SIZE, StreamCodec, WireError, register_stream_codec, set_lossless_decode_budget
 
 __all__: List[str] = [
     "RemoteServer", "RemoteClient", "RemoteEnv", "RemoteWorld", "RemoteWorldNode", "RemoteDataTransformation",
     "RemotePolicy", "Subscription",
     "SubscriptionEvent", "RemoteError", "WireError", "PROTOCOL_VERSION", "Transport", "StreamTransport",
-    "MemoryTransport", "WebSocketTransport", "DEFAULT_MAX_FRAME_SIZE", "set_lossless_decode_budget",
+    "StreamCodec", "register_stream_codec", "StreamSyncError", "MemoryTransport", "WebSocketTransport", "DEFAULT_MAX_FRAME_SIZE", "set_lossless_decode_budget",
 ]

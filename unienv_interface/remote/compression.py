@@ -23,7 +23,7 @@ from unienv_interface.backends import get_backend_from_tensor
 from unienv_interface.space import DictSpace, TupleSpace
 from unienv_interface.space.spaces.union import UnionSpace
 
-from .wire import ArrayCodec, CodecArray, WireError, _CODECS, register_codec
+from .wire import ArrayCodec, CodecArray, StreamArray, WireError, _CODECS, register_codec
 
 if TYPE_CHECKING:
     from .server import _Resource
@@ -158,7 +158,7 @@ def parse_spec(spec: Any) -> Dict[str, Tuple[str, Dict[str, Any]]]:
 def _leaf(value: Any, space: Any, spec: Dict[str, Tuple[str, Dict[str, Any]]]) -> Any:
     metadata = space.metadata
     kind = metadata.get("kind")
-    if kind not in spec:
+    if kind not in spec or isinstance(value, StreamArray):
         return value
     if not isinstance(value, np.ndarray):
         try:
