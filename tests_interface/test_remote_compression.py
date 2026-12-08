@@ -1908,7 +1908,8 @@ def test_stream_source_validation_waits_for_initial_reset():
     class LazyCamera(OrderedCamera):
         def __init__(self):
             super().__init__()
-            self.observation_space = None  # context is already known
+            self.observation_space = None
+            self.context_space = BoxSpace(B, 0, 255, np.uint8, shape=self.context.shape)
 
         def reset(self, **kwargs):
             self.observation_space = DictSpace(B, {"rgb": image_space(self.obs["rgb"].shape, kind="image", source="wide")})

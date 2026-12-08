@@ -496,9 +496,6 @@ class RemoteClient:
                 self._env_sources[name] = space_sources(self._scoped_sources, outputs)
             known = self._known_stream_sources()
             for name in names:
-                descriptor = self.resources.get(name, {})
-                if descriptor.get("spaces", {}).get("observation_space") is None:
-                    continue  # wait for the env to publish its observation space
                 for kind, available in self._env_sources.get(name, {}).items():
                     key = name, kind
                     if key in self._source_warnings:
