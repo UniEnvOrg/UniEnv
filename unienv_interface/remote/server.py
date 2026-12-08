@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import traceback
-from collections import OrderedDict
 from itertools import count
+from queue import SimpleQueue
 from sys import getsizeof
-from threading import Condition, Event, Lock, Thread, Timer, TIMEOUT_MAX
+from threading import BoundedSemaphore, Condition, Event, Lock, Thread, Timer, TIMEOUT_MAX
 from time import monotonic
 from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
 from urllib.parse import quote
@@ -42,26 +42,42 @@ _log = logging.getLogger(__name__)
 _group_ids = count(1)
 
 
-class _GroupQueue:
-    """FIFO with O(1) removal of expired decode jobs, even behind a busy handler."""
+# Bound lightweight queue entries as well as live compressed payloads. A busy
+# handler may let many rounds of decode jobs expire before it drains the FIFO.
+_MAX_QUEUED_DECODES = 1024
+
+
+class _DecodeSlot:
+    __slots__ = ("item",)
 
     def __init__(self) -> None:
-        self._items = OrderedDict()
-        self._condition = Condition()
+        self.item = None
 
-    def put(self, item: Any, *, key: Optional[object] = None) -> None:
-        with self._condition:
-            self._items[object() if key is None else key] = item
-            self._condition.notify()
 
-    def discard(self, key: object) -> None:
-        with self._condition:
-            self._items.pop(key, None)
+class _GroupQueue(SimpleQueue):
+    """SimpleQueue hand-off for ordinary RPCs; detachable slots for parked decodes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._decode_slots = BoundedSemaphore(_MAX_QUEUED_DECODES)
+
+    def put_decode(self, slot: _DecodeSlot, item: Tuple) -> bool:
+        if not self._decode_slots.acquire(blocking=False):
+            return False
+        slot.item = item
+        self.put(slot)
+        return True
 
     def get(self) -> Any:
-        with self._condition:
-            self._condition.wait_for(lambda: self._items)
-            return self._items.popitem(last=False)[1]
+        take = super().get
+        while True:
+            item = take()
+            if type(item) is not _DecodeSlot:
+                return item
+            item = item.item
+            self._decode_slots.release()
+            if item is not None:
+                return item
 
 
 class _Group:
@@ -224,9 +240,10 @@ def _parsed_size(node: Any, remaining: int) -> int:
 class _ParkedDecode:
     """A group job with a detachable, still-compressed request payload."""
 
-    def __init__(self, group: _Group, request_id: int, payload: Tuple, size: int, retained: int,
+    def __init__(self, request_id: int, payload: Tuple, size: int, retained: int,
                  reservation: wire._DecodeReservation, batch: bool, timeout_reply: bool) -> None:
-        self.group, self.request_id, self.payload = group, request_id, payload
+        self.request_id, self.payload = request_id, payload
+        self.slot = _DecodeSlot()
         self.size, self.retained = size, retained
         self.reservation, self.batch = reservation, batch
         self.timeout_reply = timeout_reply
@@ -293,18 +310,23 @@ class _Connection:
                 except ValueError:
                     wire._unpark(retained)
                     raise
-                job = _ParkedDecode(group, request_id, payload, size, retained,
+                job = _ParkedDecode(request_id, payload, size, retained,
                                     self.decode_budget.reservation(deadline), bool(batch_count), self.decode_queue)
                 self._parked[request_id] = job
                 self._parked_bytes += retained
-                if deadline is not None:
-                    if self._decode_timer is None:
-                        self._decode_timer = Thread(target=self._expire_decodes, name="unienv-remote-decode-deadlines",
-                                                    daemon=True)
-                        self._decode_timer.start()
-                    self._decode_condition.notify()
-                group.queue.put((self._decode_parked, (job,)), key=job)
-                return
+                if group.queue.put_decode(job.slot, (self._decode_parked, (job,))):
+                    if deadline is not None:
+                        if self._decode_timer is None:
+                            self._decode_timer = Thread(target=self._expire_decodes, name="unienv-remote-decode-deadlines",
+                                                        daemon=True)
+                            self._decode_timer.start()
+                        self._decode_condition.notify()
+                    return
+                self._take_parked(job)
+                job.reservation.close()
+                if job.batch:
+                    with self.batch_lock:
+                        self.batch_limits.pop(request_id, None)
         self.send(_error(request_id, RuntimeError("Pending lossless request queue is full")))
 
     def start_batch(self, request_id: int, count: int) -> None:
@@ -314,12 +336,13 @@ class _Connection:
             self.batch_limits[request_id] = count - 1
 
     def _take_parked(self, job: _ParkedDecode) -> Optional[Tuple]:
-        # Caller holds _decode_condition. Expiry and close remove queued jobs
-        # entirely; a worker already holding a job sees its detached payload.
+        # Caller holds _decode_condition. Expiry and close leave only an empty
+        # slot in the FIFO. A worker that took the slot earlier cannot claim
+        # an expired payload; membership is checked under the same lock.
         if self._parked.get(job.request_id) is not job:
             return None
         del self._parked[job.request_id]
-        job.group.queue.discard(job)
+        job.slot.item = None
         self._parked_bytes -= job.retained
         wire._unpark(job.retained)
         payload, job.payload = job.payload, None

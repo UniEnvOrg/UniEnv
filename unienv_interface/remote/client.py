@@ -450,7 +450,7 @@ class RemoteClient:
         if target == "" and method == "batch":
             return self._request_batch(args[0])
         guard = None
-        if self._stream_spec and self._ordered_stream(target, method):
+        if self._ordered_stream(target, method):
             guard = self._stream_guard(target)
             guard.acquire()
         sent = False
@@ -459,10 +459,7 @@ class RemoteClient:
                 self._resync_streams([target])
             request_id = next(self._ids)
             timeout = self.timeout if timeout == "default" else timeout
-            if self._lossless is None:
-                frame = wire.encode([request_id, target, method, args, kwargs], max_size=self._max_frame_size)
-            else:
-                frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
+            frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
             pending = _Pending()
             sent = True
             self._send_request(request_id, pending, frame)

@@ -1311,18 +1311,60 @@ def test_parked_count_cap_and_expired_slots_are_reusable(parked_gate, monkeypatc
         assert err.value.type == "RuntimeError"
         assert client.env("ctl").step("open")[0] == "open"
         group = server._resources["gate"].group
-        assert len(group.queue._items) == 64
+        assert group.queue.qsize() == 64
+        slots = [job.slot for job in host._parked.values()]
         clock += 11
         with host._decode_condition:
             host._decode_condition.notify()
         with received:
             assert received.wait_for(lambda: sum(code == DECODE_QUEUE_TIMEOUT for _, code in replies) == 64, 3)
         assert any(code == ERROR for _, code in replies)
-        assert not host._parked and not group.queue._items and host._parked_bytes == wire._parked_used == 0
+        assert not host._parked and host._parked_bytes == wire._parked_used == 0
+        assert all(slot.item is None for slot in slots)
         _send_lossless_request(client, 200, [item])
         _wait_until(lambda: 200 in host._parked)
         assert not client.closed
     assert wire._parked_used == 0
+
+
+def test_expired_decode_slots_are_bounded_while_the_worker_is_busy(parked_gate, monkeypatch):
+    pytest.importorskip("zstandard")
+    from threading import Event
+
+    from unienv_interface.remote import RemoteError
+    from unienv_interface.remote import server as server_module
+    from unienv_interface.remote.protocol import DECODE_QUEUE_TIMEOUT
+
+    clock = server_module.monotonic()
+    monkeypatch.setattr(server_module, "monotonic", lambda: clock)
+    monkeypatch.setattr(server_module, "_MAX_QUEUED_DECODES", 1)
+    item = np.zeros(512 << 10, np.uint8)
+    with parked_gate(2 << 20) as (server, (client,)):
+        host = server._connections[0]
+        expired = Event()
+        send = host.send
+
+        def observe(frame):
+            if wire.parse(frame[0][1])[:2] == [100, DECODE_QUEUE_TIMEOUT]:
+                expired.set()
+            send(frame)
+
+        host.send = observe
+        _send_lossless_request(client, 100, [item], wait=10)
+        _wait_until(lambda: 100 in host._parked)
+        clock += 11
+        with host._decode_condition:
+            host._decode_condition.notify()
+        assert expired.wait(2)
+        group = server._resources["gate"].group
+        assert group.queue.qsize() == 1  # an empty slot, not the compressed payload
+        calls = [("gate", "step", [item], {})] * 2
+        with pytest.raises(RemoteError, match="Pending lossless request queue is full"):
+            client._batch(calls)
+        assert not host._parked and not host.batch_limits and host._parked_bytes == wire._parked_used == 0
+        assert client.env("ctl").step("still open")[0] == "still open"
+    # Closing the fixture drains the tombstone and terminates the worker.
+    assert group.queue.empty()
 
 
 @pytest.mark.parametrize("process_cap", [False, True], ids=["connection-cap", "process-cap"])
