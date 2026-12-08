@@ -1126,6 +1126,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Compression">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ordered-sensor-stream-codecs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordered sensor stream codecs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -6582,6 +6599,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Compression">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ordered-sensor-stream-codecs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordered sensor stream codecs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -6739,7 +6773,7 @@ execute one at a time, in arrival order. A descriptor's <code>world</code>, <cod
 <code>children</code> links name only objects that are hosted.</p>
 <h2 id="protocol-methods">Protocol methods<a class="headerlink" href="#protocol-methods" title="Permanent link">&para;</a></h2>
 <ul>
-<li><code>hello(version=2, compress=null, factories=false, max_frame_size=null)</code> must be the first request.
+<li><code>hello(version=2, compress=null, factories=false, max_frame_size=null, features={})</code> must be the first request.
   <code>factories=true</code> lists objects hosted with <code>register_factory</code> as <code>{"kind": null, "factory": true}</code>
   stubs, opened with <code>open([name])</code> and released with <code>release([name])</code>; older clients omit it and don't
   see them. <code>max_frame_size</code> is the largest frame the client accepts: a reply that would exceed it
@@ -6802,6 +6836,32 @@ the uint8 array leaves of results whose space has <code>metadata["kind"] == "ima
 is sent as <code>{"__t": "nd", "d": "|u1", "s": shape, "c": "jpeg", "o": {"quality": 90, "layout": ...,
 "format": ...}, "b": [one buffer per image]}</code> (leading dimensions are batch
 dimensions). Clients never compress what they send, and servers reject compressed arrays in requests.</p>
+<h3 id="ordered-sensor-stream-codecs">Ordered sensor stream codecs<a class="headerlink" href="#ordered-sensor-stream-codecs" title="Permanent link">&para;</a></h3>
+<p>A client opts in with <code>features.stream_codecs = {"version": 1, "leaves": {...}}</code>
+in <code>hello</code>. <code>leaves</code> maps a sensor kind (<code>image</code> or <code>depth</code>) to its codec
+options (including <code>codec</code> and <code>key_interval</code>). Version 1 selects by kind only
+and rejects a <code>sources</code> option. For any offer with <code>sources</code>, the client uses
+<strong>version 2</strong> for the whole offer; each <code>sources</code> value is a nonempty list of
+at most 512 distinct, nonempty strings matched exactly and case-sensitively
+against that kind's individual observation or context leaf sources. When all
+applicable spaces are known, the server rejects hello if any requested name
+is unmatched, listing the available sources for its kind. With unknown spaces,
+the server leaves validation to the client as descriptors become available.
+Kind-only clients continue to use version 1.</p>
+<p>A supporting server replies with <code>features.stream_codecs = {"version": ...,
+"leaves": {...}, "max_nvenc_sessions": ...}</code>. <code>leaves</code> is the accepted subset of
+options, unchanged from the client's offer. A client uses ordered codecs only
+if the version matches and the options agree. A peer that only supports v1
+declines the whole v2 offer, including unscoped kinds. The separate <code>compress</code>
+option still applies to leaves not encoded by a stream codec.</p>
+<p>In a negotiated <code>RemoteEnv</code> step, reset, or reload reply, an encoded array
+uses <code>{"__t": "nd", "d": dtype, "s": shape, "t": codec, "o": options, "b": [...]}</code>.
+<code>b</code> holds attachment indexes; <code>o</code> carries the leaf path, reply sequence, key
+flags, and participating rows (or null), plus codec-specific options. Deltas
+require the immediately preceding matching reference. After a gap or error,
+the client can request fresh references with the server-level
+<code>stream_resync</code> call (args: the target-name list; no kwargs). Events,
+requests, and standalone render replies never use ordered codecs.</p>
 <p>Arrays and spaces with a dtype the receiving backend lacks are converted to the closest one it has:
 lossless widening first (<code>float16</code> to <code>float32</code> on backends without <code>float16</code>), else narrowing the way
 JAX without <code>jax_enable_x64</code> does (<code>float64</code> to <code>float32</code>, <code>int64</code> to <code>int32</code>).</p>

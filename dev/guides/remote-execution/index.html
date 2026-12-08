@@ -7207,6 +7207,33 @@ DLPack tensors can stay on the source device for NV12 conversion and NVENC;
 otherwise input is converted on the host. A CPU decoder reconstructs the
 mosaic and the normal backend conversion still applies. H.264 uses chroma
 subsampling, so even a low QP is not bit-exact.</p>
+<p>To select cameras, use an options mapping (not the string shorthand) and
+include a <code>sources</code> list for each kind to restrict:</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="k">with</span> <span class="n">RemoteClient</span><span class="o">.</span><span class="n">connect</span><span class="p">(</span>
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>    <span class="n">address</span><span class="p">,</span>
+<a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>    <span class="n">stream_codecs</span><span class="o">=</span><span class="p">{</span>
+<a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a>        <span class="s2">"image"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"codec"</span><span class="p">:</span> <span class="s2">"rgb-delta"</span><span class="p">,</span> <span class="s2">"sources"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"wrist"</span><span class="p">]},</span>
+<a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>        <span class="s2">"depth"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"codec"</span><span class="p">:</span> <span class="s2">"depth-xor"</span><span class="p">,</span> <span class="s2">"sources"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"wide"</span><span class="p">]},</span>
+<a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>    <span class="p">},</span>
+<a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a><span class="p">)</span> <span class="k">as</span> <span class="n">client</span><span class="p">:</span>
+<a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>    <span class="n">context</span><span class="p">,</span> <span class="n">observation</span><span class="p">,</span> <span class="n">info</span> <span class="o">=</span> <span class="n">client</span><span class="o">.</span><span class="n">env</span><span class="p">(</span><span class="s2">"camera"</span><span class="p">)</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
+</code></pre></div>
+<p>Each entry matches the leaf's own <code>metadata["source"]</code> exactly and
+case-sensitively. A leaf without <code>source</code> never matches. Each kind selects at
+most one codec, so cameras of the same kind share the selected codec options.
+When all spaces are known, hello rejects any unmatched name of that kind,
+including a partial match such as <code>["wrist", "wirst"]</code>. The error lists the
+available sources. If any spaces are deferred, the client checks the spaces it
+receives at hello, when opening a factory, and when spaces are updated (for
+example at the first reset). It warns once per env and kind if the env has
+leaves of that kind but none match, or if it has a match and part of the offer
+is still unmatched across all known envs. An env with no leaves of that kind
+does not warn. <code>client.negotiated_stream_codecs</code> reports only the scoped names
+matched by known spaces, omitting a scoped kind until at least one name matches.
+Unselected leaves can still use the usual JPEG <code>compress</code> option or stateless
+lossless compression. Older servers that only know kind-wide selection
+decline the <strong>whole</strong> ordered stream offer, including any unscoped kinds in
+that offer, and fall back to stateless encoding.</p>
 <p>The <code>stream_codecs</code> hello feature is separate from <code>compress</code>: old peers and
 peers missing an optional dependency use the established raw, JPEG or lossless
 frame path. No temporal encoding applies to actions, component proxies,
@@ -7351,8 +7378,8 @@ TCP call, depending on CPU clocks. These are local measurements, not latency
 estimates for a network link. Run
 <code>python benchmarks/envs/bench_remote.py</code> to measure your setup.</p>
 <h2 id="runnable-examples">Runnable examples<a class="headerlink" href="#runnable-examples" title="Permanent link">&para;</a></h2>
-<div class="language-bash highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>python<span class="w"> </span>examples/remote/environment.py
-<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>python<span class="w"> </span>examples/remote/components.py
+<div class="language-bash highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>python<span class="w"> </span>examples/remote/environment.py
+<a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>python<span class="w"> </span>examples/remote/components.py
 </code></pre></div>
 <p>See the <a href="../../reference/remote-protocol/">protocol reference</a> for the wire format.</p>
 

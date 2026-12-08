@@ -7719,7 +7719,7 @@ released by :meth:<code>release</code>, <code>close()</code> on their proxy, or 
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Copy of the codec options accepted by both peers, by sensor kind.</p>
+                <p>Accepted options by kind, with scoped sources limited to known matches.</p>
               </div>
             </td>
           </tr>
@@ -7829,7 +7829,10 @@ alone if an older server doesn't advertise its limit.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Copy of the codec options accepted by both peers, by sensor kind.</p>
+        <p>Accepted options by kind, with scoped sources limited to known matches.</p>
+<p>A factory's sources count after it is opened; an unresolved env's
+sources count after it publishes its spaces. This report does not
+change the connection's offer or its decoder.</p>
 
     </div>
 
@@ -7877,8 +7880,10 @@ alone if an older server doesn't advertise its limit.</p>
     <div class="doc doc-contents ">
 
         <p>Connect to <code>tcp://host:port</code>, <code>unix:///path</code> or <code>ws://host:port</code>.</p>
-<p><code>stream_codecs</code> opts named observation kinds into ordered codecs;
-subscriptions remain stateless. <code>compress</code> opts into lossy compression of server-to-client data, e.g.
+<p><code>stream_codecs</code> opts named observation kinds into ordered codecs; an
+optional <code>sources</code> list per kind selects exact leaf metadata sources.
+A peer without source filtering declines a scoped offer.
+Subscriptions remain stateless. <code>compress</code> opts into lossy compression of server-to-client data, e.g.
 <code>{"image": "jpeg:90"}</code> JPEG-encodes uint8 image leaves (spaces whose
 <code>metadata["kind"] == "image"</code>) at quality 90. <code>max_frame_size</code> sets the
 local limit; inspect the connected client's :attr:<code>max_frame_size</code> for

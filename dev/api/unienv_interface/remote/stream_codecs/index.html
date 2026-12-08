@@ -2536,6 +2536,28 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#unienv_interface.remote.stream_codecs.space_sources" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;space_sources
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unienv_interface.remote.stream_codecs.source_mismatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;source_mismatch
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -7083,6 +7105,28 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#unienv_interface.remote.stream_codecs.space_sources" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;space_sources
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unienv_interface.remote.stream_codecs.source_mismatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;source_mismatch
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -7177,6 +7221,22 @@
               <td>
                 <div class="doc-md-description">
                   <p>Parse metadata-kind selectors; everything in this offer is JSON-safe.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            space_sources (unienv_interface.remote.stream_codecs.space_sources)" href="#unienv_interface.remote.stream_codecs.space_sources">space_sources</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Collect exact leaf sources by kind, including kinds with unnamed leaves.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            source_mismatch (unienv_interface.remote.stream_codecs.source_mismatch)" href="#unienv_interface.remote.stream_codecs.source_mismatch">source_mismatch</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  
                 </div>
               </td>
             </tr>
@@ -8156,12 +8216,50 @@
 
 
 <a href="#unienv_interface.remote.stream_codecs.parse_spec" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">parse_spec</span><span class="p">(</span><span class="n">spec</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">parse_spec</span><span class="p">(</span><span class="n">spec</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">allow_sources</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
 
         <p>Parse metadata-kind selectors; everything in this offer is JSON-safe.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h2 id="unienv_interface.remote.stream_codecs.space_sources" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">space_sources</span>
+
+
+<a href="#unienv_interface.remote.stream_codecs.space_sources" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">space_sources</span><span class="p">(</span><span class="n">kinds</span><span class="p">,</span> <span class="n">spaces</span><span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Collect exact leaf sources by kind, including kinds with unnamed leaves.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h2 id="unienv_interface.remote.stream_codecs.source_mismatch" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">source_mismatch</span>
+
+
+<a href="#unienv_interface.remote.stream_codecs.source_mismatch" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">source_mismatch</span><span class="p">(</span><span class="n">kind</span><span class="p">,</span> <span class="n">names</span><span class="p">,</span> <span class="n">missing</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">partial</span><span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
 
 
     </div>
