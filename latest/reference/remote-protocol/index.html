@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.3/reference/remote-protocol/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.1.0/reference/remote-protocol/">
       
       
         <link rel="prev" href="../../guides/development/">
@@ -1098,6 +1098,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Protocol methods">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#optional-batch-feature-version-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optional batch feature (version 1)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1108,6 +1125,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Compression">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ordered-sensor-stream-codecs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordered sensor stream codecs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1996,6 +2030,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -2139,6 +2179,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/lossless/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lossless
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../api/unienv_interface/remote/protocol/" class="md-nav__link">
         
   
@@ -2203,6 +2271,62 @@
     
   
     server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/stream_codecs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_codecs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/stream_video/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_video
   
 
     
@@ -6447,6 +6571,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Protocol methods">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#optional-batch-feature-version-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optional batch feature (version 1)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -6457,6 +6598,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Compression">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ordered-sensor-stream-codecs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ordered sensor stream codecs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -6552,6 +6710,12 @@ JSON. Other values are objects with the reserved key <code>"__t"</code>:</p>
 at most 32 non-negative integers; <code>product(shape) * itemsize</code> must equal the buffer
 length. Scalars of a dtype are 0-d arrays. Nesting is limited to 64 levels. Other
 values (objects, strings arrays, structured dtypes, ...) cannot be sent.</p>
+<p>In a <code>space_to_json</code> document, space metadata remains a <code>metadata</code> object if
+all keys are strings. If any key is an integer, the space instead has a
+<code>metadata_entries</code> list of <code>[key, value]</code> pairs. Nested maps in that list are
+<code>{"entries": [...]}</code> objects; lists remain lists. Keys must be strings or
+integers (not booleans). Older peers ignore the optional <code>metadata_entries</code>
+field and can still use the space without those annotations.</p>
 <h2 id="messages">Messages<a class="headerlink" href="#messages" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -6609,13 +6773,16 @@ execute one at a time, in arrival order. A descriptor's <code>world</code>, <cod
 <code>children</code> links name only objects that are hosted.</p>
 <h2 id="protocol-methods">Protocol methods<a class="headerlink" href="#protocol-methods" title="Permanent link">&para;</a></h2>
 <ul>
-<li><code>hello(version=2, compress=null, factories=false, max_frame_size=null)</code> must be the first request.
+<li><code>hello(version=2, compress=null, factories=false, max_frame_size=null, features={})</code> must be the first request.
   <code>factories=true</code> lists objects hosted with <code>register_factory</code> as <code>{"kind": null, "factory": true}</code>
   stubs, opened with <code>open([name])</code> and released with <code>release([name])</code>; older clients omit it and don't
   see them. <code>max_frame_size</code> is the largest frame the client accepts: a reply that would exceed it
   becomes an error for that call, and larger events are skipped for that client (servers use their own
   limit when it is absent). It returns
-  <code>{"version": 2, "resources": {name: descriptor}}</code>. A descriptor has <code>kind</code>
+  <code>{"version": 2, "resources": {name: descriptor}, "max_frame_size": limit}</code>, where <code>limit</code>
+  is the minimum of the server's and the advertised client's ceilings, in bytes including
+  frame headers. Older servers omit the optional response field, and older clients can ignore
+  it; the framing and protocol version are unchanged. A descriptor has <code>kind</code>
   (<code>env</code>, <code>world</code>, <code>node</code>), <code>methods</code>, <code>attributes</code> (<code>name</code>, <code>batch_size</code>, timings,
   <code>render_mode</code>, <code>render_fps</code>, <code>supported_render_modes</code>, <code>has_*</code> signals,
   <code>metadata</code>; only those present), <code>spaces</code> (<code>[version, {observation_space,
@@ -6631,6 +6798,37 @@ execute one at a time, in arrival order. A descriptor's <code>world</code>, <cod
 <p><code>updates</code> (<code>{name: [version, spaces]}</code>) carries spaces that changed since the
 client last saw them; the server checks after <code>reset</code>, <code>reload</code>, <code>reload_stage2</code>,
 <code>after_reset</code> and <code>after_reload</code> calls. Clients ignore updates with a version not newer than theirs.</p>
+<h3 id="optional-batch-feature-version-1">Optional batch feature (version 1)<a class="headerlink" href="#optional-batch-feature-version-1" title="Permanent link">&para;</a></h3>
+<p>A client can offer <code>features={"batch": [1]}</code> in the version-2 <code>hello</code> kwargs.
+A supporting server selects it with <code>features={"batch": 1}</code> and includes an
+opaque integer <code>group</code> in the hosted resource descriptors (and later factory
+<code>open</code> descriptors). No selection means no batching. Group IDs only identify
+shared workers within a server; clients batch only on the same connection.</p>
+<p><code>[id, "", "batch", [calls], {}]</code> contains 1–1024 calls of the form
+<code>[target, method, args, kwargs]</code>. A <code>World.step</code> entry may append <code>true</code> to
+require a non-null elapsed time. All targets must share one group and be
+accessible to the connection. Each method must already be advertised on its
+target; no protocol methods are allowed inside a batch. The server validates
+the calls before executing them in order as one job and stops at the first
+error or when it detects a closed connection between entries.</p>
+<p>Completed calls stream their normal success frames (<code>[id, 0, value, ...]</code>),
+in order, with the batch request ID. Each has the ordinary frame budget,
+compression, space updates and event behavior. The terminal status is
+<code>[id, 3, null]</code> on success or <code>[id, 3, [index, type, message, traceback]]</code>
+on failure. A marked tick returning null ends with
+<code>[id, 3, [index, "missing_elapsed_time"]]</code>. Indices are zero-based;
+validation errors run no prefix, and execution errors can leave a completed
+prefix. A client that has received all the entry results need not wait for the
+success status. A batch is not a transaction.</p>
+<p>A client that stops waiting retires the batch request ID, then sends
+<code>[id, "", "batch_cancel", [batch_request_id, last_index], {}]</code>, using a separate
+request ID for the cancel. The server handles it on the reader thread, returns
+<code>[id, 0, null]</code>, and skips any unstarted entry whose index is greater than
+<code>last_index</code>. The entry at <code>last_index</code> may still run, even if it is queued. The
+cancel is a no-op for an unknown or completed batch on that connection. The
+client does not wait for the acknowledgement and discards late batch replies.
+Cancellation does not close the connection and cannot stop work that started
+before the cancel reached the server. <code>batch_cancel</code> requires the batch feature.</p>
 <h2 id="compression">Compression<a class="headerlink" href="#compression" title="Permanent link">&para;</a></h2>
 <p><code>hello(compress={"image": "jpeg:90"})</code> asks the server to JPEG-encode (quality 90)
 the uint8 array leaves of results whose space has <code>metadata["kind"] == "image"</code>, an
@@ -6638,6 +6836,32 @@ the uint8 array leaves of results whose space has <code>metadata["kind"] == "ima
 is sent as <code>{"__t": "nd", "d": "|u1", "s": shape, "c": "jpeg", "o": {"quality": 90, "layout": ...,
 "format": ...}, "b": [one buffer per image]}</code> (leading dimensions are batch
 dimensions). Clients never compress what they send, and servers reject compressed arrays in requests.</p>
+<h3 id="ordered-sensor-stream-codecs">Ordered sensor stream codecs<a class="headerlink" href="#ordered-sensor-stream-codecs" title="Permanent link">&para;</a></h3>
+<p>A client opts in with <code>features.stream_codecs = {"version": 1, "leaves": {...}}</code>
+in <code>hello</code>. <code>leaves</code> maps a sensor kind (<code>image</code> or <code>depth</code>) to its codec
+options (including <code>codec</code> and <code>key_interval</code>). Version 1 selects by kind only
+and rejects a <code>sources</code> option. For any offer with <code>sources</code>, the client uses
+<strong>version 2</strong> for the whole offer; each <code>sources</code> value is a nonempty list of
+at most 512 distinct, nonempty strings matched exactly and case-sensitively
+against that kind's individual observation or context leaf sources. When all
+applicable spaces are known, the server rejects hello if any requested name
+is unmatched, listing the available sources for its kind. With unknown spaces,
+the server leaves validation to the client as descriptors become available.
+Kind-only clients continue to use version 1.</p>
+<p>A supporting server replies with <code>features.stream_codecs = {"version": ...,
+"leaves": {...}, "max_nvenc_sessions": ...}</code>. <code>leaves</code> is the accepted subset of
+options, unchanged from the client's offer. A client uses ordered codecs only
+if the version matches and the options agree. A peer that only supports v1
+declines the whole v2 offer, including unscoped kinds. The separate <code>compress</code>
+option still applies to leaves not encoded by a stream codec.</p>
+<p>In a negotiated <code>RemoteEnv</code> step, reset, or reload reply, an encoded array
+uses <code>{"__t": "nd", "d": dtype, "s": shape, "t": codec, "o": options, "b": [...]}</code>.
+<code>b</code> holds attachment indexes; <code>o</code> carries the leaf path, reply sequence, key
+flags, and participating rows (or null), plus codec-specific options. Deltas
+require the immediately preceding matching reference. After a gap or error,
+the client can request fresh references with the server-level
+<code>stream_resync</code> call (args: the target-name list; no kwargs). Events,
+requests, and standalone render replies never use ordered codecs.</p>
 <p>Arrays and spaces with a dtype the receiving backend lacks are converted to the closest one it has:
 lossless widening first (<code>float16</code> to <code>float32</code> on backends without <code>float16</code>), else narrowing the way
 JAX without <code>jax_enable_x64</code> does (<code>float64</code> to <code>float32</code>, <code>int64</code> to <code>int32</code>).</p>

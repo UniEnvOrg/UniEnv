@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.3/api/unienv_data/storages/hdf5/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.1.0/api/unienv_data/storages/hdf5/">
       
       
         <link rel="prev" href="../flattened/">
@@ -1897,6 +1897,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -2040,6 +2046,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../unienv_interface/remote/lossless/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lossless
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../unienv_interface/remote/protocol/" class="md-nav__link">
         
   
@@ -2104,6 +2138,62 @@
     
   
     server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../unienv_interface/remote/stream_codecs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_codecs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../unienv_interface/remote/stream_video/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_video
   
 
     
@@ -7738,15 +7828,18 @@ the remaining keys):</p>
 <ul>
 <li>Fixed capacity, no compression, <code>chunks=None</code> (the default): contiguous datasets, the fastest layout for
   per-step appends and random reads.</li>
-<li><code>chunks=None</code> or <code>chunks=True</code> with compression, or an unbounded storage: chunks of whole rows of about
-  <code>CHUNK_TARGET_BYTES</code> (64 KiB), e.g. one 128x128x3 uint8 image or ~2300 7-float rows per chunk, so a row
-  access touches (and decompresses) a single chunk. Compressed files come out somewhat larger than with
-  h5py's sub-row chunk guess, which made every image read decompress dozens of chunks.</li>
-<li>An explicit tuple is used as given, padded with the row shape: <code>chunks=(1,)</code> stores every step in its own
-  chunk (the per-step layout: cheapest single-row writes and reads with compression, worst ratio).</li>
+<li>With compression, <code>chunks=None</code> targets about 16 KiB per chunk of whole rows in new files (or one row when
+  the row itself exceeds 16 KiB). Smaller chunks reduce the work to update part of a chunk at the cost of more
+  chunk metadata, and can increase file size.</li>
+<li>Unbounded uncompressed storage and <code>chunks=True</code> use the whole-row, approximately 64 KiB layout
+  (<code>CHUNK_TARGET_BYTES</code>). A tuple is padded with the row shape: <code>chunks=(16,)</code> groups 16 rows,
+  for example. Existing files retain their layout when opened for reading or appending.</li>
 </ul>
 <p>Compression (<code>"gzip"</code>, <code>"lzf"</code>) trades write and random-read speed for size. For camera images prefer
-<code>VideoStorage</code> (or <code>ImageStorage</code> with JPEG / PNG) over gzip-compressed HDF5; keep low-dim keys uncompressed.</p>
+<code>VideoStorage</code> (or <code>ImageStorage</code> with JPEG / PNG) over gzip-compressed HDF5; keep low-dim keys uncompressed.
+<code>compression="blosc2-lz4"</code> is an opt-in lossless alternative for high-throughput writes. It uses bit shuffle
+on numeric leaves and <code>compression_level=1</code> by default; the <code>unienv[hdf5-fast]</code> extra enables writing and
+reading this filter.</p>
 
 
 
@@ -9234,7 +9327,8 @@ Returns:
 
         <p><code>dataset[index]</code> for a sorted, duplicate-free integer array, without h5py point / fancy selections
 (which build one hyperslab per element and are 10-100x slower than plain slices).
-Dense or small spans are read as one bounding slice; otherwise every run of consecutive rows is one slice read.</p>
+Use one bounding slice when it avoids calls without reading too many extra bytes or chunks; otherwise read
+each run of consecutive rows separately.</p>
 
 
     </div>
@@ -9250,8 +9344,13 @@ Dense or small spans are read as one bounding slice; otherwise every run of cons
 
 <a href="#unienv_data.storages.hdf5.write_rows" class="headerlink" title="Permanent link">&para;</a></h2>
 <div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">write_rows</span><span class="p">(</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">dataset</span><span class="p">:</span> <span class="n"><span title="h5py.Dataset">Dataset</span></span><span class="p">,</span> <span class="n">start</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n">num_rows</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="bool">bool</span></span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">dataset</span><span class="p">:</span> <span class="n"><span title="h5py.Dataset">Dataset</span></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">start</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">value</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">num_rows</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">plan</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="unienv_data.storages.hdf5._RowWritePlan">_RowWritePlan</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="bool">bool</span></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">

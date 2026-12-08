@@ -10,7 +10,7 @@
       
       
       
-        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.0.3/guides/replay-buffers-and-storage/">
+        <link rel="canonical" href="https://unienvorg.github.io/UniEnv/1.1.0/guides/replay-buffers-and-storage/">
       
       
         <link rel="prev" href="../wrappers-and-transformations/">
@@ -893,6 +893,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#publishing-already-written-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Publishing Already-Written Storage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#trajectories-and-samplers" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -911,6 +922,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Practical Advice">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#hdf5-write-performance" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        HDF5 Write Performance
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -2030,6 +2058,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -2173,6 +2207,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/lossless/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lossless
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../api/unienv_interface/remote/protocol/" class="md-nav__link">
         
   
@@ -2237,6 +2299,62 @@
     
   
     server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/stream_codecs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_codecs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/stream_video/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    stream_video
   
 
     
@@ -6507,6 +6625,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#publishing-already-written-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Publishing Already-Written Storage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#trajectories-and-samplers" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6525,6 +6654,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Practical Advice">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#hdf5-write-performance" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        HDF5 Write Performance
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -6686,7 +6832,8 @@
 <li><code>HDF5Storage</code>: HDF5-backed persistence</li>
 <li><code>FlattenedStorage</code>: storage built around flattened samples, often paired with another inner storage</li>
 <li><code>PytorchTensorStorage</code>: tensor or memmap-backed PyTorch storage</li>
-<li><code>NPZStorage</code>: <code>.npz</code>-based storage</li>
+<li><code>NPZStorage</code>: <code>.npz</code>-based storage, compressed by default. Set
+  <code>compressed=False</code> to trade larger files for less CPU spent compressing writes.</li>
 <li><code>ImageStorage</code> and <code>VideoStorage</code>: media-oriented storage</li>
 <li><code>DictStorage</code>: structured composition over multiple sub-storages</li>
 </ul>
@@ -6731,7 +6878,14 @@
 <a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a><span class="p">)</span>
 </code></pre></div>
 <p>Storages per kind (<code>kind_storage_cls</code>, e.g. <code>{"image": VideoStorage}</code>, which then also receives the leaf's declared <code>fps</code>), per key (<code>key_storage_cls</code>) and the default storage (<code>default_storage_cls</code>) are all configurable, as are their keyword arguments. Channel-first or non-uint8 images stay in the default storage. <code>create_dict_storage_from_space</code> creates the <code>DictStorage</code> directly.</p>
-<p>Storages keep the metadata of the space they are given, and <code>ReplayBuffer.dumps</code> / <code>load_from</code> persist it with the rest of the space.</p>
+<p>Storages keep the metadata of the space they are given, and <code>ReplayBuffer.dumps</code> / <code>load_from</code> persist it with the rest of the space. When <code>HDF5Storage.create</code> writes a file, it also stores nonempty space metadata in the <code>unienv_space_metadata</code> attribute of the corresponding groups and datasets, encoded as JSON with key types preserved. The raw HDF5 loader restores these annotations when present and still reads older files without them.</p>
+<h2 id="publishing-already-written-storage">Publishing Already-Written Storage<a class="headerlink" href="#publishing-already-written-storage" title="Permanent link">&para;</a></h2>
+<p>If a recorder writes directly to a <code>SpaceStorage</code> in blocks, it can publish those rows without reading them back or appending them again:</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># storage already contains count rows starting at index zero.</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">from_written_storage</span><span class="p">(</span><span class="n">storage</span><span class="p">,</span> <span class="n">count</span><span class="p">,</span> <span class="n">cache_path</span><span class="o">=</span><span class="n">staging_directory</span><span class="p">)</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="n">rb</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">staging_directory</span><span class="p">)</span>
+</code></pre></div>
+<p>If the storage tracks its own segments (for example, <code>VideoStorage</code>), they must cover exactly the adopted rows and are used by default. Otherwise, the default is one closed segment for all rows (none for an empty storage). To specify boundaries, pass <code>segment_lengths=[...]</code> in order; they must match the storage’s own segments, if present. Adopt each storage into only one buffer. To attach episode records, pass <code>episodes=records</code>, where <code>records</code> is a separate replay buffer with one row per segment in the same order. The step-to-episode IDs are assigned for you. <code>dumps()</code> uses the ordinary replay format; e.g. an HDF5 file already staged as <code>storage.hdf5</code> is flushed in place.</p>
 <h2 id="trajectories-and-samplers">Trajectories And Samplers<a class="headerlink" href="#trajectories-and-samplers" title="Permanent link">&para;</a></h2>
 <p>Beyond single-transition replay:</p>
 <ul>
@@ -6748,6 +6902,13 @@
 <li>existing HDF5 workflows: <code>HDF5Storage</code></li>
 <li>PyTorch-heavy pipelines or memmap tensors: <code>PytorchTensorStorage</code></li>
 <li>image or video artifacts: <code>ImageStorage</code> and <code>VideoStorage</code></li>
+</ul>
+<h3 id="hdf5-write-performance">HDF5 Write Performance<a class="headerlink" href="#hdf5-write-performance" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Set <code>capacity</code> when you know the maximum number of rows: fixed-capacity storage avoids extending every dataset on every write. Unbounded datasets still grow to the exact logical length, with no reserved rows visible to other readers.</li>
+<li>Use contiguous arrays and match the chunk’s row count to your usual <code>extend</code> batch (e.g. <code>chunks=(16,)</code> for 16 rows, or a per-leaf mapping). New compressed files target about 16 KiB per chunk per leaf, rounding down to a whole number of rows (at least one). This puts even mid-size rows over 8 KiB in their own chunks. Per-step recorders that flush after each step can explicitly use <code>chunks=(1,)</code> to avoid recompressing other rows. Smaller chunks reduce recompression on partial writes, but add metadata and can slow contiguous reads and <code>dumps()</code> to a new path. <code>chunks=True</code> retains the approximately 64 KiB whole-row layout. Existing files keep the chunks they were created with.</li>
+<li>Compression is a size/speed trade-off. On a synthetic row with two RGB cameras and float32 depth (about 3 MB total), LZF took about 31 ms per row versus a few ms uncompressed. The default compression selection is unchanged.</li>
+<li>For faster lossless image compression, install <code>unienv[hdf5-fast]</code> and pass <code>compression="blosc2-lz4"</code>. This uses Blosc2 with LZ4; <code>compression_level</code> selects a level from 0 to 9 (default 1), with bit shuffle on numeric leaves. Blosc2/LZ4 still uses more CPU than uncompressed storage. Prefer no compression or larger chunks for small vector leaves: filter overhead can make small-chunk reads and writes slower and files larger. More chunks also increase the work to copy a file in <code>dumps()</code>. The same setting can be applied to individual leaves, e.g. <code>compression={"camera": "blosc2-lz4"}</code>. Every reader of those files needs Blosc2 support. This UniEnv version loads the optional plugin automatically. With older UniEnv versions or raw h5py, install and <code>import hdf5plugin</code> before reading the data.</li>
 </ul>
 
 
