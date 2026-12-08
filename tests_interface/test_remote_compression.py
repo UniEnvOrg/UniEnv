@@ -1674,6 +1674,52 @@ def test_old_peer_falls_back_to_jpeg_and_reconnect_starts_with_keys(monkeypatch)
                 assert frames[-1] and all(meta["seq"] == 0 and all(meta["keys"]) for _, meta, _ in frames[-1])
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_stream_codecs_select_exact_leaf_sources(monkeypatch, legacy):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote.protocol import STREAM_VERSION
+
+    hosted = OrderedCamera()
+    hosted.observation_space = DictSpace(B, {
+        "rgb": image_space(hosted.obs["rgb"].shape, kind="image", source="wrist"),
+        "chw": image_space(hosted.obs["chw"].shape, kind="image", source="wide", layout="CHW"),
+        "gray": image_space(hosted.obs["gray"].shape, kind="image"),
+    })
+    hosted.obs = {key: hosted.obs[key] for key in ("rgb", "chw", "gray", "depth")}
+    with RemoteServer() as server:
+        server.register("camera", hosted)
+        if legacy:
+            protocol = server._protocol_call
+
+            def version_one(connection, method, args, kwargs):
+                if method == "hello":
+                    features = dict(kwargs["features"])
+                    if features["stream_codecs"]["version"] != STREAM_VERSION:
+                        features.pop("stream_codecs")
+                    kwargs = dict(kwargs, features=features)
+                return protocol(connection, method, args, kwargs)
+
+            monkeypatch.setattr(server, "_protocol_call", version_one)
+        with server.connect(stream_codecs={"image": {"codec": "rgb-delta", "sources": ["wrist"]}}) as client:
+            env = client.env("camera")
+            frames = observe_stream(client, monkeypatch)
+            for _ in range(3):
+                out = env.step(None)[0]
+                for leaf in ("rgb", "chw", "gray"):
+                    np.testing.assert_array_equal(out[leaf], hosted.obs[leaf])
+                assert [meta["path"] for _, meta, _ in frames[-1]] == ([] if legacy else [["observation", "rgb"]])
+            expected = {} if legacy else {"image": {"codec": "rgb-delta", "sources": ["wrist"], "key_interval": 60}}
+            assert client.negotiated_stream_codecs == expected
+
+
+@pytest.mark.parametrize("sources", [[], "wrist", [""], ["wrist", "wrist"], [0]])
+def test_stream_codec_source_validation(sources):
+    from unienv_interface.remote.stream_codecs import parse_spec
+
+    with pytest.raises(ValueError, match="sources must be"):
+        parse_spec({"image": {"codec": "rgb-delta", "sources": sources}})
+
+
 def test_stream_feature_off_leaves_request_and_response_bytes_identical(monkeypatch):
     with RemoteServer() as server:
         server.register("camera", OrderedCamera())

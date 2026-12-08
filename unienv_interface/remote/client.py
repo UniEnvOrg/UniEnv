@@ -18,7 +18,7 @@ from . import wire
 from .errors import RemoteError
 from .protocol import (ADAPTIVE_CODEC, BATCH_END, BATCH_VERSION, CODEC_LINK, DECODE_QUEUE_TIMEOUT,
                        DECODE_QUEUE_VERSION, ELAPSED_TIME_ERROR,
-                       ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION, STREAM_VERSION)
+                       ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION, STREAM_SOURCE_VERSION, STREAM_VERSION)
 from .transport import Transport, connect
 
 if TYPE_CHECKING:
@@ -200,7 +200,10 @@ class RemoteClient:
                     _log.warning("Declining stream compression: %s", exc)
                     stream_offer = {}
             if stream_offer:
-                offer["stream_codecs"] = {"version": STREAM_VERSION, "leaves": stream_offer}
+                # A kind-only peer must decline the whole scoped offer rather
+                # than encoding an unselected camera or rejecting hello.
+                version = (STREAM_SOURCE_VERSION if any("sources" in v for v in stream_offer.values()) else STREAM_VERSION)
+                offer["stream_codecs"] = {"version": version, "leaves": stream_offer}
         if lossless is None:
             lossless = "auto" if getattr(transport, "non_loopback", False) else False
         if lossless is True:
@@ -245,7 +248,7 @@ class RemoteClient:
                 self._max_frame_size = min(self._max_frame_size, server_limit)
             streams = features.get("stream_codecs") if isinstance(features, dict) else None
             if (stream_offer and type(streams) is dict and type(streams.get("version")) is int
-                    and streams["version"] == STREAM_VERSION):
+                    and streams["version"] == offer["stream_codecs"]["version"]):
                 leaves = streams.get("leaves")
                 if type(leaves) is dict and leaves and all(stream_offer.get(k) == v for k, v in leaves.items()):
                     self._stream_spec = leaves
@@ -285,8 +288,10 @@ class RemoteClient:
                 lossless: Union[bool, Literal["auto", "always"], None] = None) -> RemoteClient:
         """Connect to ``tcp://host:port``, ``unix:///path`` or ``ws://host:port``.
 
-        ``stream_codecs`` opts named observation kinds into ordered codecs;
-        subscriptions remain stateless. ``compress`` opts into lossy compression of server-to-client data, e.g.
+        ``stream_codecs`` opts named observation kinds into ordered codecs; an
+        optional ``sources`` list per kind selects exact leaf metadata sources.
+        A peer without source filtering declines a scoped offer.
+        Subscriptions remain stateless. ``compress`` opts into lossy compression of server-to-client data, e.g.
         ``{"image": "jpeg:90"}`` JPEG-encodes uint8 image leaves (spaces whose
         ``metadata["kind"] == "image"``) at quality 90. ``max_frame_size`` sets the
         local limit; inspect the connected client's :attr:`max_frame_size` for

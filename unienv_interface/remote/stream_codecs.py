@@ -131,7 +131,7 @@ register_stream_codec("depth-mm", Predictor("depth", quantized=True, temporal=Fa
 register_stream_codec("depth-mm-delta", Predictor("depth", quantized=True))
 
 
-def parse_spec(spec: Any) -> Dict[str, Any]:
+def parse_spec(spec: Any, *, allow_sources: bool = True) -> Dict[str, Any]:
     """Parse metadata-kind selectors; everything in this offer is JSON-safe."""
     if not isinstance(spec, dict) or set(spec) - {"image", "depth"}:
         raise ValueError("stream_codecs must be a mapping of image/depth to a codec name or options")
@@ -146,12 +146,19 @@ def parse_spec(spec: Any) -> Dict[str, Any]:
         if codec is None or codec.kind != kind:
             raise ValueError(f"Unsupported stream codec {name!r} for {kind}")
         extra = {"scale"} if getattr(codec, "quantized", False) else {"encoder", "qp"} if name == "h264" else set()
-        if set(options) - ({"codec", "key_interval"} | extra):
+        if set(options) - ({"codec", "key_interval"} | extra | ({"sources"} if allow_sources else set())):
             raise ValueError(f"Unknown options for {name}")
         interval = options.get("key_interval", 60)
         if type(interval) is not int or not 1 <= interval <= 10000:
             raise ValueError("key_interval must be an integer from 1 to 10000")
         entry = dict(options, key_interval=interval)
+        if "sources" in options:
+            sources = options["sources"]
+            if (not isinstance(sources, (list, tuple)) or not sources or len(sources) > 512
+                    or any(type(source) is not str or not source for source in sources)
+                    or len(set(sources)) != len(sources)):
+                raise ValueError(f"{kind} sources must be a nonempty list of distinct names (up to 512)")
+            entry["sources"] = list(sources)
         if "scale" in extra:
             entry["scale"] = _scale(entry)
         if name == "h264":
@@ -266,6 +273,9 @@ class StreamEncoder:
             nonlocal remaining
             options = self.spec.get(space.metadata.get("kind"))
             if options is None or not hasattr(item, "shape"):
+                return item
+            sources = options.get("sources")
+            if sources is not None and space.metadata.get("source") not in sources:
                 return item
             name = options["codec"]
             codec = _STREAM_CODECS[name]

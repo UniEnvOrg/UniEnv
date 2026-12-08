@@ -410,6 +410,11 @@ otherwise input is converted on the host. A CPU decoder reconstructs the
 mosaic and the normal backend conversion still applies. H.264 uses chroma
 subsampling, so even a low QP is not bit-exact.
 
+To encode only selected cameras, add `"sources": ["wrist"]` to an option
+mapping. Only leaves of that kind with an exact matching `metadata["source"]`
+are encoded. Unselected leaves remain stateless. Peers that support only
+kind-wide selection decline the scoped offer instead of encoding other leaves.
+
 The `stream_codecs` hello feature is separate from `compress`: old peers and
 peers missing an optional dependency use the established raw, JPEG or lossless
 frame path. No temporal encoding applies to actions, component proxies,

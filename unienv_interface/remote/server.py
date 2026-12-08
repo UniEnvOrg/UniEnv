@@ -25,7 +25,7 @@ from .protocol import (ADAPTIVE_CODEC, ATTRIBUTES, BATCH_END, BATCH_VERSION, COD
                        DECODE_QUEUE_VERSION, DEFAULT_DECODE_WAIT, ERROR, EVENT,
                        LOSSLESS_CODEC, MAX_BATCH_CALLS,
                        METHODS, MISSING_ELAPSED_TIME, OK, OPTIONAL_METHODS,
-                       PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES, STREAM_VERSION)
+                       PRIORITIES, PROTOCOL_VERSION, PUBLISHED_METHODS, RESET_METHODS, SPACES, STREAM_SOURCE_VERSION, STREAM_VERSION)
 from .transport import (Listener, MemoryTransport, Transport, _check_send_timeout_supported, _normalize_send_timeout,
                         listen)
 
@@ -908,8 +908,11 @@ class RemoteServer:
                         negotiated["decode_queue"] = DECODE_QUEUE_VERSION
                     offered_stream = kwargs.get("features")
                     if isinstance(offered_stream, dict) and "stream_codecs" in offered_stream:
+                        version = offered_stream["stream_codecs"]
+                        version = version.get("version") if type(version) is dict else None
                         negotiated["stream_codecs"] = {
-                            "version": STREAM_VERSION, "leaves": connection.stream.spec if connection.stream else {},
+                            "version": STREAM_SOURCE_VERSION if version == STREAM_SOURCE_VERSION else STREAM_VERSION,
+                            "leaves": connection.stream.spec if connection.stream else {},
                             "max_nvenc_sessions": self._max_nvenc_sessions if self._stream_allow else 0,
                         }
                     if negotiated:
@@ -995,14 +998,15 @@ class RemoteServer:
                         if adaptive:
                             connection.codec_link = connection.transport._codec_link = LinkTuner(connection.transport)
             offer = features.get("stream_codecs") if isinstance(features, dict) else None
-            if type(offer) is dict and type(offer.get("version")) is int and offer["version"] == STREAM_VERSION:
+            if (type(offer) is dict and type(offer.get("version")) is int
+                    and offer["version"] in (STREAM_VERSION, STREAM_SOURCE_VERSION)):
                 from .stream_codecs import parse_spec, StreamEncoder
                 allow = self._stream_allow
                 offered = offer.get("leaves")
                 if isinstance(offered, dict) and allow is not True:
                     offered = {k: v for k, v in offered.items()
                                if allow and isinstance(v, dict) and type(v.get("codec")) is str and v["codec"] in allow}
-                spec = parse_spec(offered) if allow else {}
+                spec = parse_spec(offered, allow_sources=offer["version"] == STREAM_SOURCE_VERSION) if allow else {}
                 if spec:
                     try:
                         connection.decode_budget.configure(connection.max_frame_size)

@@ -17,6 +17,7 @@ DEFAULT_DECODE_WAIT = 30.0  # legacy peers without a negotiated admission timeou
 CODEC_LINK = 4  # [0, CODEC_LINK, effective receive bytes/sec (0 = raw)]
 DECODE_QUEUE_TIMEOUT = 5  # [request_id, DECODE_QUEUE_TIMEOUT, null]
 STREAM_VERSION: int = 1
+STREAM_SOURCE_VERSION: int = 2
 BATCH_VERSION: int = 1
 MAX_BATCH_CALLS: int = 1024
 
