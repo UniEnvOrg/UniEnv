@@ -399,7 +399,9 @@ Set `{"codec": "h264", "encoder": "auto", "qp": 20}` for NVENC with libx264
 fallback, or `encoder="cpu"` to use libx264 without probing the GPU. An ordered
 reply uses one mosaic per video leaf, not one encoder per environment. A
 masked reset returns only the selected rows but uses the same full-batch
-canvas, so switching back does not reopen the encoder. The encoder replicates
+canvas, so switching back does not reopen the encoder. An image in the reset
+context also retains its encoder between steps, but each reset emits a key.
+The encoder replicates
 tile edges into padding to avoid chroma bleed, and the decoder crops each tile.
 Canvases are at least 160×128. All H.264 encoders tag BT.601 limited range. With PyAV CUDA support and PyTorch, CUDA
 DLPack tensors can stay on the source device for NV12 conversion and NVENC;
@@ -421,7 +423,8 @@ of codec names to allow only those codecs. `max_nvenc_sessions` caps live
 hardware encoders across all connections to that server (default 2, 0 for
 CPU-only). The audited driver used about 556 MiB per session, even for small
 frames, and creating a session adds first-frame latency. At the cap, H.264
-falls back to libx264. Check `client.negotiated_stream_codecs` for the accepted
+falls back to libx264 and logs a warning per affected resource and leaf on that
+connection. Check `client.negotiated_stream_codecs` for the accepted
 options. To extend the protocol, register a `StreamCodec` under the same
 unique name on both peers before connecting. The name identifies its wire
 format; duplicate registrations are rejected.

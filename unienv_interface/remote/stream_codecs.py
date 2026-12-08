@@ -218,13 +218,16 @@ class StreamEncoder:
             self._resources.pop(name, None)
             self._resync.pop(name, None)
 
-    def _fallback(self, resource, path, reason):
+    def _warn_once(self, resource, path, reason, message):
         with self._lock:
             key = (resource.name, path, reason)
             if key in self._warned or len(self._warned) >= 128:
                 return
             self._warned.add(key)
-        _log.warning("Using stateless encoding for %s %r: %s", resource.name, path, reason)
+        _log.warning(message, resource.name, path, reason)
+
+    def _fallback(self, resource, path, reason):
+        self._warn_once(resource, path, reason, "Using stateless encoding for %s %r: %s")
 
     def resync(self, names, cutoff):
         with self._lock:
@@ -251,9 +254,12 @@ class StreamEncoder:
                 del self._resync[resource.name]
                 previous = {}
             current = {}
+            if not reset:
+                # A step cannot carry context. Keep its video encoder for the
+                # next reset, which always emits a key, even with a reused session.
+                current.update((path, base) for path, base in previous.items()
+                               if path[0] == "context" and base[0][0] == "h264")
             self._resources[resource.name] = (current, seq + 1)
-        # The next call can only reference leaves that actually appeared in
-        # this result. Shape/row membership changes force fresh references.
         remaining = max_size
 
         def leaf(item, space, path):
@@ -299,6 +305,8 @@ class StreamEncoder:
                 options["canvas_rows"] = min(_MAX_ROWS, resource.obj.batch_size or 1)
                 options["video_sessions"] = self.video_sessions
                 options["video_unavailable"] = self._video_unavailable
+                options["warn_video_cap"] = lambda: self._warn_once(
+                    resource, path, "NVENC session cap reached", "Using libx264 for %s %r: %s")
             options["force_key"] = force_key
             if force_key and not codec.mosaic:
                 states = ()

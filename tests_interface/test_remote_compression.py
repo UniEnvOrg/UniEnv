@@ -1555,6 +1555,9 @@ def test_stream_gap_error_and_next_request_resync(monkeypatch, interval):
                 env.step(None)
             np.testing.assert_array_equal(env.step(None)[0]["rgb"], hosted.obs["rgb"])
             assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
+            if interval > 1:
+                np.testing.assert_array_equal(env.step(None)[0]["rgb"], hosted.obs["rgb"])
+                assert frames[-1] and all(meta["keys"] == [False] for _, meta, _ in frames[-1])
             with pytest.raises(RemoteError, match="camera stopped"):
                 env.step("error")
             env.step(None)
@@ -1842,7 +1845,84 @@ def test_decoding_streams_does_not_serialize_different_envs():
             assert set(client._streams) == {"one", "two"}
 
 
-def test_server_stream_allowlist_and_nvenc_limit(monkeypatch):
+@pytest.mark.parametrize("batch", [False, True])
+def test_same_env_keeps_lock_until_previous_reply_is_decoded(monkeypatch, batch):
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    decoding, resume, second_started, second_sent = (Event() for _ in range(4))
+    with RemoteServer() as server:
+        server.register("camera", OrderedCamera())
+        with server.connect(stream_codecs={"image": "rgb-delta"}) as client, ThreadPoolExecutor(2) as pool:
+            env = client.env("camera")
+            env.reset()
+            restore, send = client._restore, client.transport.send
+
+            def wait_for_resume(*args, **kwargs):
+                if not decoding.is_set():
+                    decoding.set()
+                    assert resume.wait(5)
+                return restore(*args, **kwargs)
+
+            def record_send(*args):
+                if decoding.is_set() and not resume.is_set():
+                    second_sent.set()
+                return send(*args)
+
+            def second():
+                second_started.set()
+                if batch:
+                    return client._request("", "batch", [[["camera", "step", [None], {}]]], {})[0]
+                return env.step(None)
+
+            monkeypatch.setattr(client, "_restore", wait_for_resume)
+            monkeypatch.setattr(client.transport, "send", record_send)
+            one = pool.submit(env.step, None)
+            assert decoding.wait(3)
+            two = pool.submit(second)
+            try:
+                assert second_started.wait(3)
+                assert not second_sent.wait(.25), "same-env request sent before the first decode completed"
+            finally:
+                resume.set()
+            assert one.result(3)[0]["rgb"].shape == two.result(3)[0]["rgb"].shape
+
+
+def test_h264_reuses_reset_only_context_session(monkeypatch):
+    av = pytest.importorskip("av")
+    if "libx264" not in av.codecs_available:
+        pytest.skip("libx264 unavailable")
+    from unienv_interface.remote import stream_video
+
+    create = stream_video._encoder
+    calls = []
+
+    def encoder(name, *args):
+        calls.append(name)
+        return create("libx264", *args)  # track NVENC admissions without requiring a GPU
+
+    monkeypatch.setattr(stream_video, "_encoder", encoder)
+    fixture = OrderedCamera(4)
+    fixture.context = fixture.obs["rgb"].copy()
+    fixture.context_space = image_space(fixture.context.shape, kind="image")
+    with RemoteServer(max_nvenc_sessions=3) as server:
+        server.register("camera", fixture)
+        with server.connect(stream_codecs={"image": "h264"}) as client:
+            env = client.env("camera")
+            frames = observe_stream(client, monkeypatch)
+            for _ in range(4):
+                context, *_ = env.reset(mask=np.array([True, False, True, False]))
+                close_to(context, fixture.context[[0, 2]], 10)
+                keys = [meta["keys"] for name, meta, _ in frames[-1] if meta["path"] == ["context"]]
+                assert keys == [[True]]
+                env.step(None)
+                assert server._video_sessions.active == 3
+            assert calls == ["h264_nvenc"] * 3
+        _wait_until(lambda: server._video_sessions.active == 0)
+
+
+def test_server_stream_allowlist_and_nvenc_limit(monkeypatch, caplog):
     pytest.importorskip("zstandard")
     av = pytest.importorskip("av")
     if "libx264" not in av.codecs_available:
@@ -1868,6 +1948,11 @@ def test_server_stream_allowlist_and_nvenc_limit(monkeypatch):
                 if allow:
                     assert server._video_sessions.active == 1
                     assert calls.count("h264_nvenc") == 1 and calls.count("libx264") == 3
+                    warnings = [r.message for r in caplog.records if "NVENC session cap reached" in r.message]
+                    assert len(warnings) == 3 and all("Using libx264 for camera" in m for m in warnings)
+                    first.env("camera").step(None)
+                    second.env("camera").step(None)
+                    assert [r.message for r in caplog.records if "NVENC session cap reached" in r.message] == warnings
                 else:
                     assert not calls
             if allow:
@@ -1957,6 +2042,38 @@ def test_stream_decoder_rejects_duplicate_leaf_path_and_rows():
         decoder("rgb-delta", dtype, shape, header, [blob, blob])
     with pytest.raises(wire.WireError, match="Invalid stream leaf"):
         decoder("rgb-delta", dtype, shape, dict(header, path=["b"], rows=[0, 0]), [blob, blob])
+
+
+def test_stream_decoder_rejects_h264_delta_after_canvas_change(monkeypatch):
+    from unienv_interface.remote import StreamSyncError
+    from unienv_interface.remote.stream_codecs import StreamDecoder
+    from unienv_interface.remote.stream_video import H264
+
+    monkeypatch.setattr(H264, "decode", lambda self, blob, dtype, shape, base, key, options:
+                        (np.zeros(shape, dtype), object()))
+    decoder = StreamDecoder({"image": {"codec": "h264"}})
+    shape, dtype = (1, 8, 8, 3), np.dtype("u1")
+    header = {"seq": 0, "rows": [0], "path": ["observation"], "keys": [True],
+              "format": "rgb", "layout": "HWC", "canvas_rows": 1}
+    decoder("h264", dtype, shape, header, [b"unused"])
+    decoder.finish()
+    # Both sizes pad to the same coded dimensions. The decoder still cannot
+    # silently treat a changed canvas layout as the same reference.
+    with pytest.raises(StreamSyncError, match="Missing reference"):
+        decoder("h264", dtype, shape, dict(header, seq=1, keys=[False], canvas_rows=2), [b"unused"])
+
+
+def test_stream_decoder_rejects_mixed_sequences_in_one_reply():
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote.stream_codecs import StreamDecoder, _zstd
+
+    decoder = StreamDecoder({"image": {"codec": "rgb-delta"}})
+    shape, dtype = (2, 2, 3), np.dtype("u1")
+    blobs = [_zstd(np.zeros(shape, dtype))]
+    header = {"seq": 3, "rows": None, "path": ["a"], "keys": [True]}
+    decoder("rgb-delta", dtype, shape, header, blobs)
+    with pytest.raises(wire.WireError, match="Inconsistent stream leaf sequence"):
+        decoder("rgb-delta", dtype, shape, dict(header, seq=4, path=["b"]), blobs)
 
 
 def test_stream_host_invalidates_after_error_and_cancel_without_client_resync(monkeypatch):

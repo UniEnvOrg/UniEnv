@@ -202,6 +202,9 @@ class H264(StreamCodec):
                     if name == "h264_nvenc" and pool is not None:
                         lease = pool.acquire()
                         if lease is None:
+                            warn = options.get("warn_video_cap")
+                            if warn is not None:
+                                warn()
                             continue
                     ctx, index, cu = _encoder(name, geometry, fmt, options["qp"], device_id), 0, None
                     if lease is not None:
