@@ -164,7 +164,7 @@ class LinkTuner:
         now = monotonic()
         # Tiny frames are too noisy to classify a link, but their arrival is
         # evidence the link is active. Keep the last estimate fresh rather
-        # than forcing full raw probes during a stream of small control frames.
+        # than forcing full raw probes when a frame compresses to a few KB.
         reliable = size >= (MIN_WIRE_BYTES if self._incoming_slow else MIN_BYTES) and elapsed > 0
         if not reliable and not self._incoming_slow:
             return

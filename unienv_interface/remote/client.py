@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextvars import ContextVar
 from itertools import count
 from math import isfinite
@@ -15,7 +16,7 @@ from unienv_interface.backends.numpy import NumpyComputeBackend
 from . import wire
 from .errors import RemoteError
 from .protocol import (ADAPTIVE_CODEC, BATCH_END, BATCH_VERSION, CODEC_LINK, DECODE_QUEUE_TIMEOUT,
-                       DECODE_QUEUE_VERSION, DEFAULT_DECODE_WAIT, ELAPSED_TIME_ERROR,
+                       DECODE_QUEUE_VERSION, ELAPSED_TIME_ERROR,
                        ERROR, EVENT, LOSSLESS_CODEC, MISSING_ELAPSED_TIME, OK, PROTOCOL_VERSION)
 from .transport import Transport, connect
 
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = ["RemoteClient", "Subscription", "SubscriptionEvent"]
 
+_log = logging.getLogger(__name__)
 _LOST = ("Connection to the server was lost; a call in flight may or may not have run on the server")
 
 _decode_deadline: ContextVar[Optional[float]] = ContextVar("unienv_decode_deadline", default=None)
@@ -184,8 +186,15 @@ class RemoteClient:
                 raise ValueError('lossless must be None, a bool, "auto", or "always"')
             from .lossless import available
             if available():
-                offer["codecs"] = [ADAPTIVE_CODEC if lossless == "auto" else LOSSLESS_CODEC]
-                offer["decode_queue"] = [DECODE_QUEUE_VERSION]
+                # Reserve the local receive limit before offering the codec.
+                # A peer may lower that limit but need not advertise one at all.
+                try:
+                    self._decode_budget.configure(self.max_frame_size)
+                except ValueError as exc:
+                    _log.warning("Declining lossless compression: %s", exc)
+                else:
+                    offer["codecs"] = [ADAPTIVE_CODEC if lossless == "auto" else LOSSLESS_CODEC]
+                    offer["decode_queue"] = [DECODE_QUEUE_VERSION]
         self._codec_offer = offer.get("codecs")
         self.closed = False
         self._ids = count(1)
@@ -209,8 +218,8 @@ class RemoteClient:
             server_limit = hello.get("max_frame_size")
             if type(server_limit) is int and server_limit > 0:
                 self._max_frame_size = min(self._max_frame_size, server_limit)
-            if self._lossless is not None:
-                self._decode_budget.configure(self.max_frame_size)
+            if self._decode_budget.frame_limit:
+                self._decode_budget.configure(self.max_frame_size if self._lossless is not None else 0)
         except BaseException:
             self.close()
             raise
@@ -346,10 +355,10 @@ class RemoteClient:
         codec, rate = None, None
         if target or method == "batch":
             codec, rate = self._codec_link.encoding() if self._codec_link is not None else (self._lossless, None)
-        wait = None
+        wait = wire._NO_WAIT_FIELD
         if codec and self._decode_queue:
             wait = (min(TIMEOUT_MAX, max(0.0, float(timeout)))
-                    if timeout is not None and isfinite(timeout) else DEFAULT_DECODE_WAIT)
+                    if timeout is not None and isfinite(timeout) else None)
         return wire.encode([request_id, target, method, args, kwargs], max_size=self.max_frame_size,
                            lossless=codec, lossless_rate=rate, lossless_wait=wait,
                            lossless_backoff=self._codec_link.backoff if rate is not None else None)
@@ -359,9 +368,6 @@ class RemoteClient:
                                 timeout: Optional[float]) -> TimeoutError:
         if len(message) != 3 or message[2] is not None:
             raise ConnectionError("Malformed lossless admission response")
-        if timeout is None:
-            return TimeoutError(f"{target or 'server'}.{method}: lossless request was not admitted within "
-                                f"{DEFAULT_DECODE_WAIT:g} s (the call did not run)")
         return RemoteClient._response_timeout(target, method, timeout)
 
     def _restore(self, message: Any, buffers: List[Any], *, lenient_spaces: bool = False) -> Any:

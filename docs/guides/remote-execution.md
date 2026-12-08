@@ -323,9 +323,10 @@ and in-process connections skip it by default.
 
 Attachments below 256 KiB stay raw in either mode; larger ones use Zstandard
 fast mode with byte-shuffling for floats (including depth), but stay raw if the
-codec saves less than 12.5% or the resulting wire frame would be below 128 KiB.
-That floor avoids relying on frames too small for a useful link-speed sample,
-and applies to `always` too. Negotiation is separate from the opt-in JPEG
+codec saves less than 12.5%. The raw attachment size determines eligibility:
+a large blank frame can still compress to a few hundred bytes. Frames below
+128 KiB on the wire do not provide reliable speed samples. Negotiation is
+separate from the opt-in JPEG
 `compress` option. Peers without the matching hello feature or the extra use
 uncompressed frames. Decoded lossless frames must also fit the negotiated
 frame limit. The compressed attachments in one frame can expand in total to
@@ -333,19 +334,25 @@ at most 256× their combined wire size (with a 4 MiB allowance for flat images).
 Outstanding lossless decodes are limited to twice the negotiated frame size
 per connection and four times `DEFAULT_MAX_FRAME_SIZE` across the process.
 Use `unienv_interface.remote.set_lossless_decode_budget(max_bytes)` to tune the
-process-wide cap. It must be at least the largest negotiated lossless frame
-limit in the process. Decode-ready work waits for capacity in FIFO order;
+process-wide cap for each pool: active decodes and parked requests. The cap
+must cover the client's configured receive limit before it offers lossless
+compression and the negotiated frame limit before the server accepts it. If
+it cannot, UniEnv logs a warning and negotiates an uncompressed connection.
+Decode-ready work waits for capacity in FIFO order;
 reservations end before the hosted method runs, so the method can make its own
 remote calls. Arrays already handed to application code are not counted.
 
 While a compressed request waits for its resource group or decode capacity, the
 server keeps it compressed and continues reading control traffic. A parked
 request that misses its admission deadline fails with `TimeoutError` without
-running the hosted method. The deadline uses the client's call timeout, or 30
-seconds for an unlimited call timeout or a peer without deadline negotiation.
+running the hosted method. The deadline uses the client's call timeout;
+`timeout=None` waits indefinitely with peers that support it. For legacy
+peers without deadline negotiation the server uses a 30-second default.
 The server caps each connection's parked queue at 64 requests and four times
-its negotiated frame limit in wire bytes. A full queue rejects further
-compressed requests with a remote error; it does not close the connection.
+its negotiated frame limit, counting compressed wire bytes and the parsed
+JSON object sizes. The process-wide parked pool counts those same bytes
+across servers and connections. A full queue rejects further compressed
+requests with a remote error; it does not close the connection.
 
 `unienv[fast-json]` optionally speeds up compatible JSON envelopes. UniEnv falls
 back to the standard library to preserve v2 bytes and strict parsing.

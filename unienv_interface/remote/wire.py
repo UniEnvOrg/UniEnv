@@ -105,16 +105,17 @@ class FrameBuffers(list):
 _decode_capacity = Condition()
 _decode_limit = 4 * DEFAULT_MAX_FRAME_SIZE
 _decode_used = 0
+_parked_used = 0
 _decode_tickets = deque()
 _decode_connections = WeakSet()
 
 
 def set_lossless_decode_budget(max_bytes: int) -> None:
-    """Set the process-wide cap for outstanding lossless decodes, in bytes.
+    """Set the process-wide cap for each of the lossless decode and parked request pools.
 
     The cap must cover the frame limit of every lossless connection. Configure
     smaller frame limits when using a smaller budget. Already admitted decodes
-    are unaffected, and arrays retained by application code are not counted.
+    and parked requests are unaffected; arrays retained by application code are not counted.
     """
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("Lossless decode budget must be a positive number of bytes")
@@ -124,6 +125,21 @@ def set_lossless_decode_budget(max_bytes: int) -> None:
             raise ValueError("Lossless decode budget must cover every negotiated frame limit")
         _decode_limit = max_bytes
         _decode_capacity.notify_all()
+
+
+def _try_park(size: int) -> bool:
+    global _parked_used
+    with _decode_capacity:
+        if _parked_used + size > _decode_limit:
+            return False
+        _parked_used += size
+        return True
+
+
+def _unpark(size: int) -> None:
+    global _parked_used
+    with _decode_capacity:
+        _parked_used -= size
 
 
 class DecodeBudget:
@@ -142,7 +158,10 @@ class DecodeBudget:
                 raise ValueError(f"Lossless decode budget of {_decode_limit} bytes cannot cover "
                                  f"the negotiated {frame_limit}-byte frame limit")
             self.frame_limit = frame_limit
-            _decode_connections.add(self)
+            if frame_limit:
+                _decode_connections.add(self)
+            else:
+                _decode_connections.discard(self)
 
     def reservation(self, deadline: Optional[float] = None) -> _DecodeReservation:
         return _DecodeReservation(self, deadline)
@@ -403,10 +422,13 @@ def _json_bytes(value: Any, stdlib: bool) -> bytes:
     return _dumps(value).encode()
 
 
+_NO_WAIT_FIELD = object()
+
+
 def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
            lossless: Optional[str] = None, lossless_rate: Optional[int] = None,
            lossless_backoff: Optional[CompressionBackoff] = None,
-           lossless_wait: Optional[float] = None) -> Tuple[List[Any], int]:
+           lossless_wait: Any = _NO_WAIT_FIELD) -> Tuple[List[Any], int]:
     """Encode ``value`` into frame parts ``[header, json, *buffers]`` and the frame size.
 
     Large arrays are attached zero-copy unless ``copy`` is set, so the parts must be
@@ -418,7 +440,7 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
     """
     encoder = _Encoder(copy, lossless, lossless_rate, lossless_backoff)
     node = encoder.value(value, 0)
-    if encoder.saved and lossless_wait is not None:
+    if encoder.saved and lossless_wait is not _NO_WAIT_FIELD:
         node.append(lossless_wait)  # negotiated request-only admission deadline
         encoder.stdlib_json = True
     document = _dumps(node).encode() if _orjson is None else _json_bytes(node, encoder.stdlib_json)
@@ -428,9 +450,8 @@ def encode(value: Any, *, copy: bool = False, max_size: Optional[int] = None,
         header += struct.pack(f"<{len(sizes)}Q", *sizes)
     total = len(header) + len(document) + sum(sizes)
     if encoder.saved:
-        from .lossless import MIN_WIRE_BYTES, expansion_limit
-        if (total < MIN_WIRE_BYTES
-                or encoder.saved + encoder.lossless_bytes > expansion_limit(encoder.lossless_bytes)):
+        from .lossless import expansion_limit
+        if encoder.saved + encoder.lossless_bytes > expansion_limit(encoder.lossless_bytes):
             return encode(value, copy=copy, max_size=max_size)
     if max_size is not None and encoder.saved and total + encoder.saved > max_size:
         # Do not use compression to bypass the frame budget. Near the limit,

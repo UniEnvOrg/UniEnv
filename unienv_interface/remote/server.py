@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import traceback
+from collections import OrderedDict
 from itertools import count
-from queue import SimpleQueue
+from sys import getsizeof
 from threading import Condition, Event, Lock, Thread, Timer, TIMEOUT_MAX
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
@@ -40,12 +41,34 @@ _log = logging.getLogger(__name__)
 _group_ids = count(1)
 
 
+class _GroupQueue:
+    """FIFO with O(1) removal of expired decode jobs, even behind a busy handler."""
+
+    def __init__(self) -> None:
+        self._items = OrderedDict()
+        self._condition = Condition()
+
+    def put(self, item: Any, *, key: Optional[object] = None) -> None:
+        with self._condition:
+            self._items[object() if key is None else key] = item
+            self._condition.notify()
+
+    def discard(self, key: object) -> None:
+        with self._condition:
+            self._items.pop(key, None)
+
+    def get(self) -> Any:
+        with self._condition:
+            self._condition.wait_for(lambda: self._items)
+            return self._items.popitem(last=False)[1]
+
+
 class _Group:
     """One worker thread per registered root object: all its calls run there, serially."""
 
     def __init__(self, label: str) -> None:
         self.id = next(_group_ids)
-        self.queue: SimpleQueue = SimpleQueue()
+        self.queue = _GroupQueue()
         self.resources: List[_Resource] = []
         self.owned: List[Hosted] = []  # registered objects closed with the server
         self.version = 0  # bumped whenever a space of one of the resources changes
@@ -178,13 +201,32 @@ def _error(request_id: Any, exc: BaseException) -> Tuple[List[Any], int]:
     return wire.encode([request_id, ERROR, _error_fields(exc)])
 
 
+def _parsed_size(node: Any, remaining: int) -> int:
+    """Conservatively count retained Python JSON objects, stopping at the cap."""
+    total = 0
+    stack = [iter((node,))]
+    end = object()
+    while stack and total <= remaining:
+        child = next(stack[-1], end)
+        if child is end:
+            stack.pop()
+            continue
+        total += getsizeof(child)
+        if type(child) is list:
+            stack.append(iter(child))
+        elif type(child) is dict:
+            total += sum(map(getsizeof, child))  # keys as well as the mapping and its values
+            stack.append(iter(child.values()))
+    return total
+
+
 class _ParkedDecode:
     """A group job with a detachable, still-compressed request payload."""
 
-    def __init__(self, request_id: int, payload: Tuple, size: int, wire_size: int,
+    def __init__(self, group: _Group, request_id: int, payload: Tuple, size: int, retained: int,
                  reservation: wire._DecodeReservation, batch: bool, timeout_reply: bool) -> None:
-        self.request_id, self.payload = request_id, payload
-        self.size, self.wire_size = size, wire_size
+        self.group, self.request_id, self.payload = group, request_id, payload
+        self.size, self.retained = size, retained
         self.reservation, self.batch = reservation, batch
         self.timeout_reply = timeout_reply
 
@@ -205,7 +247,6 @@ class _Connection:
         self.decode_queue = False
         self._parked: Dict[int, _ParkedDecode] = {}
         self._parked_bytes = 0
-        self._decode_jobs = 0
         self._decode_condition = Condition()
         self._decode_timer: Optional[Thread] = None
         self.batch = False
@@ -230,29 +271,33 @@ class _Connection:
         link = self.codec_link
         return link.encoding() if link is not None else (self.lossless, None)
 
-    def park(self, group: _Group, request_id: int, payload: Tuple, size: int, wire_size: int,
-             deadline: float, batch_count: int = 0) -> None:
+    def park(self, group: _Group, request_id: int, payload: Tuple, size: int, retained: int,
+             deadline: Optional[float], batch_count: int = 0) -> None:
         with self._decode_condition:
             if self.closed:
                 return
             if request_id in self._parked:
                 raise wire.WireError("Request ID already in use")
             # The reader stays available for control frames even under load.
-            # Bound the compressed backlog too; never drop the connection for it.
-            if self._decode_jobs < 64 and self._parked_bytes + wire_size <= 4 * self.max_frame_size:
-                if batch_count:
-                    self.start_batch(request_id, batch_count)
-                job = _ParkedDecode(request_id, payload, size, wire_size,
+            if (len(self._parked) < 64 and self._parked_bytes + retained <= 4 * self.max_frame_size
+                    and wire._try_park(retained)):
+                try:
+                    if batch_count:
+                        self.start_batch(request_id, batch_count)
+                except ValueError:
+                    wire._unpark(retained)
+                    raise
+                job = _ParkedDecode(group, request_id, payload, size, retained,
                                     self.decode_budget.reservation(deadline), bool(batch_count), self.decode_queue)
                 self._parked[request_id] = job
-                self._parked_bytes += wire_size
-                self._decode_jobs += 1
-                if self._decode_timer is None:
-                    self._decode_timer = Thread(target=self._expire_decodes, name="unienv-remote-decode-deadlines",
-                                                daemon=True)
-                    self._decode_timer.start()
-                self._decode_condition.notify()
-                group.queue.put((self._decode_parked, (job,)))
+                self._parked_bytes += retained
+                if deadline is not None:
+                    if self._decode_timer is None:
+                        self._decode_timer = Thread(target=self._expire_decodes, name="unienv-remote-decode-deadlines",
+                                                    daemon=True)
+                        self._decode_timer.start()
+                    self._decode_condition.notify()
+                group.queue.put((self._decode_parked, (job,)), key=job)
                 return
         self.send(_error(request_id, RuntimeError("Pending lossless request queue is full")))
 
@@ -263,27 +308,33 @@ class _Connection:
             self.batch_limits[request_id] = count - 1
 
     def _take_parked(self, job: _ParkedDecode) -> Optional[Tuple]:
-        # Caller holds _decode_condition. Queued tasks retain only the empty
-        # job after expiry or disconnect, never the compressed attachments.
+        # Caller holds _decode_condition. Expiry and close remove queued jobs
+        # entirely; a worker already holding a job sees its detached payload.
         if self._parked.get(job.request_id) is not job:
             return None
         del self._parked[job.request_id]
-        self._parked_bytes -= job.wire_size
+        job.group.queue.discard(job)
+        self._parked_bytes -= job.retained
+        wire._unpark(job.retained)
         payload, job.payload = job.payload, None
         return payload
 
     def _expire_decodes(self) -> None:
         while True:
             with self._decode_condition:
-                self._decode_condition.wait_for(lambda: self.closed or self._parked)
                 if self.closed:
                     return
+                deadlines = [(job.reservation.deadline, job) for job in self._parked.values()
+                             if job.reservation.deadline is not None]
+                if not deadlines:
+                    self._decode_condition.wait()
+                    continue
                 now = monotonic()
-                first = min(job.reservation.deadline for job in self._parked.values())
+                first = min(deadline for deadline, _ in deadlines)
                 if first > now:
                     self._decode_condition.wait(min(first - now, TIMEOUT_MAX))
                     continue
-                expired = [job for job in self._parked.values() if job.reservation.deadline <= now]
+                expired = [job for deadline, job in deadlines if deadline <= now]
                 for job in expired:
                     self._take_parked(job)
                     job.reservation.cancel()
@@ -325,8 +376,6 @@ class _Connection:
             function, call_args = self.send, (_error(job.request_id, exc),)
         finally:
             job.reservation.close()
-            with self._decode_condition:
-                self._decode_jobs -= 1  # includes expired placeholders until the group consumes them
             if job.batch and payload is not None and not keeps_batch:
                 # If still parked, expiry owns this ID. Otherwise only a live
                 # _execute_batch job will clear its own cancellation state.
@@ -778,12 +827,13 @@ class RemoteServer:
         wait = DEFAULT_DECODE_WAIT
         if len(message) == 6:
             wait = message.pop()
-            if (not size or not connection.decode_queue or type(wait) not in (int, float)
-                    or not 0 <= wait <= TIMEOUT_MAX):
+            if (not size or not connection.decode_queue or (wait is not None
+                    and (type(wait) not in (int, float) or not 0 <= wait <= TIMEOUT_MAX))):
                 raise wire.WireError("Invalid lossless request admission timeout")
         if size:
             wire_size = getattr(buffers, "overhead", 8 + 8 * len(buffers)) + sum(map(len, buffers))
-            deadline = received + wait
+            retained = wire_size + _parsed_size(message, 4 * connection.max_frame_size - wire_size)
+            deadline = received + wait if wait is not None else None
         if target == "" and method in ("open", "release"):
             args = connection.restore(message, buffers)[0]
             valid = type(args) is list and len(args) == 1 and type(args[0]) is str
@@ -803,7 +853,7 @@ class RemoteServer:
                     return
                 args = connection, request_id, plan, buffers, LOSSLESS_CODEC if size else None
                 if size:
-                    connection.park(group, request_id, (self._prepare_batch, args), size, wire_size, deadline,
+                    connection.park(group, request_id, (self._prepare_batch, args), size, retained, deadline,
                                     batch_count=len(plan))
                 else:
                     invoke = self._prepare_batch(*args)
@@ -851,7 +901,7 @@ class RemoteServer:
             return
         args = connection, resource, message, buffers, LOSSLESS_CODEC if size else None
         if size:
-            connection.park(resource.group, request_id, (self._prepare_call, args), size, wire_size, deadline)
+            connection.park(resource.group, request_id, (self._prepare_call, args), size, retained, deadline)
         else:
             try:
                 resource.group.queue.put(self._prepare_call(*args))
@@ -896,8 +946,13 @@ class RemoteServer:
                 if adaptive or LOSSLESS_CODEC in codecs:
                     from .lossless import available, LinkTuner
                     if available():
-                        connection.decode_budget.configure(connection.max_frame_size)
-                        connection.lossless = LOSSLESS_CODEC
+                        try:
+                            connection.decode_budget.configure(connection.max_frame_size)
+                        except ValueError as exc:
+                            _log.warning("Declining lossless compression: %s", exc)
+                        else:
+                            connection.lossless = LOSSLESS_CODEC
+                    if connection.lossless is not None:
                         queue_versions = features.get("decode_queue")
                         connection.decode_queue = (isinstance(queue_versions, list) and any(
                             type(v) is int and v == DECODE_QUEUE_VERSION for v in queue_versions))

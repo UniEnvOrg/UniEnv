@@ -12,8 +12,8 @@ LOSSLESS_CODEC = "zstd-shuffle-v1"
 # This hello token opts into link reports. Both modes use LOSSLESS_CODEC on
 # array tags, but a pre-adaptive peer must not mistake an auto offer for always.
 ADAPTIVE_CODEC = "zstd-shuffle-adaptive-v1"
-DECODE_QUEUE_VERSION = 1
-DEFAULT_DECODE_WAIT = 30.0  # legacy peers and clients with no reply timeout
+DECODE_QUEUE_VERSION = 2  # accepts null for unlimited admission waits
+DEFAULT_DECODE_WAIT = 30.0  # legacy peers without a negotiated admission timeout
 CODEC_LINK = 4  # [0, CODEC_LINK, effective receive bytes/sec (0 = raw)]
 DECODE_QUEUE_TIMEOUT = 5  # [request_id, DECODE_QUEUE_TIMEOUT, null]
 BATCH_VERSION: int = 1
