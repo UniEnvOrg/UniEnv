@@ -442,7 +442,8 @@ class RemoteClient:
     @property
     def negotiated_stream_codecs(self) -> Dict[str, Any]:
         """Copy of the codec options accepted by both peers, by sensor kind."""
-        return {kind: dict(options) for kind, options in self._stream_spec.items()}
+        return {kind: {key: list(value) if key == "sources" else value for key, value in options.items()}
+                for kind, options in self._stream_spec.items()}
 
     def _ordered_stream(self, target, method):
         return (self._stream_spec and method in ("step", "reset", "reload")

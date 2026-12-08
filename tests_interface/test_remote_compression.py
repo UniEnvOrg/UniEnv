@@ -1710,6 +1710,9 @@ def test_stream_codecs_select_exact_leaf_sources(monkeypatch, legacy):
                 assert [meta["path"] for _, meta, _ in frames[-1]] == ([] if legacy else [["observation", "rgb"]])
             expected = {} if legacy else {"image": {"codec": "rgb-delta", "sources": ["wrist"], "key_interval": 60}}
             assert client.negotiated_stream_codecs == expected
+            if not legacy:
+                client.negotiated_stream_codecs["image"]["sources"].append("wide")
+                assert client.negotiated_stream_codecs == expected
 
 
 @pytest.mark.parametrize("sources", [[], "wrist", [""], ["wrist", "wrist"], [0]])
