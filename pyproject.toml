@@ -3,11 +3,11 @@ name = "unienv"
 description = "Unified robot environment framework supporting multiple tensor and simulation backends"
 readme = "README.md"
 license = "Apache-2.0"
-version = "1.0.3"
+version = "1.1.0"
 requires-python = ">= 3.10"
 dependencies = [
     "numpy",
-    "xbarray>=1.0.0",
+    "xbarray>=1.1.0",
     "pillow",
     "cloudpickle",
     "pyvers",

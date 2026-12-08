@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 1.1.0 (2026-12-08)
+
+- Requires `xbarray>=1.1.0` for lazy backend loading. The NumPy path no longer imports PyTorch or JAX.
 - Added negotiated, opt-in ordered `RemoteEnv` sensor codecs: exact RGB delta and float-bit depth XOR, millimetre depth with optional temporal prediction, and low-latency H.264 with NVENC or libx264 (`unienv[stream-video]`). Default replies and latest-wins subscriptions remain stateless.
 - Ordered remote sensor codecs accept per-kind `sources` lists to target exact camera sources. Unmatched names fail at hello when all spaces are known; deferred checks warn on the client and its negotiated-codec report lists only matched names. Kind-only servers decline the whole scoped offer.
 - HDF5 replay writes now reuse per-leaf write setup. New compressed datasets target about 16 KiB per whole-row chunk (one row for larger records), and sparse reads avoid scanning excess chunks. Smaller chunks can add file and copy overhead; use `chunks=True` for the old 64 KiB target or `chunks=(k,)` to match write batches. Existing files retain their layouts.
