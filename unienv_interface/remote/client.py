@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import ExitStack
 from contextvars import ContextVar
+from copy import deepcopy
 from itertools import count
 from math import isfinite
 from queue import Empty, SimpleQueue
@@ -256,8 +257,12 @@ class RemoteClient:
             if self._decode_budget.frame_limit:
                 self._decode_budget.configure(self.max_frame_size if self._lossless is not None or self._stream_spec else 0)
             if stream_offer and set(stream_offer) - set(self._stream_spec):
-                _log.warning("Using stateless encoding for unnegotiated stream kinds: %s",
-                             ", ".join(sorted(set(stream_offer) - set(self._stream_spec))))
+                if (offer["stream_codecs"]["version"] == STREAM_SOURCE_VERSION
+                        and (type(streams) is not dict or streams.get("version") != STREAM_SOURCE_VERSION)):
+                    _log.warning("Peer does not support stream sources; using stateless encoding for the whole stream offer")
+                else:
+                    _log.warning("Using stateless encoding for unnegotiated stream kinds: %s",
+                                 ", ".join(sorted(set(stream_offer) - set(self._stream_spec))))
         except BaseException:
             self.close()
             raise
@@ -442,8 +447,7 @@ class RemoteClient:
     @property
     def negotiated_stream_codecs(self) -> Dict[str, Any]:
         """Copy of the codec options accepted by both peers, by sensor kind."""
-        return {kind: {key: list(value) if key == "sources" else value for key, value in options.items()}
-                for kind, options in self._stream_spec.items()}
+        return deepcopy(self._stream_spec)
 
     def _ordered_stream(self, target, method):
         return (self._stream_spec and method in ("step", "reset", "reload")

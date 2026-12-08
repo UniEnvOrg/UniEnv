@@ -410,10 +410,30 @@ otherwise input is converted on the host. A CPU decoder reconstructs the
 mosaic and the normal backend conversion still applies. H.264 uses chroma
 subsampling, so even a low QP is not bit-exact.
 
-To encode only selected cameras, add `"sources": ["wrist"]` to an option
-mapping. Only leaves of that kind with an exact matching `metadata["source"]`
-are encoded. Unselected leaves remain stateless. Peers that support only
-kind-wide selection decline the scoped offer instead of encoding other leaves.
+To select cameras, use an options mapping (not the string shorthand) and
+include a `sources` list for each kind to restrict:
+
+```python
+with RemoteClient.connect(
+    address,
+    stream_codecs={
+        "image": {"codec": "rgb-delta", "sources": ["wrist"]},
+        "depth": {"codec": "depth-xor", "sources": ["wide"]},
+    },
+) as client:
+    context, observation, info = client.env("camera").reset()
+```
+
+Each entry matches the leaf's own `metadata["source"]` exactly and
+case-sensitively. A leaf without `source` never matches. Each kind selects at
+most one codec, so cameras of the same kind share the selected codec options.
+If a list matches no source of its kind, hello fails and names the available
+sources. For factories or envs whose spaces are not yet known, the check is
+instead deferred and warns once per env and kind when its spaces become
+available. Unselected leaves can still use the usual JPEG `compress` option or
+stateless lossless compression. Older peers that only know kind-wide selection
+decline the **whole** ordered stream offer, including any unscoped kinds in
+that offer, and fall back to stateless encoding.
 
 The `stream_codecs` hello feature is separate from `compress`: old peers and
 peers missing an optional dependency use the established raw, JPEG or lossless

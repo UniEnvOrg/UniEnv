@@ -72,7 +72,7 @@ execute one at a time, in arrival order. A descriptor's `world`, `node` and
 
 ## Protocol methods
 
-- `hello(version=2, compress=null, factories=false, max_frame_size=null)` must be the first request.
+- `hello(version=2, compress=null, factories=false, max_frame_size=null, features={})` must be the first request.
   `factories=true` lists objects hosted with `register_factory` as `{"kind": null, "factory": true}`
   stubs, opened with `open([name])` and released with `release([name])`; older clients omit it and don't
   see them. `max_frame_size` is the largest frame the client accepts: a reply that would exceed it
@@ -142,6 +142,35 @@ the uint8 array leaves of results whose space has `metadata["kind"] == "image"`,
 is sent as `{"__t": "nd", "d": "|u1", "s": shape, "c": "jpeg", "o": {"quality": 90, "layout": ...,
 "format": ...}, "b": [one buffer per image]}` (leading dimensions are batch
 dimensions). Clients never compress what they send, and servers reject compressed arrays in requests.
+
+### Ordered sensor stream codecs
+
+A client opts in with `features.stream_codecs = {"version": 1, "leaves": {...}}`
+in `hello`. `leaves` maps a sensor kind (`image` or `depth`) to its codec
+options (including `codec` and `key_interval`). Version 1 selects by kind only
+and rejects a `sources` option. For any offer with `sources`, the client uses
+**version 2** for the whole offer; each `sources` value is a nonempty list of
+at most 512 distinct, nonempty strings matched exactly and case-sensitively
+against that kind's individual observation or context leaf sources. If none
+of a kind's sources match and all applicable spaces are known, the server
+rejects hello and lists the available sources. With as-yet-unknown spaces the
+server defers the check. Kind-only clients continue to use version 1.
+
+A supporting server replies with `features.stream_codecs = {"version": ...,
+"leaves": {...}, "max_nvenc_sessions": ...}`. `leaves` is the accepted subset of
+options, unchanged from the client's offer. A client uses ordered codecs only
+if the version matches and the options agree. A peer that only supports v1
+declines the whole v2 offer, including unscoped kinds. The separate `compress`
+option still applies to leaves not encoded by a stream codec.
+
+In a negotiated `RemoteEnv` step, reset, or reload reply, an encoded array
+uses `{"__t": "nd", "d": dtype, "s": shape, "t": codec, "o": options, "b": [...]}`.
+`b` holds attachment indexes; `o` carries the leaf path, reply sequence, key
+flags, and participating rows (or null), plus codec-specific options. Deltas
+require the immediately preceding matching reference. After a gap or error,
+the client can request fresh references with the server-level
+`stream_resync` call (args: the target-name list; no kwargs). Events,
+requests, and standalone render replies never use ordered codecs.
 
 Arrays and spaces with a dtype the receiving backend lacks are converted to the closest one it has:
 lossless widening first (`float16` to `float32` on backends without `float16`), else narrowing the way

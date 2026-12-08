@@ -655,6 +655,8 @@ class RemoteServer:
                 connection.factories.add(record)
                 resource = record.resource
             group = record.group
+            if connection.stream is not None:
+                connection.stream.check_deferred_sources(resource)
             descriptor = dict(self._descriptor(connection, resource), factory=True)
             frame = wire.encode([request_id, OK, descriptor], max_size=connection.max_frame_size)
             connection.seen[group] = group.version
@@ -1000,7 +1002,7 @@ class RemoteServer:
             offer = features.get("stream_codecs") if isinstance(features, dict) else None
             if (type(offer) is dict and type(offer.get("version")) is int
                     and offer["version"] in (STREAM_VERSION, STREAM_SOURCE_VERSION)):
-                from .stream_codecs import parse_spec, StreamEncoder
+                from .stream_codecs import missing_sources, parse_spec, StreamEncoder
                 allow = self._stream_allow
                 offered = offer.get("leaves")
                 if isinstance(offered, dict) and allow is not True:
@@ -1008,6 +1010,18 @@ class RemoteServer:
                                if allow and isinstance(v, dict) and type(v.get("codec")) is str and v["codec"] in allow}
                 spec = parse_spec(offered, allow_sources=offer["version"] == STREAM_SOURCE_VERSION) if allow else {}
                 if spec:
+                    missing = {}
+                    if any("sources" in options for options in spec.values()):
+                        with self._lock:
+                            hosted = [r.spaces for r in self._resources.values()
+                                      if r.kind == "env" and r.factory is None]
+                            has_factories = bool(self._factories and kwargs.get("factories"))
+                        outputs = [tuple(space for attr, space in zip(SPACES, spaces) if attr != "action_space")
+                                   for spaces in hosted]
+                        unresolved = any(all(space is None for space in env_spaces) for env_spaces in outputs)
+                        missing = missing_sources(spec, (space for env_spaces in outputs for space in env_spaces))
+                        if missing and not (has_factories or unresolved):
+                            raise ValueError("; ".join(missing.values()))
                     try:
                         connection.decode_budget.configure(connection.max_frame_size)
                     except ValueError as exc:
@@ -1020,7 +1034,7 @@ class RemoteServer:
                                 if self._video_sessions is None:
                                     self._video_sessions = VideoSessions(self._max_nvenc_sessions)
                                 sessions = self._video_sessions
-                        connection.stream = StreamEncoder(spec, sessions)
+                        connection.stream = StreamEncoder(spec, sessions, deferred_sources=missing)
                         connection.transport._exact_sizes = True
             connection.batch = (isinstance(versions, list)
                                 and any(type(v) is int and v == BATCH_VERSION for v in versions))
