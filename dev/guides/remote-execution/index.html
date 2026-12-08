@@ -6867,6 +6867,8 @@ address (use port <code>0</code> for a free port). Addresses are <code>tcp://hos
 <code>metadata</code> and timings. Results are converted to the client's backend and device
 (<code>RemoteClient.connect(address, backend=PyTorchComputeBackend, device="cuda")</code>);
 arguments are converted to the hosted object's backend and device on the server.
+Arrays returned by <code>step()</code> are independent of the caller's action buffer and
+are not overwritten by later replies.
 <code>server.connect()</code> returns an in-process client (same wire format, no sockets).</p>
 <p>The protocol has no authentication. Bind to loopback or a trusted network, or
 tunnel it (SSH, VPN).</p>
