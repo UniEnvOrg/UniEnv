@@ -749,9 +749,11 @@ class _Decoder:
             if math.prod(shape) * dtype.itemsize != len(data):
                 raise WireError("Array shape and dtype do not match the buffer length")
             array = np.ndarray(shape, dtype=dtype, buffer=data)
-            # A transport-owned NumPy allocation is already aligned. Shared
-            # slices (or externally supplied ndarray views) still need a check.
-            if dtype.alignment > 1 and not array.flags.aligned:
+            # Shared buffer slices can be misaligned. For complex128 (the
+            # only 16-byte wire dtype), PyTorch needs 16-byte alignment even
+            # when NumPy reports an 8-byte-aligned array as aligned.
+            if (dtype.alignment > 1 and not array.flags.aligned
+                    or dtype.itemsize == 16 and array.ctypes.data % 16):
                 array = array.copy()
         else:
             if codec == LOSSLESS_CODEC:
