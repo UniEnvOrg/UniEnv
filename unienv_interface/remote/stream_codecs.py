@@ -14,7 +14,6 @@ from unienv_interface.space import DictSpace, TupleSpace
 from unienv_interface.space.spaces.union import UnionSpace
 
 from .lossless import _load_zstd, available as zstd_available
-from .protocol import SPACES
 from .wire import StreamArray, StreamCodec, WireError, register_stream_codec, _STREAM_CODECS
 from .errors import StreamSyncError
 
@@ -174,11 +173,9 @@ def parse_spec(spec: Any, *, allow_sources: bool = True) -> Dict[str, Any]:
     return parsed
 
 
-def missing_sources(spec, spaces):
-    """Return a diagnostic for each scoped kind without a match in the given spaces."""
-    available = {kind: set() for kind, options in spec.items() if "sources" in options}
-    if not available:
-        return {}
+def space_sources(kinds, spaces):
+    """Collect exact leaf sources by kind, including kinds with unnamed leaves."""
+    available = {}
 
     def visit(space):
         if isinstance(space, DictSpace):
@@ -187,16 +184,23 @@ def missing_sources(spec, spaces):
         elif isinstance(space, (TupleSpace, UnionSpace)):
             for child in space.spaces:
                 visit(child)
-        elif space is not None and getattr(space, "spaces", None) is None:
-            kind, source = space.metadata.get("kind"), space.metadata.get("source")
-            if isinstance(kind, str) and kind in available and isinstance(source, str):
-                available[kind].add(source)
+        elif getattr(space, "spaces", None) is None:
+            metadata = getattr(space, "metadata", {})
+            kind, source = metadata.get("kind"), metadata.get("source")
+            if isinstance(kind, str) and kind in kinds:
+                names = available.setdefault(kind, set())
+                if isinstance(source, str):
+                    names.add(source)
 
     for space in spaces:
         visit(space)
-    return {kind: (f"No {kind} stream leaves match sources {spec[kind]['sources']!r}; "
-                   f"available {kind} sources: {sorted(names)!r}")
-            for kind, names in available.items() if names.isdisjoint(spec[kind]["sources"])}
+    return available
+
+
+def source_mismatch(kind, names, missing, *, partial):
+    message = (f"Unmatched {kind} stream sources {missing!r}" if partial else
+               f"No {kind} stream leaves match sources {missing!r}")
+    return f"{message}; available {kind} sources: {sorted(names)!r}"
 
 
 def _rows(resource, value, mask, reset, space):
@@ -228,10 +232,8 @@ def _rows(resource, value, mask, reset, space):
 class StreamEncoder:
     """Connection-owned predictor maps, separated by resource and leaf path."""
 
-    def __init__(self, spec, video_sessions=None, *, deferred_sources=()):
+    def __init__(self, spec, video_sessions=None):
         self.spec = spec
-        self._deferred_sources = {kind: spec[kind] for kind in deferred_sources}
-        self._checked_sources = set()
         self.video_sessions = video_sessions
         self._video_unavailable = set()
         self._warned = set()
@@ -264,19 +266,6 @@ class StreamEncoder:
     def _fallback(self, resource, path, reason):
         self._warn_once(resource, path, reason, "Using stateless encoding for %s %r: %s")
 
-    def check_deferred_sources(self, resource):
-        if not self._deferred_sources or resource.kind != "env":
-            return
-        with self._lock:
-            if self.closed or resource.name in self._checked_sources:
-                return
-            spaces = tuple(space for attr, space in zip(SPACES, resource.spaces) if attr != "action_space")
-            if all(space is None for space in spaces):
-                return  # some environments do not expose spaces until reset
-            self._checked_sources.add(resource.name)
-        for reason in missing_sources(self._deferred_sources, spaces).values():
-            _log.warning("%s: %s; using stateless encoding for that kind", resource.name, reason)
-
     def resync(self, names, cutoff):
         with self._lock:
             if not self.closed:
@@ -288,14 +277,12 @@ class StreamEncoder:
             self.closed = True
             self._resources.clear()
             self._resync.clear()
-            self._checked_sources.clear()
 
     def result(self, resource, method, value, mask, max_size, request_id):
         reset = method in ("reset", "reload")
         if resource.kind != "env" or not isinstance(value, tuple) or not (
                 (reset and len(value) == 3) or (method == "step" and len(value) == 5)):
             return value
-        self.check_deferred_sources(resource)
         with self._lock:
             if self.closed:
                 return value

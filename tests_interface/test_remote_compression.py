@@ -1779,7 +1779,11 @@ def test_server_rejects_sources_in_version_one_offer():
             peer.close()
 
 
-def test_unmatched_stream_sources_reject_hello_and_list_available_sources():
+@pytest.mark.parametrize("sources, diagnostic", [
+    (["wirst"], "No image stream leaves match sources"),
+    (["wrist", "wirst"], "Unmatched image stream sources"),
+])
+def test_unmatched_stream_sources_reject_hello_and_list_available_sources(sources, diagnostic):
     pytest.importorskip("zstandard")
     from unienv_interface.remote import RemoteError
 
@@ -1791,44 +1795,120 @@ def test_unmatched_stream_sources_reject_hello_and_list_available_sources():
     hosted.action_space = image_space((1,), kind="image", source="wirst")
     with RemoteServer() as server:
         server.register("camera", hosted)
-        spec = {"image": {"codec": "rgb-delta", "sources": ["wirst"]}}
-        with pytest.raises(RemoteError, match=r"No image stream leaves.*wirst.*available image sources: \[.wide., .wrist.\]") as exc:
+        spec = {"image": {"codec": "rgb-delta", "sources": sources}}
+        with pytest.raises(RemoteError, match=diagnostic) as exc:
             server.connect(stream_codecs=spec)
         assert exc.value.type == "ValueError"
+        assert "['wirst']; available image sources: ['wide', 'wrist']" in exc.value.message
 
 
-def test_stream_sources_defer_validation_for_factory_and_warn_once(caplog, monkeypatch):
+def test_hello_does_not_match_an_image_source_on_a_depth_leaf():
     pytest.importorskip("zstandard")
+    from unienv_interface.remote import RemoteError
+
+    hosted = OrderedCamera()
+    hosted.observation_space = DictSpace(B, {
+        "rgb": image_space(hosted.obs["rgb"].shape, kind="image", source="wide"),
+        "depth": image_space(hosted.obs["depth"].shape, np.float32, kind="depth", source="wrist"),
+    })
+    with RemoteServer() as server:
+        server.register("camera", hosted)
+        with pytest.raises(RemoteError, match=r"No image stream leaves.*wrist.*available image sources: \[.wide.\]"):
+            server.connect(stream_codecs={"image": {"codec": "rgb-delta", "sources": ["wrist"]}})
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_stream_sources_warn_on_client_and_report_factory_matches(monkeypatch, partial):
+    pytest.importorskip("zstandard")
+    from warnings import catch_warnings
+    from unienv_interface.remote import stream_codecs
+
+    # A remote server's log need not be visible to the client.
+    monkeypatch.setattr(stream_codecs._log, "warning", lambda *args: None)
 
     def camera(source):
         hosted = OrderedCamera()
+        hosted.context_space = None
         hosted.observation_space = DictSpace(B, {"rgb": image_space(hosted.obs["rgb"].shape, kind="image", source=source)})
         return hosted
 
     with RemoteServer() as server:
         server.register_factory("near", lambda: camera("wide"))
         server.register_factory("far", lambda: camera("wrist"))
-        spec = {"image": {"codec": "rgb-delta", "sources": ["wrist"]}}
-        with server.connect(stream_codecs=spec) as client:
-            assert client.negotiated_stream_codecs["image"]["sources"] == ["wrist"]
-            near = client.env("near")
+        sources = ["wrist", "wirst"] if partial else ["wirst"]
+        spec = {"image": {"codec": "rgb-delta", "sources": sources}}
+        with connect(server, "tcp", stream_codecs=spec) as client:
+            assert client.negotiated_stream_codecs == {}
+            with pytest.warns(UserWarning, match=r"near.*wirst.*available image sources: \[.wide.\]") as near_warnings:
+                near = client.env("near")
+            assert len(near_warnings) == 1 and client.negotiated_stream_codecs == {}
             frames = observe_stream(client, monkeypatch)
-            for _ in range(3):
-                near.reset()
-                assert frames[-1] == []
-            client.env("far").step(None)
-            assert [meta["path"] for _, meta, _ in frames[-1]] == [["observation", "rgb"]]
-        reports = [r.message for r in caplog.records if "available image sources" in r.message]
-        assert len(reports) == 1 and "near" in reports[0] and "['wide']" in reports[0]
+            with catch_warnings(record=True) as seen:
+                for _ in range(3):
+                    near.reset()
+                    assert frames[-1] == []
+                client.env("near")
+            assert not seen
+            match = "Unmatched" if partial else "No image stream leaves match"
+            with pytest.warns(UserWarning, match=rf"far.*{match}.*wirst.*available image sources: \[.wrist.\]"):
+                far = client.env("far")
+            assert client.negotiated_stream_codecs == (
+                {"image": {"codec": "rgb-delta", "sources": ["wrist"], "key_interval": 60}} if partial else {})
+            far.step(None)
+            assert [meta["path"] for _, meta, _ in frames[-1]] == ([["observation", "rgb"]] if partial else [])
+            far.close()
+            assert client.negotiated_stream_codecs == {}
 
 
-def test_stream_source_validation_waits_for_initial_reset(caplog):
+def test_hello_scoped_sources_may_match_across_multiple_known_envs():
     pytest.importorskip("zstandard")
+    from warnings import catch_warnings
+
+    with RemoteServer() as server:
+        for source in ("wrist", "wide"):
+            camera = OrderedCamera()
+            camera.observation_space = DictSpace(B, {
+                "rgb": image_space(camera.obs["rgb"].shape, kind="image", source=source),
+            })
+            server.register(source, camera)
+        spec = {"image": {"codec": "rgb-delta", "sources": ["wide", "wrist"]}}
+        with catch_warnings(record=True) as seen, server.connect(stream_codecs=spec) as client:
+            assert client.negotiated_stream_codecs["image"]["sources"] == ["wide", "wrist"]
+        assert not seen
+
+
+def test_hello_resources_warn_only_for_present_scoped_kinds():
+    pytest.importorskip("zstandard")
+
+    def camera(kind, source):
+        hosted = OrderedCamera()
+        hosted.context_space = None
+        hosted.observation_space = DictSpace(B, {"rgb": image_space(hosted.obs["rgb"].shape, kind=kind, source=source)})
+        return hosted
+
+    with RemoteServer() as server:
+        server.register("near", camera("image", "wide"))
+        server.register("depth-only", camera("depth", "wide"))
+        server.register_factory("state-only", lambda: camera("state", "wrist"))
+        server.register_factory("far", lambda: camera("image", "wrist"))
+        spec = {"image": {"codec": "rgb-delta", "sources": ["wrist"]}}
+        with pytest.warns(UserWarning, match=r"near.*wrist.*available image sources: \[.wide.\]") as seen:
+            with server.connect(stream_codecs=spec) as client:
+                client.env("state-only")
+                assert client.negotiated_stream_codecs == {}
+                client.env("far")
+                assert client.negotiated_stream_codecs["image"]["sources"] == ["wrist"]
+        assert len(seen) == 1
+
+
+def test_stream_source_validation_waits_for_initial_reset():
+    pytest.importorskip("zstandard")
+    from warnings import catch_warnings
 
     class LazyCamera(OrderedCamera):
         def __init__(self):
             super().__init__()
-            self.observation_space = self.context_space = None
+            self.observation_space = None  # context is already known
 
         def reset(self, **kwargs):
             self.observation_space = DictSpace(B, {"rgb": image_space(self.obs["rgb"].shape, kind="image", source="wide")})
@@ -1836,11 +1916,28 @@ def test_stream_source_validation_waits_for_initial_reset(caplog):
 
     with RemoteServer() as server:
         server.register("lazy", LazyCamera())
-        with server.connect(stream_codecs={"image": {"codec": "rgb-delta", "sources": ["wrist"]}}) as client:
-            assert "available image sources" not in caplog.text
-            for _ in range(2):
-                client.env("lazy").reset()
-            assert caplog.text.count("available image sources: ['wide']") == 1
+        spec = {"image": {"codec": "rgb-delta", "sources": ["wide", "wirst"]}}
+        with catch_warnings(record=True) as before_reset:
+            client = server.connect(stream_codecs=spec)
+            env = client.env("lazy")
+        with client:
+            assert not before_reset and client.negotiated_stream_codecs == {}
+            with pytest.warns(UserWarning, match=r"Unmatched image stream sources.*wirst.*available image sources: \[.wide.\]"):
+                env.reset()
+            with catch_warnings(record=True) as after_reset:
+                env.reset()
+            assert not after_reset
+            assert client.negotiated_stream_codecs["image"]["sources"] == ["wide"]
+
+
+def test_parse_stream_spec_copies_caller_sources():
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote.stream_codecs import parse_spec
+
+    names = ["wrist"]
+    parsed = parse_spec({"image": {"codec": "rgb-delta", "sources": names}})
+    names.append("wide")
+    assert parsed["image"]["sources"] == ["wrist"]
 
 
 @pytest.mark.parametrize("sources", [[], "wrist", [""], ["wrist", "wrist"], [0], list(map(str, range(513)))])

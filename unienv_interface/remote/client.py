@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from contextlib import ExitStack
 from contextvars import ContextVar
 from copy import deepcopy
@@ -182,6 +183,9 @@ class RemoteClient:
         self._codec_link: Optional[LinkTuner] = None
         offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
         self._stream_spec = {}
+        self._scoped_sources = {}
+        self._env_sources = {}
+        self._source_warnings = set()
         self._stream_lock = Lock()  # bookkeeping only, never across an RPC
         self._stream_locks: Dict[str, Any] = {}
         self._streams: Dict[str, StreamDecoder] = {}
@@ -253,6 +257,7 @@ class RemoteClient:
                 leaves = streams.get("leaves")
                 if type(leaves) is dict and leaves and all(stream_offer.get(k) == v for k, v in leaves.items()):
                     self._stream_spec = leaves
+                    self._scoped_sources = {kind: opts["sources"] for kind, opts in leaves.items() if "sources" in opts}
                     self.transport._exact_sizes = True
             if self._decode_budget.frame_limit:
                 self._decode_budget.configure(self.max_frame_size if self._lossless is not None or self._stream_spec else 0)
@@ -272,9 +277,15 @@ class RemoteClient:
         A resource whose spaces this client's backend cannot represent has an ``unavailable``
         entry (the reason); getting its proxy raises ``TypeError``.
         """
-        for descriptor in self.resources.values():
-            if "spaces" in descriptor:
-                _unpack_spaces(descriptor)
+        try:
+            for descriptor in self.resources.values():
+                if "spaces" in descriptor:
+                    _unpack_spaces(descriptor)
+            if self._scoped_sources:
+                self._check_stream_sources(self.resources)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def max_frame_size(self) -> int:
@@ -446,8 +457,62 @@ class RemoteClient:
 
     @property
     def negotiated_stream_codecs(self) -> Dict[str, Any]:
-        """Copy of the codec options accepted by both peers, by sensor kind."""
-        return deepcopy(self._stream_spec)
+        """Accepted options by kind, with scoped sources limited to known matches.
+
+        A factory's sources count after it is opened; an unresolved env's
+        sources count after it publishes its spaces. This report does not
+        change the connection's offer or its decoder.
+        """
+        options = deepcopy(self._stream_spec)
+        if self._scoped_sources:
+            with self._lock:
+                known = self._known_stream_sources()
+            for kind, sources in self._scoped_sources.items():
+                matches = [source for source in sources if source in known[kind]]
+                if matches:
+                    options[kind]["sources"] = matches
+                else:
+                    del options[kind]
+        return options
+
+    def _known_stream_sources(self):
+        available = {kind: set() for kind in self._scoped_sources}
+        for env in self._env_sources.values():
+            for kind, sources in env.items():
+                available[kind].update(sources)
+        return available
+
+    def _check_stream_sources(self, names):
+        from .stream_codecs import source_mismatch, space_sources
+
+        diagnostics = []
+        with self._lock:
+            for name in names:
+                descriptor = self.resources.get(name, {})
+                if descriptor.get("kind") != "env":
+                    continue
+                spaces = descriptor.get("spaces", {})
+                outputs = (spaces.get("observation_space"), spaces.get("context_space"))
+                self._env_sources[name] = space_sources(self._scoped_sources, outputs)
+            known = self._known_stream_sources()
+            for name in names:
+                descriptor = self.resources.get(name, {})
+                if descriptor.get("spaces", {}).get("observation_space") is None:
+                    continue  # wait for the env to publish its observation space
+                for kind, available in self._env_sources.get(name, {}).items():
+                    key = name, kind
+                    if key in self._source_warnings:
+                        continue
+                    sources = self._scoped_sources[kind]
+                    partial = not available.isdisjoint(sources)
+                    # For a heterogeneous fleet, another known env can satisfy
+                    # the rest of a list, but report envs with no match at all.
+                    missing = [source for source in sources if not partial or source not in known[kind]]
+                    if missing:
+                        self._source_warnings.add(key)
+                        diagnostics.append(f"{name!r}: {source_mismatch(kind, available, missing, partial=partial)}")
+        for message in diagnostics:
+            warnings.warn(message, UserWarning, stacklevel=3)
 
     def _ordered_stream(self, target, method):
         return (self._stream_spec and method in ("step", "reset", "reload")
@@ -668,6 +733,8 @@ class RemoteClient:
                 proxy = self._proxies.get(name)
                 if proxy is not None:
                     proxy._set_spaces(spaces)
+        if self._scoped_sources:
+            self._check_stream_sources(updates)
 
     def call(self, name: str, method: str, *args: Any, **kwargs: Any) -> Any:
         """Call an allowed ``method`` of the hosted resource ``name``."""
@@ -694,6 +761,8 @@ class RemoteClient:
             opened["open"] = True
             with self._lock:
                 self.resources[name] = opened
+        if self._scoped_sources:
+            self._check_stream_sources((name,))
 
     def release(self, name: str) -> None:
         """Stop using factory-hosted ``name``: the server closes it once no client uses it.
@@ -717,6 +786,7 @@ class RemoteClient:
             with self._subscribe_lock:
                 with self._lock:
                     self._proxies.pop(name, None)
+                    self._env_sources.pop(name, None)
                     self.resources[name] = dict(self._FACTORY_STUB)
                     subscriptions = self._subscriptions.pop(name, [])
                 for subscription in subscriptions:

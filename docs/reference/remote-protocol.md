@@ -151,10 +151,11 @@ options (including `codec` and `key_interval`). Version 1 selects by kind only
 and rejects a `sources` option. For any offer with `sources`, the client uses
 **version 2** for the whole offer; each `sources` value is a nonempty list of
 at most 512 distinct, nonempty strings matched exactly and case-sensitively
-against that kind's individual observation or context leaf sources. If none
-of a kind's sources match and all applicable spaces are known, the server
-rejects hello and lists the available sources. With as-yet-unknown spaces the
-server defers the check. Kind-only clients continue to use version 1.
+against that kind's individual observation or context leaf sources. When all
+applicable spaces are known, the server rejects hello if any requested name
+is unmatched, listing the available sources for its kind. With unknown spaces,
+the server leaves validation to the client as descriptors become available.
+Kind-only clients continue to use version 1.
 
 A supporting server replies with `features.stream_codecs = {"version": ...,
 "leaves": {...}, "max_nvenc_sessions": ...}`. `leaves` is the accepted subset of

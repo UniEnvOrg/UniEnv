@@ -427,11 +427,17 @@ with RemoteClient.connect(
 Each entry matches the leaf's own `metadata["source"]` exactly and
 case-sensitively. A leaf without `source` never matches. Each kind selects at
 most one codec, so cameras of the same kind share the selected codec options.
-If a list matches no source of its kind, hello fails and names the available
-sources. For factories or envs whose spaces are not yet known, the check is
-instead deferred and warns once per env and kind when its spaces become
-available. Unselected leaves can still use the usual JPEG `compress` option or
-stateless lossless compression. Older peers that only know kind-wide selection
+When all spaces are known, hello rejects any unmatched name of that kind,
+including a partial match such as `["wrist", "wirst"]`. The error lists the
+available sources. If any spaces are deferred, the client checks the spaces it
+receives at hello, when opening a factory, and when spaces are updated (for
+example at the first reset). It warns once per env and kind if the env has
+leaves of that kind but none match, or if it has a match and part of the offer
+is still unmatched across all known envs. An env with no leaves of that kind
+does not warn. `client.negotiated_stream_codecs` reports only the scoped names
+matched by known spaces, omitting a scoped kind until at least one name matches.
+Unselected leaves can still use the usual JPEG `compress` option or stateless
+lossless compression. Older servers that only know kind-wide selection
 decline the **whole** ordered stream offer, including any unscoped kinds in
 that offer, and fall back to stateless encoding.
 
