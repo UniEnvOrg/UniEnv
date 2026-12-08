@@ -278,6 +278,8 @@ _STREAM_CODECS: Dict[str, StreamCodec] = {}
 
 def register_stream_codec(name: str, codec: StreamCodec) -> None:
     """Register a named ordered-stream codec on both peers."""
+    if name in _STREAM_CODECS:
+        raise ValueError(f"Stream codec {name!r} is already registered")
     _STREAM_CODECS[name] = codec
 
 

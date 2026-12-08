@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
 from contextvars import ContextVar
 from itertools import count
 from math import isfinite
@@ -180,7 +181,8 @@ class RemoteClient:
         self._codec_link: Optional[LinkTuner] = None
         offer: Dict[str, Any] = {"batch": [BATCH_VERSION]}
         self._stream_spec = {}
-        self._stream_lock = RLock()
+        self._stream_lock = Lock()  # bookkeeping only, never across an RPC
+        self._stream_locks: Dict[str, Any] = {}
         self._streams: Dict[str, StreamDecoder] = {}
         self._stream_resync = set()
         stream_offer = {}
@@ -250,6 +252,9 @@ class RemoteClient:
                     self.transport._exact_sizes = True
             if self._decode_budget.frame_limit:
                 self._decode_budget.configure(self.max_frame_size if self._lossless is not None or self._stream_spec else 0)
+            if stream_offer and set(stream_offer) - set(self._stream_spec):
+                _log.warning("Using stateless encoding for unnegotiated stream kinds: %s",
+                             ", ".join(sorted(set(stream_offer) - set(self._stream_spec))))
         except BaseException:
             self.close()
             raise
@@ -423,36 +428,53 @@ class RemoteClient:
                  timeout: Union[float, None, str] = "default", lenient_spaces: bool = False) -> Any:
         if target == "" and method == "batch":
             return self._request_batch(args[0])
-        if self._stream_spec and target:
-            with self._stream_lock:
+        if self._stream_spec and target and self._ordered_stream(target, method):
+            with self._stream_guard(target):
                 self._resync_streams([target])
-                try:
-                    return self._request_one(target, method, args, kwargs, timeout, lenient_spaces)
-                except BaseException:
-                    self._lose_streams([target])
-                    raise
+                return self._request_one(target, method, args, kwargs, timeout, lenient_spaces, ordered=True)
         return self._request_one(target, method, args, kwargs, timeout, lenient_spaces)
 
+    @property
+    def negotiated_stream_codecs(self) -> Dict[str, Any]:
+        """Copy of the codec options accepted by both peers, by sensor kind."""
+        return {kind: dict(options) for kind, options in self._stream_spec.items()}
+
+    def _ordered_stream(self, target, method):
+        return (self._stream_spec and method in ("step", "reset", "reload")
+                and self.resources.get(target, {}).get("kind") == "env")
+
+    def _stream_guard(self, name):
+        with self._stream_lock:
+            guard = self._stream_locks.get(name)
+            if guard is None:
+                self._stream_locks[name] = guard = RLock()
+            return guard
+
     def _lose_streams(self, targets):
-        for name in targets:
-            self._streams.pop(name, None)
-            if name in self.resources and self.resources[name].get("kind") == "env":
-                self._stream_resync.add(name)
+        with self._stream_lock:
+            for name in targets:
+                self._streams.pop(name, None)
+                if not self.closed:
+                    self._stream_resync.add(name)
 
     def _resync_streams(self, targets):
-        names = sorted(set(targets) & self._stream_resync)
+        with self._stream_lock:
+            names = sorted(set(targets) & self._stream_resync)
         if names:
             self._request("", "stream_resync", names, {})
-            self._stream_resync.difference_update(names)
+            with self._stream_lock:
+                self._stream_resync.difference_update(names)
 
     def _decode_for(self, target, method, message, buffers, *decode_options):
-        if (not self._stream_spec or method not in ("step", "reset", "reload")
-                or self.resources.get(target, {}).get("kind") != "env"):
+        if not self._ordered_stream(target, method):
             return self._decode_response(message, buffers, *decode_options)
         from .stream_codecs import StreamDecoder
-        stream = self._streams.get(target)
-        if stream is None:
-            self._streams[target] = stream = StreamDecoder(self._stream_spec)
+        with self._stream_lock:
+            stream = self._streams.get(target)
+            if stream is None:
+                stream = StreamDecoder(self._stream_spec)
+                if not self.closed:
+                    self._streams[target] = stream
         token = _stream_decoder.set(stream)
         try:
             value = self._decode_response(message, buffers, *decode_options)
@@ -461,10 +483,18 @@ class RemoteClient:
         finally:
             _stream_decoder.reset(token)
 
-    def _request_one(self, target, method, args, kwargs, timeout, lenient_spaces):
+    def _request_one(self, target, method, args, kwargs, timeout, lenient_spaces, *, ordered=False):
         request_id = next(self._ids)
         timeout = self.timeout if timeout == "default" else timeout
         frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
+        try:
+            return self._request_frame_reply(request_id, frame, target, method, timeout, lenient_spaces)
+        except BaseException:
+            if ordered:
+                self._lose_streams([target])
+            raise
+
+    def _request_frame_reply(self, request_id, frame, target, method, timeout, lenient_spaces):
         pending = _Pending()
         self._send_request(request_id, pending, frame)
         deadline = monotonic() + timeout if (self._lossless is not None or self._stream_spec) and timeout is not None else None
@@ -535,8 +565,10 @@ class RemoteClient:
     def _request_batch(self, calls: Sequence) -> List[Any]:
         if not self._stream_spec:
             return self._request_batch_ordered(calls)
-        names = [call[0] for call in calls]
-        with self._stream_lock:
+        names = sorted({target for target, method, *_ in calls if self._ordered_stream(target, method)})
+        with ExitStack() as locks:
+            for name in names:
+                locks.enter_context(self._stream_guard(name))
             self._resync_streams(names)
             try:
                 return self._request_batch_ordered(calls)
@@ -663,11 +695,13 @@ class RemoteClient:
         descriptor = self.resources.get(name)
         if descriptor is None or not descriptor.get("factory"):
             return
-        if self._stream_spec:
-            with self._stream_lock:
-                self._streams.pop(name, None)
-                self._stream_resync.discard(name)
-        with self._open_lock:
+        with ExitStack() as locks:
+            if self._stream_spec:
+                locks.enter_context(self._stream_guard(name))
+                with self._stream_lock:
+                    self._streams.pop(name, None)
+                    self._stream_resync.discard(name)
+            locks.enter_context(self._open_lock)
             if not self.resources[name].get("open"):
                 return
             with self._subscribe_lock:
@@ -775,6 +809,7 @@ class RemoteClient:
         with self._stream_lock:
             self._streams.clear()
             self._stream_resync.clear()
+            self._stream_locks.clear()
 
     def __enter__(self) -> RemoteClient:
         return self

@@ -9,7 +9,7 @@ from itertools import count
 from sys import getsizeof
 from threading import Condition, Event, Lock, Thread, Timer, TIMEOUT_MAX
 from time import monotonic
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
 from urllib.parse import quote
 
 from unienv_interface.env_base.env import Env
@@ -474,6 +474,9 @@ class RemoteServer:
     Unix and plain WebSocket sockets where supported (see :class:`Transport`). On
     expiry only that connection is closed. ``None`` or positive infinity disables it.
     Set ``lossless=False`` to decline clients' optional lossless codec offers.
+    ``stream_codecs=False`` disables ordered sensor codecs, or pass an allow-list
+    of codec names. ``max_nvenc_sessions`` limits live hardware encoders per
+    server (default 2, 0 selects CPU fallback only).
     """
 
     @property
@@ -487,9 +490,20 @@ class RemoteServer:
         _check_send_timeout_supported(self._send_timeout)
 
     def __init__(self, *, max_frame_size: int = wire.DEFAULT_MAX_FRAME_SIZE,
-                 send_timeout: Optional[float] = 60.0, lossless: bool = True) -> None:
+                 send_timeout: Optional[float] = 60.0, lossless: bool = True,
+                 stream_codecs: Union[bool, Collection[str]] = True, max_nvenc_sessions: int = 2) -> None:
         self.max_frame_size, self.send_timeout = max_frame_size, send_timeout
         self.lossless = lossless
+        if type(max_nvenc_sessions) is not int or max_nvenc_sessions < 0:
+            raise ValueError("max_nvenc_sessions must be a non-negative integer")
+        if not isinstance(stream_codecs, bool):
+            if (not isinstance(stream_codecs, Collection) or isinstance(stream_codecs, str)
+                    or not all(isinstance(name, str) for name in stream_codecs)):
+                raise ValueError("stream_codecs must be a bool or a collection of codec names")
+            stream_codecs = frozenset(stream_codecs)
+        self._stream_allow = stream_codecs
+        self._max_nvenc_sessions = max_nvenc_sessions
+        self._video_sessions = None
         self._resources: Dict[str, _Resource] = {}
         self._factories: Dict[str, _Factory] = {}
         self._names: Dict[int, str] = {}  # id(object) -> resource name
@@ -849,7 +863,7 @@ class RemoteServer:
             else:
                 self._release_use(connection, record)
                 if connection.stream is not None:
-                    connection.stream.invalidate(args[0])
+                    connection.stream.release(args[0])
                 connection.send(wire.encode([request_id, OK, None]))
             return
         if batch:
@@ -892,8 +906,12 @@ class RemoteServer:
                         negotiated["codecs"] = [ADAPTIVE_CODEC if connection.codec_link is not None else LOSSLESS_CODEC]
                     if connection.decode_queue:
                         negotiated["decode_queue"] = DECODE_QUEUE_VERSION
-                    if connection.stream is not None:
-                        negotiated["stream_codecs"] = {"version": STREAM_VERSION, "leaves": connection.stream.spec}
+                    offered_stream = kwargs.get("features")
+                    if isinstance(offered_stream, dict) and "stream_codecs" in offered_stream:
+                        negotiated["stream_codecs"] = {
+                            "version": STREAM_VERSION, "leaves": connection.stream.spec if connection.stream else {},
+                            "max_nvenc_sessions": self._max_nvenc_sessions if self._stream_allow else 0,
+                        }
                     if negotiated:
                         value["features"] = negotiated
                 connection.send(wire.encode([request_id, OK, value], max_size=connection.max_frame_size))
@@ -979,14 +997,26 @@ class RemoteServer:
             offer = features.get("stream_codecs") if isinstance(features, dict) else None
             if type(offer) is dict and type(offer.get("version")) is int and offer["version"] == STREAM_VERSION:
                 from .stream_codecs import parse_spec, StreamEncoder
-                spec = parse_spec(offer.get("leaves"))
+                allow = self._stream_allow
+                offered = offer.get("leaves")
+                if isinstance(offered, dict) and allow is not True:
+                    offered = {k: v for k, v in offered.items()
+                               if allow and isinstance(v, dict) and type(v.get("codec")) is str and v["codec"] in allow}
+                spec = parse_spec(offered) if allow else {}
                 if spec:
                     try:
                         connection.decode_budget.configure(connection.max_frame_size)
                     except ValueError as exc:
                         _log.warning("Declining stream compression: %s", exc)
                     else:
-                        connection.stream = StreamEncoder(spec)
+                        sessions = None
+                        if spec.get("image", {}).get("codec") == "h264":
+                            from .stream_video import VideoSessions
+                            with self._lock:
+                                if self._video_sessions is None:
+                                    self._video_sessions = VideoSessions(self._max_nvenc_sessions)
+                                sessions = self._video_sessions
+                        connection.stream = StreamEncoder(spec, sessions)
                         connection.transport._exact_sizes = True
             connection.batch = (isinstance(versions, list)
                                 and any(type(v) is int and v == BATCH_VERSION for v in versions))

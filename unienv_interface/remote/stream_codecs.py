@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from threading import Lock, local
 from typing import Any, Dict, Optional
@@ -18,6 +19,7 @@ from .errors import StreamSyncError
 
 _MAX_ROWS = 512
 _local = local()
+_log = logging.getLogger(__name__)
 
 
 def _zstd(value):
@@ -81,16 +83,25 @@ class Predictor(StreamCodec):
             absolute = value
         # Copy any source array which a hosted env can mutate on its next tick.
         state = absolute if self.quantized else absolute.copy()
-        key = _zstd(self._shuffle(absolute) if absolute.dtype.itemsize > 1 else absolute)
+        def compressed(data):
+            return _zstd(self._shuffle(data) if data.dtype.itemsize > 1 else data)
+
         if self.temporal and previous is not None:
-            delta = np.bitwise_xor(absolute, previous) if self.kind == "depth" and not self.quantized else np.subtract(absolute, previous, dtype=absolute.dtype.type)
-            # NumPy arithmetic returns native endian. Put the delta in the same
-            # byte order as the reference before shuffling it for the wire.
-            delta = delta.astype(absolute.dtype, copy=False)
-            blob = _zstd(self._shuffle(delta) if delta.dtype.itemsize > 1 else delta)
+            previous_value, key_size = previous
+            delta = (np.bitwise_xor(absolute, previous_value) if self.kind == "depth" and not self.quantized
+                     else np.subtract(absolute, previous_value, dtype=absolute.dtype.type))
+            # NumPy returns native endian; put the delta back in wire byte order.
+            blob = compressed(delta.astype(absolute.dtype, copy=False))
+            # Clearly cheap deltas need only one compression. Compare borderline
+            # ones against an actual key, and refresh the estimate on each key.
+            if len(blob) + 8 <= key_size // 2:
+                return blob, (state, key_size), False
+            key = compressed(absolute)
             if len(blob) + 8 < len(key):
-                return blob, state, False
-        return key, state if self.temporal else None, True
+                return blob, (state, len(key)), False
+        else:
+            key = compressed(absolute)
+        return key, (state, len(key)) if self.temporal else None, True
 
     def decode(self, blob, dtype, shape, previous, key, options):
         bits = np.dtype("<u2") if self.quantized else (np.dtype(dtype.str.replace("f", "u")) if self.kind == "depth" else dtype)
@@ -150,6 +161,8 @@ def parse_spec(spec: Any) -> Dict[str, Any]:
                 raise ValueError("h264 needs encoder='auto' or 'cpu' and qp from 0 to 51")
         if codec.available():
             parsed[kind] = entry
+        else:
+            _log.warning("Stream codec %s unavailable; using stateless encoding for %s", name, kind)
     return parsed
 
 
@@ -182,8 +195,11 @@ def _rows(resource, value, mask, reset, space):
 class StreamEncoder:
     """Connection-owned predictor maps, separated by resource and leaf path."""
 
-    def __init__(self, spec):
+    def __init__(self, spec, video_sessions=None):
         self.spec = spec
+        self.video_sessions = video_sessions
+        self._video_unavailable = set()
+        self._warned = set()
         self._lock = Lock()
         self._resources = {}
         self._resync = {}
@@ -196,6 +212,19 @@ class StreamEncoder:
             prior = self._resources.get(name)
             if prior is not None:
                 self._resources[name] = ({}, prior[1])
+
+    def release(self, name):
+        with self._lock:
+            self._resources.pop(name, None)
+            self._resync.pop(name, None)
+
+    def _fallback(self, resource, path, reason):
+        with self._lock:
+            key = (resource.name, path, reason)
+            if key in self._warned or len(self._warned) >= 128:
+                return
+            self._warned.add(key)
+        _log.warning("Using stateless encoding for %s %r: %s", resource.name, path, reason)
 
     def resync(self, names, cutoff):
         with self._lock:
@@ -239,26 +268,37 @@ class StreamEncoder:
             shape = tuple(item.shape)
             if ((rows is None and getattr(resource.obj, "batch_size", None) is not None)
                     or (rows is not None and (not rows or len(rows) > _MAX_ROWS))):
+                if rows != ():
+                    self._fallback(resource, path, "unsupported batch shape or more than 512 rows")
                 return item
             if not isinstance(item, np.ndarray) and not codec.device_input:
                 try:
                     item = np.asarray(get_backend_from_tensor(item).to_numpy(item))
                 except (TypeError, ValueError, RuntimeError, AttributeError):
+                    self._fallback(resource, path, "cannot convert the array")
                     return item
             try:
                 dtype = np.dtype(item.dtype if isinstance(item, np.ndarray) else str(item.dtype).split(".")[-1])
             except TypeError:
+                self._fallback(resource, path, "unsupported dtype")
                 return item
             if not shape or math.prod(shape) == 0 or not codec.supports(dtype, shape[1:] if rows is not None else shape, options):
+                self._fallback(resource, path, "unsupported dtype or shape")
                 return item
             size = math.prod(shape) * dtype.itemsize
             if size > remaining:
+                self._fallback(resource, path, "decoded frame limit")
                 return item
             remaining -= size
             identity = (name, dtype.str, shape, rows, options["layout"], options["format"])
             base = previous.get(path)
-            force_key = reset or seq % options["key_interval"] == 0
-            states = base[1] if base is not None and base[0] == identity else ()
+            same = base is not None and base[0] == identity
+            force_key = reset or not same or seq % options["key_interval"] == 0
+            states = base[1] if same or (base is not None and name == "h264") else ()
+            if name == "h264":
+                options["canvas_rows"] = min(_MAX_ROWS, resource.obj.batch_size or 1)
+                options["video_sessions"] = self.video_sessions
+                options["video_unavailable"] = self._video_unavailable
             options["force_key"] = force_key
             if force_key and not codec.mosaic:
                 states = ()
@@ -268,7 +308,8 @@ class StreamEncoder:
             for i, row in enumerate(values):
                 coded = codec.encode(row, states[i] if states else None, options)
                 if coded is None:
-                    return item  # preserve invalid depth exactly via the stateless path
+                    self._fallback(resource, path, f"{name} declined the input or its encoder is unavailable")
+                    return item
                 blob, state, key = coded
                 result.append(blob)
                 keys.append(key)
@@ -277,8 +318,9 @@ class StreamEncoder:
                 current[path] = identity, next_states
             meta = {"path": list(path), "seq": seq, "keys": keys, "rows": list(rows) if rows is not None else None,
                     "layout": options["layout"], "format": options["format"]}
-            if "scale" in options:
-                meta["scale"] = options["scale"]
+            for key in ("scale", "canvas_rows"):
+                if key in options:
+                    meta[key] = options[key]
             return StreamArray(dtype, shape, name, meta, result)
 
         if reset:
@@ -336,7 +378,7 @@ class StreamDecoder:
         if (len(blobs) != count or len(keys) != count or not codec.supports(dtype, row_shape, options)
                 or ("scale" in spec and options.get("scale") != spec["scale"])):
             raise WireError("Stream payload does not match its negotiated format")
-        identity = (name, dtype.str, shape, rows, options.get("layout"), options.get("format"))
+        identity = (name, dtype.str, shape, rows, options.get("layout"), options.get("format"), options.get("canvas_rows"))
         base = self.previous.get(path)
         if not all(keys) and (base is None or base[:2] != (identity, seq - 1)):
             raise StreamSyncError(f"Missing reference for stream leaf {path!r} at sequence {seq}")

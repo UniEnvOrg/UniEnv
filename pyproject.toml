@@ -70,6 +70,8 @@ gymnasium = [
 ]
 video = [
     "moviepy>=2.1",
+]
+stream-video = [
     "av>=19,<20; python_version >= '3.12'",
 ]
 

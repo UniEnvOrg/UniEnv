@@ -1514,17 +1514,21 @@ def test_ordered_stream_bits_keyframes_and_masks(transport, monkeypatch):
 
             check(env.reset()[1])
             assert {name for name, _, _ in frames[-1]} == {"rgb-delta", "depth-xor"}
-            assert all(all(meta["keys"]) for _, meta, _ in frames[-1])
+            assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
             check(env.step(None)[0])
             assert any(not all(meta["keys"]) for _, meta, _ in frames[-1])
             check(env.step(None)[0])
             check(env.step(None)[0])
-            assert all(all(meta["keys"]) for name, meta, _ in frames[-1] if name == "rgb-delta")
+            rgb_keys = [meta["keys"] for name, meta, _ in frames[-1] if name == "rgb-delta"]
+            assert rgb_keys and all(map(all, rgb_keys))
+            check(env.step(None)[0])
+            check(env.reset()[1])  # at a non-periodic sequence with the same rows
+            assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
             mask = np.array([True, False, True])
             check(env.reset(mask=mask)[1], mask)
-            assert all(meta["rows"] == [0, 2] and all(meta["keys"]) for _, meta, _ in frames[-1])
+            assert frames[-1] and all(meta["rows"] == [0, 2] and all(meta["keys"]) for _, meta, _ in frames[-1])
             check(env.step(None)[0])
-            assert all(meta["rows"] == [0, 1, 2] and all(meta["keys"]) for _, meta, _ in frames[-1])
+            assert frames[-1] and all(meta["rows"] == [0, 1, 2] and all(meta["keys"]) for _, meta, _ in frames[-1])
             with client.subscribe("camera") as watcher:
                 env.step(None)
                 check(watcher.next(2).value[0])
@@ -1550,11 +1554,11 @@ def test_stream_gap_error_and_next_request_resync(monkeypatch, interval):
             with pytest.raises(StreamSyncError, match="Missing reference"):
                 env.step(None)
             np.testing.assert_array_equal(env.step(None)[0]["rgb"], hosted.obs["rgb"])
-            assert all(all(meta["keys"]) for _, meta, _ in frames[-1])
+            assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
             with pytest.raises(RemoteError, match="camera stopped"):
                 env.step("error")
             env.step(None)
-            assert all(all(meta["keys"]) for _, meta, _ in frames[-1])
+            assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
 
 
 def test_temporal_batch_timeout_cancels_and_rekeys(monkeypatch):
@@ -1590,7 +1594,7 @@ def test_temporal_batch_timeout_cancels_and_rekeys(monkeypatch):
                 release.set()
             np.testing.assert_array_equal(env.step(None)[0]["rgb"], hosted.obs["rgb"])
             assert hosted.actions == ["slow", None]
-            assert all(all(meta["keys"]) for _, meta, _ in frames[-1])
+            assert frames[-1] and all(all(meta["keys"]) for _, meta, _ in frames[-1])
 
 
 @pytest.mark.parametrize("mode", ["depth-mm", "depth-mm-delta"])
@@ -1630,12 +1634,13 @@ def test_h264_mosaic_and_masked_reset(monkeypatch):
             env = client.env("camera")
             env.reset()
             close_to(env.step(None)[0]["rgb"], hosted.obs["rgb"], 10)
-            assert all(count == 1 and meta["keys"] == [False] for _, meta, count in frames[-1])
+            assert frames[-1] and all(count == 1 and meta["keys"] == [False] for _, meta, count in frames[-1])
             mask = np.array([False, True, True, False])
             close_to(env.reset(mask=mask)[1]["rgb"], hosted.obs["rgb"][mask], 10)
-            assert all(meta["rows"] == [1, 2] and meta["keys"] == [True] for _, meta, _ in frames[-1] if meta["path"][0] == "observation")
+            leaves = [meta for _, meta, _ in frames[-1] if meta["path"][0] == "observation"]
+            assert leaves and all(meta["rows"] == [1, 2] and meta["keys"] == [True] for meta in leaves)
             env.step(None)
-            assert all(meta["rows"] == [0, 1, 2, 3] and meta["keys"] == [True] for _, meta, _ in frames[-1])
+            assert frames[-1] and all(meta["rows"] == [0, 1, 2, 3] and meta["keys"] == [True] for _, meta, _ in frames[-1])
 
 
 def test_old_peer_falls_back_to_jpeg_and_reconnect_starts_with_keys(monkeypatch):
@@ -1663,7 +1668,7 @@ def test_old_peer_falls_back_to_jpeg_and_reconnect_starts_with_keys(monkeypatch)
             with RemoteClient.connect(address, stream_codecs={"image": "rgb-delta"}) as client:
                 frames = observe_stream(client, monkeypatch)
                 np.testing.assert_array_equal(client.env("camera").step(None)[0]["rgb"], hosted.obs["rgb"])
-                assert all(meta["seq"] == 0 and all(meta["keys"]) for _, meta, _ in frames[-1])
+                assert frames[-1] and all(meta["seq"] == 0 and all(meta["keys"]) for _, meta, _ in frames[-1])
 
 
 def test_stream_feature_off_leaves_request_and_response_bytes_identical(monkeypatch):
@@ -1720,7 +1725,340 @@ def test_h264_auto_uses_cpu_after_nvenc_is_unavailable(monkeypatch):
             frames = observe_stream(client, monkeypatch)
             for i in range(5):
                 close_to(env.step(None)[0]["rgb"], hosted.obs["rgb"], 10)
-                assert all(name == "h264" and meta["keys"] == [i % 2 == 0] for name, meta, _ in frames[-1])
+                assert frames[-1] and all(name == "h264" and meta["keys"] == [i % 2 == 0] for name, meta, _ in frames[-1])
             # Two RGB layouts, one successful encoder each; periodic keys
             # must not close and reopen hardware or software sessions.
-            assert calls == ["h264_nvenc", "libx264"] * 2
+            assert calls == ["h264_nvenc", "libx264", "libx264"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shape", [(1, 480, 640, 3), (4, 65, 65, 3)])
+def test_h264_nvenc_cuda_colours_and_masked_session_reuse(shape, monkeypatch):
+    av = pytest.importorskip("av")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or not hasattr(av.VideoFrame, "from_dlpack") or "h264_nvenc" not in av.codecs_available:
+        pytest.skip("NVENC CUDA input unavailable")
+    from unienv_interface.remote import stream_video
+
+    class VideoFixture(OrderedCamera):
+        def __init__(self, tensor):
+            super().__init__(shape[0])
+            self.observation_space = image_space(shape, kind="image")
+            self.context_space = None
+            self.tensor = tensor
+
+        def reset(self, *, mask=None, **kwargs):
+            return None, self.tensor if mask is None else self.tensor[mask.tolist()], {}
+
+        def step(self, action):
+            return self.tensor, 0., False, False, {}
+
+    n, h, w, _ = shape
+    src = np.empty(shape, dtype=np.uint8)
+    colors = [(225, 35, 50), (35, 220, 60), (50, 40, 230), (220, 190, 75)]
+    for i in range(n):
+        for quadrant, (ys, xs) in enumerate(((slice(None, h//2), slice(None, w//2)),
+                (slice(None, h//2), slice(w//2, None)), (slice(h//2, None), slice(None, w//2)),
+                (slice(h//2, None), slice(w//2, None)))):
+            src[i, ys, xs] = colors[(quadrant + i) % 4]
+    host = VideoFixture(torch.as_tensor(src, device="cuda:0"))
+    # Distinguish a genuinely unavailable encoder from a silent regression in
+    # the CUDA frame path: probe NVENC independently using host input first.
+    geometry = stream_video._geometry(shape, "HWC")
+    probe = stream_video._encoder("h264_nvenc", geometry, "yuv420p", 16, 0)
+    try:
+        probe.open()
+    except av.FFmpegError:
+        pytest.skip("NVENC could not open on GPU 0")
+    finally:
+        del probe
+    with RemoteServer(max_nvenc_sessions=1) as server:
+        server.register("video", host)
+        with server.connect(stream_codecs={"image": {"codec": "h264", "encoder": "cpu", "qp": 16}}) as cpu:
+            ref = cpu.env("video").step(None)[0]
+        with server.connect(stream_codecs={"image": {"codec": "h264", "qp": 16}}) as client:
+            frames = observe_stream(client, monkeypatch)
+            env = client.env("video")
+            decoded = env.step(None)[0]
+            connection = server._connections[-1]
+
+            def state():
+                return connection.stream._resources["video"][0][("observation",)][1][0]
+
+            first = state()
+            assert first[:2] == ("h264_nvenc", "cuda") and server._video_sessions.active == 1
+            assert frames[-1] and frames[-1][0][2] == 1
+            diff = decoded.astype(np.float32) - ref
+            assert np.abs(diff).mean() < 3 and (diff ** 2).mean() < 55
+            assert np.abs(decoded.astype(np.int16) - src).mean() < 4
+            mask = np.arange(n) % 2 == 0
+            for _ in range(3):
+                result = env.reset(mask=mask)[1]
+                assert result.shape == src[mask].shape
+                assert frames[-1] and frames[-1][0][1]["keys"] == [True]
+                assert state()[2] is first[2]
+                env.step(None)
+                assert state()[2] is first[2] and server._video_sessions.active == 1
+            del first
+        _wait_until(lambda: server._video_sessions.active == 0)
+
+
+def test_h264_odd_tile_edges_do_not_bleed(monkeypatch):
+    av = pytest.importorskip("av")
+    if "libx264" not in av.codecs_available:
+        pytest.skip("libx264 unavailable")
+    hosted = OrderedCamera(2)
+    colors = np.array([[255, 0, 0], [0, 0, 255]], dtype=np.uint8)
+    source = np.broadcast_to(colors[:, None, None, :], (2, 33, 33, 3)).copy()
+    hosted.obs = {"rgb": source}
+    hosted.observation_space = DictSpace(B, {"rgb": image_space(source.shape, kind="image")})
+    with RemoteServer() as server:
+        server.register("video", hosted)
+        with server.connect(stream_codecs={"image": {"codec": "h264", "encoder": "cpu", "qp": 12}}) as client:
+            frames = observe_stream(client, monkeypatch)
+            out = client.env("video").reset()[1]["rgb"]
+            assert frames[-1] and np.abs(out.astype(np.int16) - source).max() < 10
+
+
+def test_decoding_streams_does_not_serialize_different_envs():
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(2, timeout=2)
+
+    class Parallel(OrderedCamera):
+        def step(self, action):
+            barrier.wait()
+            return super().step(action)
+
+    with RemoteServer() as server:
+        server.register("one", Parallel())
+        server.register("two", Parallel())
+        with server.connect(stream_codecs={"image": "rgb-delta"}) as client, ThreadPoolExecutor(2) as pool:
+            a = pool.submit(client.env("one").step, None)
+            b = pool.submit(client.env("two").step, None)
+            assert a.result(3)[0]["rgb"].shape == b.result(3)[0]["rgb"].shape
+            assert set(client._streams) == {"one", "two"}
+
+
+def test_server_stream_allowlist_and_nvenc_limit(monkeypatch):
+    pytest.importorskip("zstandard")
+    av = pytest.importorskip("av")
+    if "libx264" not in av.codecs_available:
+        pytest.skip("libx264 unavailable")
+    from unienv_interface.remote import stream_video
+
+    create = stream_video._encoder
+    calls = []
+
+    def encoder(name, *args):
+        calls.append(name)
+        return create("libx264", *args)  # make the NVENC lease test CPU-only
+
+    monkeypatch.setattr(stream_video, "_encoder", encoder)
+    specs = {"image": "h264", "depth": "depth-xor"}
+    for allow in (False, {"h264"}):
+        with RemoteServer(stream_codecs=allow, max_nvenc_sessions=1) as server:
+            server.register("camera", OrderedCamera())
+            with server.connect(stream_codecs=specs) as first, server.connect(stream_codecs=specs) as second:
+                assert set(first.negotiated_stream_codecs) == ({"image"} if allow else set())
+                first.env("camera").step(None)
+                second.env("camera").step(None)
+                if allow:
+                    assert server._video_sessions.active == 1
+                    assert calls.count("h264_nvenc") == 1 and calls.count("libx264") == 3
+                else:
+                    assert not calls
+            if allow:
+                _wait_until(lambda: server._video_sessions.active == 0)
+
+
+def test_stream_resync_cutoff_does_not_apply_to_older_queued_reply(monkeypatch):
+    pytest.importorskip("zstandard")
+    from threading import Event
+
+    second_entered, unblock, resync = Event(), Event(), Event()
+    host_actions = []
+
+    class Late(OrderedCamera):
+        def step(self, action):
+            host_actions.append(action)
+            if action == "late":
+                second_entered.set()
+                assert unblock.wait(4)
+            return super().step(action)
+
+    with RemoteServer() as server:
+        server.register("camera", Late())
+        with server.connect(stream_codecs={"image": "rgb-delta"}, timeout=.1) as client:
+            host = server._connections[0]
+            original = host.stream.resync
+
+            def observed(*args):
+                original(*args)
+                resync.set()
+                unblock.set()
+
+            monkeypatch.setattr(host.stream, "resync", observed)
+            env = client.env("camera")
+            frames = observe_stream(client, monkeypatch)
+            env.step(None)
+            try:
+                with pytest.raises(TimeoutError):
+                    env.step("late")
+                assert second_entered.is_set()
+                client.timeout = 2
+                env.step(None)
+                assert resync.is_set() and frames[-1] and all(all(m["keys"]) for _, m, _ in frames[-1])
+                assert host_actions == [None, "late", None]
+            finally:
+                unblock.set()
+
+
+@pytest.mark.parametrize("changed", ["rows", "shape", "path", "base-sequence"])
+def test_stream_decoder_rejects_deltas_against_incompatible_base(changed):
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote import StreamSyncError
+    from unienv_interface.remote.stream_codecs import StreamDecoder, _zstd
+
+    codec = "rgb-delta"
+    decoder = StreamDecoder({"image": {"codec": codec}})
+    shape = (1, 2, 3, 3)
+    dtype = np.dtype("u1")
+    blob = _zstd(np.zeros(shape, dtype))
+    header = {"seq": 1, "rows": [1], "path": ["a"], "keys": [True]}
+    decoder(codec, dtype, shape, header, [blob])
+    decoder.finish()
+    header.update(seq=2, keys=[False])
+    if changed == "rows":
+        header["rows"] = [2]
+    elif changed == "shape":
+        shape = (1, 3, 2, 3)
+    elif changed == "path":
+        header["path"] = ["b"]
+    else:
+        ident, seq, ref = decoder.previous[("a",)]
+        decoder.previous[("a",)] = ident, seq - 1, ref
+    with pytest.raises(StreamSyncError):
+        decoder(codec, dtype, shape, header, [blob])
+
+
+def test_stream_decoder_rejects_duplicate_leaf_path_and_rows():
+    pytest.importorskip("zstandard")
+    from unienv_interface.remote.stream_codecs import StreamDecoder, _zstd
+
+    decoder = StreamDecoder({"image": {"codec": "rgb-delta"}})
+    shape, dtype = (2, 2, 2, 3), np.dtype("u1")
+    blob = _zstd(np.zeros(shape[1:], dtype))
+    header = {"seq": 1, "rows": [0, 1], "path": ["a"], "keys": [True, True]}
+    decoder("rgb-delta", dtype, shape, header, [blob, blob])
+    with pytest.raises(wire.WireError, match="Inconsistent stream leaf"):
+        decoder("rgb-delta", dtype, shape, header, [blob, blob])
+    with pytest.raises(wire.WireError, match="Invalid stream leaf"):
+        decoder("rgb-delta", dtype, shape, dict(header, path=["b"], rows=[0, 0]), [blob, blob])
+
+
+def test_stream_host_invalidates_after_error_and_cancel_without_client_resync(monkeypatch):
+    pytest.importorskip("zstandard")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unienv_interface.remote import RemoteError
+
+    entered, unblock = Event(), Event()
+
+    class Slow(OrderedCamera):
+        def step(self, action):
+            if action == "hold":
+                entered.set()
+                assert unblock.wait(4)
+            return super().step(action)
+
+    with RemoteServer() as server:
+        server.register("camera", Slow())
+        with server.connect(stream_codecs={"image": "rgb-delta"}, timeout=.15) as client, ThreadPoolExecutor(1) as pool:
+            env = client.env("camera")
+            host = server._connections[0]
+            monkeypatch.setattr(client, "_resync_streams", lambda _: None)
+            frames = observe_stream(client, monkeypatch)
+            env.step(None)
+            with pytest.raises(RemoteError, match="camera stopped"):
+                env.step("error")
+            env.step(None)
+            assert frames[-1] and all(all(m["keys"]) for _, m, _ in frames[-1])
+            batch = pool.submit(client._batch, [("camera", "step", [a], {}) for a in ("hold", "skip")])
+            try:
+                assert entered.wait(2)
+                with pytest.raises(TimeoutError):
+                    batch.result(2)
+                _wait_until(lambda: 0 in host.batch_limits.values())
+            finally:
+                unblock.set()
+            client.timeout = 2
+            env.step(None)
+            assert frames[-1] and all(all(m["keys"]) for _, m, _ in frames[-1])
+
+
+def test_stream_factory_release_and_disconnect_clean_up_references(monkeypatch):
+    pytest.importorskip("zstandard")
+    with RemoteServer() as server:
+        server.register_factory("camera", OrderedCamera, release_after=0)
+        with server.connect(stream_codecs={"image": "rgb-delta"}) as client:
+            frames = observe_stream(client, monkeypatch)
+            host = server._connections[0]
+            client.env("camera").step(None)
+            assert "camera" in host.stream._resources and "camera" in client._streams
+            client.release("camera")
+            assert "camera" not in host.stream._resources and "camera" not in client._streams
+            client.env("camera").step(None)
+            assert frames[-1] and all(m["seq"] == 0 and all(m["keys"]) for _, m, _ in frames[-1])
+        _wait_until(lambda: host.stream.closed and not host.stream._resources)
+        assert not client._streams
+
+
+def test_registered_stream_codec_negotiates_without_overwriting_builtins(monkeypatch):
+    from unienv_interface.remote import StreamCodec, register_stream_codec
+
+    class RawKeyCodec(StreamCodec):
+        kind = "image"
+        temporal = False
+
+        def supports(self, dtype, shape, options):
+            return dtype == np.uint8
+
+        def encode(self, array, previous, options):
+            return array.tobytes(), None, True
+
+        def decode(self, blob, dtype, shape, previous, key, options):
+            return np.frombuffer(blob, dtype).reshape(shape).copy(), None
+
+    with pytest.raises(ValueError, match="already registered"):
+        from unienv_interface.remote import stream_codecs
+        register_stream_codec("rgb-delta", RawKeyCodec())
+    monkeypatch.setattr(wire, "_STREAM_CODECS", wire._STREAM_CODECS.copy())
+    monkeypatch.setattr(stream_codecs, "_STREAM_CODECS", wire._STREAM_CODECS)
+    name = "test-raw-key"
+    register_stream_codec(name, RawKeyCodec())
+    hosted = OrderedCamera()
+    with RemoteServer(stream_codecs={name}) as server:
+        server.register("camera", hosted)
+        with server.connect(stream_codecs={"image": name}) as client:
+            frames = observe_stream(client, monkeypatch)
+            out = client.env("camera").step(None)[0]["rgb"]
+            np.testing.assert_array_equal(out, hosted.obs["rgb"])
+            assert frames[-1] and all(codec == name for codec, _, _ in frames[-1])
+
+
+def test_local_encoding_error_does_not_resync_stream(monkeypatch):
+    pytest.importorskip("zstandard")
+    with RemoteServer() as server:
+        server.register("camera", OrderedCamera())
+        with server.connect(stream_codecs={"image": "rgb-delta"}) as client:
+            frames = observe_stream(client, monkeypatch)
+            env = client.env("camera")
+            env.step(None)
+            with pytest.raises(TypeError):
+                env.step(object())
+            assert not client._stream_resync
+            env.step(None)
+            assert frames[-1] and any(not all(meta["keys"]) for _, meta, _ in frames[-1])

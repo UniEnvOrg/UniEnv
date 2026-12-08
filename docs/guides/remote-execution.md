@@ -383,11 +383,11 @@ with RemoteClient.connect(
 | `depth-xor` | `depth` (`float32`) | Bit-exact float-bit XOR + byte-shuffled Zstandard, including endianness and NaN payloads. |
 | `depth-mm` | `depth` (`float32`, metres) | Stateless Zstandard on absolute `uint16` distances; lossy. |
 | `depth-mm-delta` | `depth` (`float32`, metres) | Same quantisation, then modulo-65536 differences + Zstandard; error does not accumulate. |
-| `h264` | `image` (three-channel `uint8` RGB/BGR, HWC or CHW) | Lossy low-latency I/P frames using PyAV 19 (`unienv[video]` on Python 3.12+). |
+| `h264` | `image` (three-channel `uint8` RGB/BGR, HWC or CHW) | Lossy low-latency I/P frames using PyAV 19 (`unienv[stream-video]` on Python 3.12+). |
 
 The Zstandard codecs use `unienv[lossless]` on both peers. Lossless predictors
-compare the compressed delta against a full keyframe and send the key when
-the delta offers no savings. For depth quantisation, set `scale` to metres per
+skip full-frame compression for deltas much smaller than the last measured
+key size. Otherwise they compare both and use the smaller payload. For depth quantisation, set `scale` to metres per
 code (default `0.001`). Rounding introduces at most **half a code** (0.5 mm at
 the default), plus the rounding needed to represent the result as float32.
 Codes 0–65534 cover 0–65.534 m at the default, and code 65535 means positive
@@ -398,8 +398,10 @@ mask. Segmentation stays stateless.
 Set `{"codec": "h264", "encoder": "auto", "qp": 20}` for NVENC with libx264
 fallback, or `encoder="cpu"` to use libx264 without probing the GPU. An ordered
 reply uses one mosaic per video leaf, not one encoder per environment. A
-masked reset includes only the selected rows. Small mosaics are padded to at
-least 160×128 and cropped on decode. With PyAV CUDA support and PyTorch, CUDA
+masked reset returns only the selected rows but uses the same full-batch
+canvas, so switching back does not reopen the encoder. The encoder replicates
+tile edges into padding to avoid chroma bleed, and the decoder crops each tile.
+Canvases are at least 160×128. All H.264 encoders tag BT.601 limited range. With PyAV CUDA support and PyTorch, CUDA
 DLPack tensors can stay on the source device for NV12 conversion and NVENC;
 otherwise input is converted on the host. A CPU decoder reconstructs the
 mosaic and the normal backend conversion still applies. H.264 uses chroma
@@ -408,9 +410,21 @@ subsampling, so even a low QP is not bit-exact.
 The `stream_codecs` hello feature is separate from `compress`: old peers and
 peers missing an optional dependency use the established raw, JPEG or lossless
 frame path. No temporal encoding applies to actions, component proxies,
-`render()`, or latest-wins subscriptions. On an opted-in connection, ordered
-calls and their decodes are serialised so a reference cannot race a reply.
-References are kept on both peers for each resource, leaf and active row.
+`render()`, or latest-wins subscriptions. Ordered calls and their decodes are
+serialised **per hosted env** on a connection. Other resources can run in
+parallel. References are kept on both peers for each resource, leaf and
+active row. Leaves with unsupported shapes, inputs, or more than 512 rows
+fall back to stateless encoding with a warning.
+
+`RemoteServer(stream_codecs=False)` declines all ordered codecs; pass a set
+of codec names to allow only those codecs. `max_nvenc_sessions` caps live
+hardware encoders across all connections to that server (default 2, 0 for
+CPU-only). The audited driver used about 556 MiB per session, even for small
+frames, and creating a session adds first-frame latency. At the cap, H.264
+falls back to libx264. Check `client.negotiated_stream_codecs` for the accepted
+options. To extend the protocol, register a `StreamCodec` under the same
+unique name on both peers before connecting. The name identifies its wire
+format; duplicate registrations are rejected.
 
 Keys are sent on start, reset/reload, row membership or shape change, reconnect,
 resync, and every `key_interval` frames (default 60). Each stream leaf carries
@@ -432,15 +446,15 @@ real links add RTT, jitter, and contention. The replay driver is
 | Sensor and codec | KiB/reply (mean range) | 1 GbE p50 ms | 100 Mbit/s p50 ms | 20 Mbit/s Wi-Fi p50 ms |
 | --- | ---: | ---: | ---: | ---: |
 | RGB, stateless zstd | 22.6–50.7 | 1.4–4.0 | 3.2–7.5 | 11.3–23.9 |
-| RGB, `rgb-delta` | 10.8–33.9 | 4.6–6.6 | 5.4–8.1 | 9.1–18.7 |
+| RGB, `rgb-delta` | 10.8–33.9 | 3.2–7.1 | 5.0–7.9 | 11.6–18.3 |
 | RGB, JPEG 90 | 12.3–39.4 | 2.9–8.5 | 4.2–10.6 | 10.1–21.1 |
-| RGB, H.264 NVENC (host input) | 1.3–3.5 | 3.0–6.5 | 3.2–6.6 | 4.4–6.9 |
-| RGB, H.264 libx264 | 1.7–4.4 | 5.0–6.1 | 5.1–6.4 | 5.7–7.8 |
-| RGB, H.264 NVENC (CUDA RGB input) | 7.6–20.0 | 6.0–8.1 | 6.5–9.5 | 8.9–15.5 |
+| RGB, H.264 NVENC (host input) | 1.3–3.5 | 6.2–6.5 | 6.3–6.7 | 6.8–7.8 |
+| RGB, H.264 libx264 | 1.7–4.4 | 2.8–6.0 | 3.1–6.2 | 3.9–7.1 |
+| RGB, H.264 NVENC (CUDA RGB input) | 1.3–3.5 | 2.2–5.7 | 2.3–5.9 | 2.7–7.0 |
 | Depth, stateless zstd | 57.3–569.7 | 3.6–17.5 | 8.1–58.8 | 27.6–245.2 |
-| Depth, `depth-xor` | 30.3–460.8 | 7.0–22.3 | 10.2–54.7 | 24.4–207.3 |
-| Depth, `depth-mm` | 15.8–61.6 | 7.1–15.8 | 9.1–20.3 | 18.4–38.1 |
-| Depth, `depth-mm-delta` | 7.3–33.5 | 7.0–18.4 | 7.5–21.0 | 9.9–31.8 |
+| Depth, `depth-xor` | 30.3–460.8 | 6.3–25.4 | 8.5–56.5 | 18.5–203.9 |
+| Depth, `depth-mm` | 15.8–61.6 | 12.4–17.5 | 13.5–21.7 | 18.7–40.8 |
+| Depth, `depth-mm-delta` | 7.3–33.5 | 9.5–13.6 | 12.1–15.1 | 16.2–25.9 |
 | Segmentation, stateless zstd | 3.5–8.5 | 1.0–2.5 | 1.6–2.9 | 3.7–4.9 |
 
 - **1 GbE:** Start stateless (raw or zstd) for exact results. Use JPEG when
@@ -450,8 +464,8 @@ real links add RTT, jitter, and contention. The replay driver is
   option if the error is acceptable and independent frames matter.
 - **Wi-Fi:** H.264 helps bandwidth-heavy RGB. Exact temporal RGB and static
   depth can pay off; moving exact depth may still dominate the control period.
-  For example, single static depth went from 75.1 ms (zstd) to 30.7 ms
-  (XOR) or 9.9 ms (millimetre delta). Keep segmentation frame-local.
+  For example, single static depth went from 75.1 ms (zstd) to 18.5 ms
+  (XOR) or 16.2 ms (millimetre delta). Keep segmentation frame-local.
 
 ## Performance
 
