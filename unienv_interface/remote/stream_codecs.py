@@ -302,6 +302,10 @@ class StreamEncoder:
             force_key = reset or not same or seq % options["key_interval"] == 0
             states = base[1] if same or (base is not None and name == "h264") else ()
             if name == "h264":
+                if path[0] == "context":
+                    # Reset-only keys must not reserve a slot needed by a
+                    # continuous observation stream on this or another env.
+                    options["encoder"] = "cpu"
                 options["canvas_rows"] = min(_MAX_ROWS, resource.obj.batch_size or 1)
                 options["video_sessions"] = self.video_sessions
                 options["video_unavailable"] = self._video_unavailable

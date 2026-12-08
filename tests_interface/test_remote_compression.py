@@ -1889,7 +1889,7 @@ def test_same_env_keeps_lock_until_previous_reply_is_decoded(monkeypatch, batch)
             assert one.result(3)[0]["rgb"].shape == two.result(3)[0]["rgb"].shape
 
 
-def test_h264_reuses_reset_only_context_session(monkeypatch):
+def test_h264_reuses_context_session_without_taking_camera_slots(monkeypatch, caplog):
     av = pytest.importorskip("av")
     if "libx264" not in av.codecs_available:
         pytest.skip("libx264 unavailable")
@@ -1900,26 +1900,65 @@ def test_h264_reuses_reset_only_context_session(monkeypatch):
 
     def encoder(name, *args):
         calls.append(name)
-        return create("libx264", *args)  # track NVENC admissions without requiring a GPU
+        return create("libx264", *args)  # simulate NVENC but use the real admission pool
+
+    def camera(has_context):
+        fixture = OrderedCamera(4)
+        fixture.obs = {k: fixture.obs[k] for k in ("rgb", "depth")}
+        fixture.observation_space = DictSpace(B, {"rgb": image_space(fixture.obs["rgb"].shape, kind="image")})
+        fixture.context_space = image_space(fixture.context.shape, kind="image") if has_context else None
+        return fixture
 
     monkeypatch.setattr(stream_video, "_encoder", encoder)
-    fixture = OrderedCamera(4)
-    fixture.context = fixture.obs["rgb"].copy()
-    fixture.context_space = image_space(fixture.context.shape, kind="image")
-    with RemoteServer(max_nvenc_sessions=3) as server:
-        server.register("camera", fixture)
+    first, second = camera(True), camera(False)
+    with RemoteServer() as server:  # two slots, for two step cameras
+        server.register("first", first)
+        server.register("second", second)
         with server.connect(stream_codecs={"image": "h264"}) as client:
-            env = client.env("camera")
             frames = observe_stream(client, monkeypatch)
+            a, b = client.env("first"), client.env("second")
+            mask = np.array([True, False, True, False])
             for _ in range(4):
-                context, *_ = env.reset(mask=np.array([True, False, True, False]))
-                close_to(context, fixture.context[[0, 2]], 10)
-                keys = [meta["keys"] for name, meta, _ in frames[-1] if meta["path"] == ["context"]]
+                context, *_ = a.reset(mask=mask)
+                close_to(context, first.context[mask], 10)
+                keys = [meta["keys"] for _, meta, _ in frames[-1] if meta["path"] == ["context"]]
                 assert keys == [[True]]
-                env.step(None)
-                assert server._video_sessions.active == 3
-            assert calls == ["h264_nvenc"] * 3
+                close_to(a.step(None)[0]["rgb"], first.obs["rgb"], 10)
+                close_to(b.step(None)[0]["rgb"], second.obs["rgb"], 10)
+                stream = server._connections[0].stream
+                assert server._video_sessions.active == 2
+                for name in ("first", "second"):
+                    assert stream._resources[name][0][("observation", "rgb")][1][0][0] == "h264_nvenc"
+                assert stream._resources["first"][0][("context",)][1][0][0] == "libx264"
+            assert calls == ["libx264", "h264_nvenc", "h264_nvenc"]
+            assert "NVENC session cap reached" not in caplog.text
         _wait_until(lambda: server._video_sessions.active == 0)
+
+
+def test_h264_does_not_retain_missing_observation_encoder():
+    av = pytest.importorskip("av")
+    if "libx264" not in av.codecs_available:
+        pytest.skip("libx264 unavailable")
+
+    class OptionalCamera(OrderedCamera):
+        def step(self, action):
+            obs, *rest = super().step(action)
+            if action == "omit":
+                obs = {k: v for k, v in obs.items() if k != "rgb"}
+            return obs, *rest
+
+    with RemoteServer() as server:
+        server.register("camera", OptionalCamera())
+        with server.connect(stream_codecs={"image": {"codec": "h264", "encoder": "cpu"}}) as client:
+            env = client.env("camera")
+            env.reset()
+            env.step(None)
+            stream = server._connections[0].stream
+            assert ("observation", "rgb") in stream._resources["camera"][0]
+            env.step("omit")
+            assert ("observation", "rgb") not in stream._resources["camera"][0]
+            assert ("context",) in stream._resources["camera"][0]
+            env.step(None)  # reappearing observation starts with a key
 
 
 def test_server_stream_allowlist_and_nvenc_limit(monkeypatch, caplog):
@@ -1950,9 +1989,6 @@ def test_server_stream_allowlist_and_nvenc_limit(monkeypatch, caplog):
                     assert calls.count("h264_nvenc") == 1 and calls.count("libx264") == 3
                     warnings = [r.message for r in caplog.records if "NVENC session cap reached" in r.message]
                     assert len(warnings) == 3 and all("Using libx264 for camera" in m for m in warnings)
-                    first.env("camera").step(None)
-                    second.env("camera").step(None)
-                    assert [r.message for r in caplog.records if "NVENC session cap reached" in r.message] == warnings
                 else:
                     assert not calls
             if allow:

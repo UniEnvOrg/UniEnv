@@ -399,11 +399,12 @@ Set `{"codec": "h264", "encoder": "auto", "qp": 20}` for NVENC with libx264
 fallback, or `encoder="cpu"` to use libx264 without probing the GPU. An ordered
 reply uses one mosaic per video leaf, not one encoder per environment. A
 masked reset returns only the selected rows but uses the same full-batch
-canvas, so switching back does not reopen the encoder. An image in the reset
-context also retains its encoder between steps, but each reset emits a key.
-The encoder replicates
-tile edges into padding to avoid chroma bleed, and the decoder crops each tile.
-Canvases are at least 160×128. All H.264 encoders tag BT.601 limited range. With PyAV CUDA support and PyTorch, CUDA
+canvas, so switching back does not reopen the encoder. Reset-context video
+uses libx264 even in `auto` mode: it keeps a CPU encoder between resets, emits
+only keys, and leaves NVENC slots available for step observations. The encoder
+replicates tile edges into padding to avoid chroma bleed, and the decoder crops
+each tile. Canvases are at least 160×128. All H.264 encoders tag BT.601 limited
+range. With PyAV CUDA support and PyTorch, CUDA
 DLPack tensors can stay on the source device for NV12 conversion and NVENC;
 otherwise input is converted on the host. A CPU decoder reconstructs the
 mosaic and the normal backend conversion still applies. H.264 uses chroma
