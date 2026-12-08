@@ -1901,6 +1901,8 @@
       
         
       
+        
+      
     
     
     
@@ -2353,6 +2355,34 @@
     
   
     errors
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lossless/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lossless
   
 
     
@@ -7398,7 +7428,8 @@ raises <code>TimeoutError</code> if no new result arrives in time.</p>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">device</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">compress</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="str">str</span></span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">lossless</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="bool">bool</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"always"</span><span class="p">],</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -7715,7 +7746,8 @@ alone if an older server doesn't advertise its limit.</p>
   
       module-attribute
    (unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE)" href="../wire/#unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE">DEFAULT_MAX_FRAME_SIZE</a></span><span class="p">,</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            RemoteClient (unienv_interface.remote.client.RemoteClient)" href="#unienv_interface.remote.client.RemoteClient">RemoteClient</a></span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">lossless</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="bool">bool</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"always"</span><span class="p">],</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            RemoteClient (unienv_interface.remote.client.RemoteClient)" href="#unienv_interface.remote.client.RemoteClient">RemoteClient</a></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -7725,7 +7757,10 @@ alone if an older server doesn't advertise its limit.</p>
 <code>{"image": "jpeg:90"}</code> JPEG-encodes uint8 image leaves (spaces whose
 <code>metadata["kind"] == "image"</code>) at quality 90. <code>max_frame_size</code> sets the
 local limit; inspect the connected client's :attr:<code>max_frame_size</code> for
-the effective limit after the handshake.</p>
+the effective limit after the handshake. <code>lossless</code> defaults to
+adaptive lossless compression on non-loopback IP links. Set <code>"auto"</code>
+to use it even locally, <code>"always"</code> (or <code>True</code>) to ignore link speed,
+or <code>False</code> to disable it.</p>
 
 
     </div>

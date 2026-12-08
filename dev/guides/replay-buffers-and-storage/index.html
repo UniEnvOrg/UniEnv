@@ -2058,6 +2058,8 @@
       
         
       
+        
+      
     
     
     
@@ -2181,6 +2183,34 @@
     
   
     errors
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_interface/remote/lossless/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lossless
   
 
     
@@ -6742,7 +6772,8 @@
 <li><code>HDF5Storage</code>: HDF5-backed persistence</li>
 <li><code>FlattenedStorage</code>: storage built around flattened samples, often paired with another inner storage</li>
 <li><code>PytorchTensorStorage</code>: tensor or memmap-backed PyTorch storage</li>
-<li><code>NPZStorage</code>: <code>.npz</code>-based storage</li>
+<li><code>NPZStorage</code>: <code>.npz</code>-based storage, compressed by default. Set
+  <code>compressed=False</code> to trade larger files for less CPU spent compressing writes.</li>
 <li><code>ImageStorage</code> and <code>VideoStorage</code>: media-oriented storage</li>
 <li><code>DictStorage</code>: structured composition over multiple sub-storages</li>
 </ul>

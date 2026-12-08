@@ -1901,6 +1901,8 @@
       
         
       
+        
+      
     
     
     
@@ -2024,6 +2026,34 @@
     
   
     errors
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="lossless/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    lossless
   
 
     
@@ -8137,6 +8167,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.RemoteServer.lossless" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;lossless
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.RemoteServer.resources" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -8275,6 +8316,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.MemoryTransport.non_loopback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;non_loopback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.MemoryTransport.pair" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -8340,6 +8392,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;max_frame_size
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_interface.remote.StreamTransport.non_loopback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;non_loopback
       
     </span>
   </a>
@@ -8430,6 +8493,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.Transport.non_loopback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;non_loopback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.Transport.send" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -8491,6 +8565,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_interface.remote.WebSocketTransport.non_loopback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;non_loopback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_interface.remote.WebSocketTransport.send_timeout" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -8544,6 +8629,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-class"></code>&nbsp;WireError
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unienv_interface.remote.set_lossless_decode_budget" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;set_lossless_decode_budget
       
     </span>
   </a>
@@ -8621,6 +8717,14 @@
             <td>
               <div class="doc-md-description">
                 <p>Errors raised by the remote client.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="unienv_interface.remote.lossless" href="lossless/#unienv_interface.remote.lossless">lossless</a></code></td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional lossless wire codec, distinct from the opt-in lossy image spec.</p>
               </div>
             </td>
           </tr>
@@ -8807,6 +8911,27 @@
 
 
 
+<p><span class="doc-section-title">Functions:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            set_lossless_decode_budget (unienv_interface.remote.set_lossless_decode_budget)" href="#unienv_interface.remote.set_lossless_decode_budget">set_lossless_decode_budget</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Set the process-wide cap for each of the lossless decode and parked request pools.</p>
+                </div>
+              </td>
+            </tr>
+      </tbody>
+    </table>
+
+
 
 
 <p><span class="doc-section-title">Attributes:</span></p>
@@ -8931,7 +9056,8 @@
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">device</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">compress</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="str">str</span></span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">lossless</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="bool">bool</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"always"</span><span class="p">],</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -9248,7 +9374,8 @@ alone if an older server doesn't advertise its limit.</p>
   
       module-attribute
    (unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE)" href="wire/#unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE">DEFAULT_MAX_FRAME_SIZE</a></span><span class="p">,</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            RemoteClient (unienv_interface.remote.client.RemoteClient)" href="client/#unienv_interface.remote.client.RemoteClient">RemoteClient</a></span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">lossless</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="bool">bool</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"always"</span><span class="p">],</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            RemoteClient (unienv_interface.remote.client.RemoteClient)" href="client/#unienv_interface.remote.client.RemoteClient">RemoteClient</a></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -9258,7 +9385,10 @@ alone if an older server doesn't advertise its limit.</p>
 <code>{"image": "jpeg:90"}</code> JPEG-encodes uint8 image leaves (spaces whose
 <code>metadata["kind"] == "image"</code>) at quality 90. <code>max_frame_size</code> sets the
 local limit; inspect the connected client's :attr:<code>max_frame_size</code> for
-the effective limit after the handshake.</p>
+the effective limit after the handshake. <code>lossless</code> defaults to
+adaptive lossless compression on non-loopback IP links. Set <code>"auto"</code>
+to use it even locally, <code>"always"</code> (or <code>True</code>) to ignore link speed,
+or <code>False</code> to disable it.</p>
 
 
     </div>
@@ -14731,7 +14861,8 @@ hosted object stays open (it is closed by its server).</p>
       module-attribute
    (unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE)" href="wire/#unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE">DEFAULT_MAX_FRAME_SIZE</a></span><span class="p">,</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">send_timeout</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="float">float</span></span><span class="p">]</span> <span class="o">=</span> <span class="mf">60.0</span><span class="p">,</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="p">)</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">lossless</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="p">)</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -14752,7 +14883,8 @@ opens it and closed once no client uses it.</p>
 <p>Replies are sent from the worker, so a client that stops reading would stall every
 client of that worker. <code>send_timeout</code> bounds time without write progress on TCP,
 Unix and plain WebSocket sockets where supported (see :class:<code>Transport</code>). On
-expiry only that connection is closed. <code>None</code> or positive infinity disables it.</p>
+expiry only that connection is closed. <code>None</code> or positive infinity disables it.
+Set <code>lossless=False</code> to decline clients' optional lossless codec offers.</p>
 
 
 
@@ -14872,6 +15004,21 @@ expiry only that connection is closed. <code>None</code> or positive infinity di
             </td>
           </tr>
           <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            lossless
+
+
+  
+      instance-attribute
+   (unienv_interface.remote.RemoteServer.lossless)" href="#unienv_interface.remote.RemoteServer.lossless">lossless</a></code></td>
+            <td>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
             <td><code><a class="autorefs autorefs-internal" title="            resources
 
 
@@ -14921,6 +15068,28 @@ expiry only that connection is closed. <code>None</code> or positive infinity di
     <div class="doc doc-contents ">
 
         <p>Write-idle timeout for new connections; <code>None</code> disables it.</p>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.RemoteServer.lossless" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">lossless</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.RemoteServer.lossless" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">lossless</span> <span class="o">=</span> <span class="n"><span title="unienv_interface.remote.server.RemoteServer(lossless)">lossless</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
 
     </div>
 
@@ -15315,6 +15484,22 @@ server does not publish their remote calls a second time.</p>
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            non_loopback
+
+
+  
+      property
+   (unienv_interface.remote.MemoryTransport.non_loopback)" href="#unienv_interface.remote.MemoryTransport.non_loopback">non_loopback</a></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether this transport has a connected non-loopback IP peer.</p>
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -15379,6 +15564,30 @@ server does not publish their remote calls a second time.</p>
         <p>Seconds without write progress before <code>send</code> closes the connection and raises
 <code>TimeoutError</code>. <code>None</code> or positive infinity disables the timeout. Supported on
 plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>poll</code> (Linux, macOS).</p>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.MemoryTransport.non_loopback" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">non_loopback</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.MemoryTransport.non_loopback" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">non_loopback</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Whether this transport has a connected non-loopback IP peer.</p>
 
     </div>
 
@@ -15593,6 +15802,22 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            non_loopback
+
+
+  
+      property
+   (unienv_interface.remote.StreamTransport.non_loopback)" href="#unienv_interface.remote.StreamTransport.non_loopback">non_loopback</a></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -15627,6 +15852,28 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
   
       module-attribute
    (unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE)" href="wire/#unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE">DEFAULT_MAX_FRAME_SIZE</a></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.StreamTransport.non_loopback" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">non_loopback</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.StreamTransport.non_loopback" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">non_loopback</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -15834,6 +16081,22 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            non_loopback
+
+
+  
+      property
+   (unienv_interface.remote.Transport.non_loopback)" href="#unienv_interface.remote.Transport.non_loopback">non_loopback</a></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether this transport has a connected non-loopback IP peer.</p>
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -15898,6 +16161,30 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
         <p>Seconds without write progress before <code>send</code> closes the connection and raises
 <code>TimeoutError</code>. <code>None</code> or positive infinity disables the timeout. Supported on
 plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>poll</code> (Linux, macOS).</p>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.Transport.non_loopback" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">non_loopback</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.Transport.non_loopback" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">non_loopback</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Whether this transport has a connected non-loopback IP peer.</p>
 
     </div>
 
@@ -16089,6 +16376,22 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
               </div>
             </td>
           </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            non_loopback
+
+
+  
+      property
+   (unienv_interface.remote.WebSocketTransport.non_loopback)" href="#unienv_interface.remote.WebSocketTransport.non_loopback">non_loopback</a></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
       </tbody>
     </table>
 
@@ -16123,6 +16426,28 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
   
       module-attribute
    (unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE)" href="wire/#unienv_interface.remote.wire.DEFAULT_MAX_FRAME_SIZE">DEFAULT_MAX_FRAME_SIZE</a></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_interface.remote.WebSocketTransport.non_loopback" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">non_loopback</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unienv_interface.remote.WebSocketTransport.non_loopback" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">non_loopback</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -16255,6 +16580,29 @@ plain sockets with <code>MSG_DONTWAIT</code>, <code>sendmsg</code> and <code>pol
 
 </div>
 
+
+<div class="doc doc-object doc-function">
+
+
+<h2 id="unienv_interface.remote.set_lossless_decode_budget" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">set_lossless_decode_budget</span>
+
+
+<a href="#unienv_interface.remote.set_lossless_decode_budget" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">set_lossless_decode_budget</span><span class="p">(</span><span class="n">max_bytes</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Set the process-wide cap for each of the lossless decode and parked request pools.</p>
+<p>The cap must cover the frame limit of every lossless connection. Configure
+smaller frame limits when using a smaller budget. Already admitted decodes
+and parked requests are unaffected; arrays retained by application code are not counted.</p>
+
+
+    </div>
+
+</div>
 
 
 
