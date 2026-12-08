@@ -327,9 +327,15 @@ def _dtype(text: Any) -> np.dtype:
 
 
 def _shape(shape: Any, itemsize: int) -> Tuple[int, ...]:
-    if type(shape) is not list or len(shape) > MAX_NDIM or any(type(n) is not int or n < 0 for n in shape):
+    if type(shape) is not list or len(shape) > MAX_NDIM:
         raise WireError(f"Invalid array shape {shape!r}")
-    if math.prod(max(n, 1) for n in shape) * itemsize > sys.maxsize:  # numpy rejects these, even when empty
+    extent = itemsize
+    for n in shape:
+        if type(n) is not int or n < 0:
+            raise WireError(f"Invalid array shape {shape!r}")
+        if n:  # NumPy checks the nonzero extent even for empty arrays.
+            extent *= n
+    if extent > sys.maxsize:
         raise WireError(f"Array shape {shape!r} is too large")
     return tuple(shape)
 
@@ -742,7 +748,7 @@ class _Decoder:
             data = self.take(node.get("b"))
             if math.prod(shape) * dtype.itemsize != len(data):
                 raise WireError("Array shape and dtype do not match the buffer length")
-            array = np.frombuffer(data, dtype=dtype).reshape(shape)
+            array = np.ndarray(shape, dtype=dtype, buffer=data)
             # A transport-owned NumPy allocation is already aligned. Shared
             # slices (or externally supplied ndarray views) still need a check.
             if dtype.alignment > 1 and not array.flags.aligned:

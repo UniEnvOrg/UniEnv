@@ -65,9 +65,26 @@ class _SendIdleTimeout(TimeoutError):
     """Distinguish socket write timeouts from websockets' own close deadlines."""
 
 
-def _send_with_timeout(sock: socket.socket, parts: Sequence[Any], timeout: float) -> None:
+def _send_with_timeout(sock: socket.socket, parts: Sequence[Any], size: int, timeout: float) -> None:
     """Send without blocking for more than ``timeout`` seconds without progress."""
-    views = [view for view in (memoryview(part).cast("B") for part in parts) if len(view)]
+    if not size:
+        return
+    # A small frame normally fits in one write. Only build sliced views if
+    # that write is short; the buffers already support sendmsg directly.
+    try:
+        sent = sock.sendmsg(parts, (), socket.MSG_DONTWAIT)
+    except (BlockingIOError, InterruptedError):
+        sent = 0
+    if sent == size:
+        return
+    views = []
+    for part in parts:
+        view = memoryview(part).cast("B")
+        if sent >= len(view):
+            sent -= len(view)
+        else:
+            views.append(view[sent:] if sent else view)
+            sent = 0
     poller = None
     while views:
         try:
@@ -191,7 +208,7 @@ class StreamTransport(Transport):
             timeout = self.send_timeout
             if timeout is not None and _NONBLOCKING_SEND:
                 try:
-                    _send_with_timeout(self.sock, parts, timeout)
+                    _send_with_timeout(self.sock, parts, size, timeout)
                 except TimeoutError as exc:
                     self.close()
                     raise TimeoutError(str(exc)) from None
@@ -348,7 +365,7 @@ class _WebSocketSocket:
             self._sock.sendall(data)
         else:
             try:
-                _send_with_timeout(self._sock, (data,), timeout)
+                _send_with_timeout(self._sock, (data,), len(data), timeout)
             except _SendIdleTimeout as exc:
                 # For fragmented messages websockets can replace the original
                 # exception while cleaning up the connection. Keep it for send().

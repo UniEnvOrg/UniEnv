@@ -165,6 +165,8 @@ ARRAY = {"__t": "nd", "d": "<f4", "s": [2], "b": 0}
     (frame(dict(ARRAY, s=[3]), [b"\x00" * 8]), "buffer length"),
     (frame(dict(ARRAY, s=[-2]), [b"\x00" * 8]), "shape"),
     (frame(dict(ARRAY, s=[2.0]), [b"\x00" * 8]), "shape"),
+    (frame(dict(ARRAY, s=[True, 2]), [b"\x00" * 8]), "shape"),
+    (frame(dict(ARRAY, s=[0, 2**62]), [b""]), "shape.*too large"),
     (frame(dict(ARRAY, s=[1] * 33), [b"\x00" * 4]), "shape"),
     (frame(dict(ARRAY, s=2), [b"\x00" * 8]), "shape"),
     (frame({"__t": "nd", "d": "|u1", "s": [1], "c": "nope", "b": [0]}, [b"\x00"]), "codec"),
