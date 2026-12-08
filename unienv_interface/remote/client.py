@@ -449,11 +449,49 @@ class RemoteClient:
                  timeout: Union[float, None, str] = "default", lenient_spaces: bool = False) -> Any:
         if target == "" and method == "batch":
             return self._request_batch(args[0])
-        if self._stream_spec and target and self._ordered_stream(target, method):
-            with self._stream_guard(target):
+        guard = None
+        if self._stream_spec and self._ordered_stream(target, method):
+            guard = self._stream_guard(target)
+            guard.acquire()
+        sent = False
+        try:
+            if guard is not None:
                 self._resync_streams([target])
-                return self._request_one(target, method, args, kwargs, timeout, lenient_spaces, ordered=True)
-        return self._request_one(target, method, args, kwargs, timeout, lenient_spaces)
+            request_id = next(self._ids)
+            timeout = self.timeout if timeout == "default" else timeout
+            if self._lossless is None:
+                frame = wire.encode([request_id, target, method, args, kwargs], max_size=self._max_frame_size)
+            else:
+                frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
+            pending = _Pending()
+            sent = True
+            self._send_request(request_id, pending, frame)
+            deadline = (monotonic() + timeout
+                        if timeout is not None and (self._lossless is not None or guard is not None) else None)
+            try:
+                if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
+                    raise self._response_timeout(target, method, timeout)
+            except BaseException:
+                with self._lock:
+                    self._pending.pop(request_id, None)
+                raise
+            if pending.error is not None:
+                raise ConnectionError(str(pending.error))
+            message, buffers = pending.message, pending.buffers
+            if self._decode_queue and message[1] == DECODE_QUEUE_TIMEOUT:
+                raise self._decode_admission_error(message, target, method, timeout)
+            if deadline is None and guard is None:
+                return self._decode_response(message, buffers, lenient_spaces)
+            return self._decode_timed(target, message, buffers, lenient_spaces, guard is not None,
+                                      deadline, method, timeout)
+        except BaseException:
+            # A local encoding error cannot have changed the server's reference.
+            if guard is not None and sent:
+                self._lose_streams([target])
+            raise
+        finally:
+            if guard is not None:
+                guard.release()
 
     @property
     def negotiated_stream_codecs(self) -> Dict[str, Any]:
@@ -537,9 +575,7 @@ class RemoteClient:
             with self._stream_lock:
                 self._stream_resync.difference_update(names)
 
-    def _decode_for(self, target, method, message, buffers, *decode_options):
-        if not self._ordered_stream(target, method):
-            return self._decode_response(message, buffers, *decode_options)
+    def _decode_ordered(self, target, message, buffers, lenient_spaces=False):
         from .stream_codecs import StreamDecoder
         with self._stream_lock:
             stream = self._streams.get(target)
@@ -549,43 +585,18 @@ class RemoteClient:
                     self._streams[target] = stream
         token = _stream_decoder.set(stream)
         try:
-            value = self._decode_response(message, buffers, *decode_options)
+            value = self._decode_response(message, buffers, lenient_spaces)
             stream.finish()
             return value
         finally:
             _stream_decoder.reset(token)
 
-    def _request_one(self, target, method, args, kwargs, timeout, lenient_spaces, *, ordered=False):
-        request_id = next(self._ids)
-        timeout = self.timeout if timeout == "default" else timeout
-        frame = self._request_frame(request_id, target, method, args, kwargs, timeout)
-        try:
-            return self._request_frame_reply(request_id, frame, target, method, timeout, lenient_spaces)
-        except BaseException:
-            if ordered:
-                self._lose_streams([target])
-            raise
-
-    def _request_frame_reply(self, request_id, frame, target, method, timeout, lenient_spaces):
-        pending = _Pending()
-        self._send_request(request_id, pending, frame)
-        deadline = monotonic() + timeout if (self._lossless is not None or self._stream_spec) and timeout is not None else None
-        try:
-            if not pending.lock.acquire(timeout=-1 if timeout is None else timeout):
-                raise self._response_timeout(target, method, timeout)
-        except BaseException:
-            with self._lock:
-                self._pending.pop(request_id, None)
-            raise
-        if pending.error is not None:
-            raise ConnectionError(str(pending.error))
-        if self._decode_queue and pending.message[1] == DECODE_QUEUE_TIMEOUT:
-            raise self._decode_admission_error(pending.message, target, method, timeout)
-        if deadline is None:
-            return self._decode_for(target, method, pending.message, pending.buffers, lenient_spaces)
+    def _decode_timed(self, target, message, buffers, lenient_spaces, ordered, deadline, method, timeout):
         token = _decode_deadline.set(deadline)
         try:
-            return self._decode_for(target, method, pending.message, pending.buffers, lenient_spaces)
+            if ordered:
+                return self._decode_ordered(target, message, buffers, lenient_spaces)
+            return self._decode_response(message, buffers, lenient_spaces)
         except wire._DecodeWaitTimeout:
             raise self._response_timeout(target, method, timeout) from None
         finally:
@@ -702,7 +713,10 @@ class RemoteClient:
                     raise ConnectionError("Malformed batch reply")
                 token = _decode_deadline.set(deadline) if deadline is not None else None
                 try:
-                    results.append(self._decode_for(target, method, message, buffers))
+                    if self._ordered_stream(target, method):
+                        results.append(self._decode_ordered(target, message, buffers))
+                    else:
+                        results.append(self._decode_response(message, buffers))
                 except wire._DecodeWaitTimeout:
                     error = self._response_timeout(target, method, timeout)
                     error.batch_index = index

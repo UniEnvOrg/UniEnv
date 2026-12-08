@@ -267,7 +267,11 @@ class _Connection:
         # Only the negotiated lossless codec is accepted in requests, never JPEG
         # or other codecs registered in the hosting process. The reader has
         # preflighted the entire frame before allowing this codec in a worker.
-        return wire._restore_preflighted(message[3:5], buffers, backend, device, False, False, lossless)
+        decoder = wire._Decoder(buffers, backend, device, allow_codecs=False, lossless=lossless)
+        # Keep the same depth as decoding the pair as a list.
+        args, kwargs = decoder.value(message[3], 1), decoder.value(message[4], 1)
+        decoder.finish()
+        return args, kwargs
 
     def encoding(self) -> Tuple[Optional[str], Optional[int]]:
         link = self.codec_link
@@ -837,7 +841,7 @@ class RemoteServer:
                 or type(message[1]) is not str or type(message[2]) is not str):
             raise wire.WireError("Requests must be [id, target, method, args, kwargs]")
         received = monotonic() if buffers and connection.lossless is not None else None
-        request_id, target, method = message[:3]
+        request_id, target, method = message[0], message[1], message[2]
         batch = target == "" and method == "batch"
         size = 0
         if received is not None and (target or batch):
@@ -936,21 +940,24 @@ class RemoteServer:
                 connection.restore(message, buffers)  # validate without admitting an unauthorized decode
             connection.send(_error(request_id, exc))
             return
-        args = connection, resource, message, buffers, LOSSLESS_CODEC if size else None
         if size:
-            connection.park(resource.group, request_id, (self._prepare_call, args), size, retained, deadline)
-        else:
-            try:
-                resource.group.queue.put(self._prepare_call(*args))
-            except wire.WireError:
-                raise
-            except Exception as exc:  # e.g. the hosted backend cannot represent a dtype
-                connection.send(_error(request_id, exc))
+            payload = self._prepare_lossless_call, (connection, resource, message, buffers)
+            connection.park(resource.group, request_id, payload, size, retained, deadline)
+            return
+        try:
+            args, kwargs = connection.restore(message, buffers, resource.backend, resource.device)
+            if type(args) is not list or type(kwargs) is not dict:
+                raise wire.WireError("Request args must be a list and kwargs a dict")
+            resource.group.queue.put((self._execute, (connection, resource, request_id, method, args, kwargs)))
+        except wire.WireError:
+            raise
+        except Exception as exc:  # e.g. the hosted backend cannot represent a dtype
+            connection.send(_error(request_id, exc))
 
-    def _prepare_call(self, connection: _Connection, resource: _Resource, message: List[Any],
-                      buffers: List[Any], codec: Optional[str]) -> Tuple:
+    def _prepare_lossless_call(self, connection: _Connection, resource: _Resource, message: List[Any],
+                               buffers: List[Any]) -> Tuple:
         request_id, _, method = message[:3]
-        args, kwargs = connection.restore(message, buffers, resource.backend, resource.device, lossless=codec)
+        args, kwargs = connection.restore(message, buffers, resource.backend, resource.device, lossless=LOSSLESS_CODEC)
         if type(args) is not list or type(kwargs) is not dict:
             raise wire.WireError("Request args must be a list and kwargs a dict")
         return self._execute, (connection, resource, request_id, method, args, kwargs)
@@ -1151,22 +1158,6 @@ class RemoteServer:
         if resource.released or (resource.factory is not None and connection not in resource.factory.users):
             raise _not_open(resource.name)
 
-    def _call_result(self, connection: _Connection, resource: _Resource, method: str,
-                     args: List[Any], kwargs: Dict[str, Any], seen: int, request_id: int) -> List[Any]:
-        value = getattr(resource.obj, method)(*args, **kwargs)
-        group = resource.group
-        if method in RESET_METHODS:
-            self._check_spaces(group)
-        if resource.subscribers and method in PUBLISHED_METHODS and resource.publish_results:
-            self._publish(resource, method, value)
-        if connection.stream is not None:
-            value = connection.stream.result(resource, method, value, kwargs.get("mask"),
-                                             connection.max_frame_size, request_id)
-        result = [self._compress(connection, resource, method, value)]
-        if group.version > seen:
-            result.append({r.name: r.space_update() for r in group.resources if r.version > seen})
-        return result
-
     def _entry_reply(self, connection: _Connection, resource: _Resource, request_id: int, method: str,
                      args: List[Any], kwargs: Dict[str, Any], stop_on_none: bool = False):
         # Both dispatch paths format host errors here, with the same traceback.
@@ -1174,15 +1165,28 @@ class RemoteServer:
             if resource.released:
                 raise _not_open(resource.name)
             group = resource.group
-            result = self._call_result(connection, resource, method, args, kwargs, connection.seen.get(group, 0), request_id)
-            if stop_on_none and result[0] is None:
+            seen = connection.seen.get(group, 0)
+            value = getattr(resource.obj, method)(*args, **kwargs)
+            if method in RESET_METHODS:
+                self._check_spaces(group)
+            if resource.subscribers and method in PUBLISHED_METHODS and resource.publish_results:
+                self._publish(resource, method, value)
+            if connection.stream is not None:
+                value = connection.stream.result(resource, method, value, kwargs.get("mask"),
+                                                 connection.max_frame_size, request_id)
+            if connection.compress:
+                value = self._compress(connection, resource, method, value)
+            if stop_on_none and value is None:
                 return None, [MISSING_ELAPSED_TIME]
+            message = [request_id, OK, value]
+            if group.version > seen:
+                message.append({r.name: r.space_update() for r in group.resources if r.version > seen})
             if connection.lossless is None:
-                frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size)
+                frame = wire.encode(message, max_size=connection.max_frame_size)
             else:
                 codec, rate = connection.encoding()
                 link = connection.codec_link
-                frame = wire.encode([request_id, OK, *result], max_size=connection.max_frame_size,
+                frame = wire.encode(message, max_size=connection.max_frame_size,
                                     lossless=codec, lossless_rate=rate,
                                     lossless_backoff=link.backoff if rate is not None and link is not None else None)
             connection.seen[group] = group.version

@@ -33,7 +33,6 @@ __all__ = ["Transport", "StreamTransport", "MemoryTransport", "WebSocketTranspor
            "parse_address"]
 
 _MAX_IOV = 512
-_SMALL_FRAME_BYTES = 64 * 1024
 _ACCEPT_RETRY_DELAY = 0.05  # seconds between retries after a failed accept()
 _log = logging.getLogger(__name__)
 _NONBLOCKING_SEND = (hasattr(socket, "MSG_DONTWAIT") and hasattr(select, "poll")
@@ -207,14 +206,6 @@ class StreamTransport(Transport):
                     self.sock.sendall(view[sent:])
                     sent = 0
 
-    def _read_into(self, buffer: Any) -> None:
-        view = memoryview(buffer).cast("B")
-        while view:
-            count = self._file.readinto(view)
-            if not count:
-                raise ConnectionError("Connection closed by peer")
-            view = view[count:]
-
     def _read(self, size: int) -> bytes:
         data = self._file.read(size)
         if len(data) < size:
@@ -242,25 +233,14 @@ class StreamTransport(Transport):
             total = overhead + sum(sizes)
             if total > self.max_frame_size:
                 raise WireError(f"Frame exceeds the {self.max_frame_size}-byte limit")
-            # One attachment already needs just one body readinto. Read it
-            # directly into aligned storage rather than stage/copy it.
-            if count > 1 and total < _SMALL_FRAME_BYTES:
-                body = bytearray(total - 8 - 8 * count)
-                self._read_into(body)
-                view = memoryview(body)
-                offset = length
-                buffers = FrameBuffers(overhead) if link is not None or self._exact_sizes else []
-                for size in sizes:
-                    buffers.append(view[offset:offset + size])
-                    offset += size
-                if link is not None:
-                    link.observe(total, measured.elapsed)
-                return bytes(view[:length]), buffers
             document = self._read(length)
             buffers = FrameBuffers(overhead) if link is not None or self._exact_sizes else []
+            # BufferedReader can prefetch the bytes. Read each attachment
+            # into aligned storage so NumPy can view it without a repair copy.
             for size in sizes:
-                buffer = np.empty(size, np.uint8)  # writable; not zero-filled
-                self._read_into(buffer)
+                buffer = np.empty(size, np.uint8)
+                if self._file.readinto(buffer) != size:
+                    raise ConnectionError("Connection closed by peer")
                 buffers.append(buffer)
             if link is not None:
                 link.observe(total, measured.elapsed)

@@ -385,34 +385,40 @@ def test_planar_wire_keeps_c_order_and_snapshot(copy, dtype):
     assert bytes(parts[-1]) == expected
 
 
-def test_small_stream_frame_reads_one_writable_body():
+def test_small_stream_frame_decodes_aligned_arrays_without_copies():
     left, right = socket.socketpair()
     receiver = StreamTransport(right)
-    original = receiver._read_into
-    reads = []
-
-    def read_into(buffer):
-        reads.append(len(buffer))
-        original(buffer)
-
-    receiver._read_into = read_into
     try:
         value = [np.zeros(12, np.uint8), b"x", np.ones(24, np.float64), b"", b"abc"]
-        parts, size = wire.encode(value)
+        parts, _ = wire.encode(value)
         left.sendall(b"".join(parts))
         document, buffers = receiver.recv()
-        assert reads == [size - len(parts[0])]
+        # Packed body slices would put the float64 attachment at an odd offset.
         assert (len(document) + value[0].nbytes + len(value[1])) % 8 != 0
         decoded = wire.restore(wire.parse(document), buffers)
         assert same(decoded, value)
-        assert decoded[2].flags.aligned and decoded[2].flags.writeable
-        assert decoded[2].ctypes.data % decoded[2].dtype.alignment == 0
-        assert np.shares_memory(decoded[0], np.frombuffer(buffers[0], np.uint8))
+        for i in (0, 2):
+            assert decoded[i].flags.aligned and decoded[i].flags.writeable
+            assert np.shares_memory(decoded[i], np.frombuffer(buffers[i], np.uint8))
         decoded[0][:] = 9
         assert same(decoded[1:], value[1:])
     finally:
         left.close()
         receiver.close()
+
+
+def test_stream_frame_truncated_inside_attachment():
+    left, right = socket.socketpair()
+    with left:
+        receiver = StreamTransport(right)
+        try:
+            frame = wire.dumps([np.arange(4, dtype=np.float32), np.arange(4, dtype=np.float64)])
+            left.sendall(frame[:-1])
+            left.shutdown(socket.SHUT_WR)
+            with pytest.raises(ConnectionError, match="Connection closed by peer"):
+                receiver.recv()
+        finally:
+            receiver.close()
 
 
 def test_wire_dtype_cache_respects_jax_x64_context():
