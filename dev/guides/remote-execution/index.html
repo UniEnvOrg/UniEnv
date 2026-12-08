@@ -7197,9 +7197,12 @@ mask. Segmentation stays stateless.</p>
 fallback, or <code>encoder="cpu"</code> to use libx264 without probing the GPU. An ordered
 reply uses one mosaic per video leaf, not one encoder per environment. A
 masked reset returns only the selected rows but uses the same full-batch
-canvas, so switching back does not reopen the encoder. The encoder replicates
-tile edges into padding to avoid chroma bleed, and the decoder crops each tile.
-Canvases are at least 160×128. All H.264 encoders tag BT.601 limited range. With PyAV CUDA support and PyTorch, CUDA
+canvas, so switching back does not reopen the encoder. Reset-context video
+uses libx264 even in <code>auto</code> mode: it keeps a CPU encoder between resets, emits
+only keys, and leaves NVENC slots available for step observations. The encoder
+replicates tile edges into padding to avoid chroma bleed, and the decoder crops
+each tile. Canvases are at least 160×128. All H.264 encoders tag BT.601 limited
+range. With PyAV CUDA support and PyTorch, CUDA
 DLPack tensors can stay on the source device for NV12 conversion and NVENC;
 otherwise input is converted on the host. A CPU decoder reconstructs the
 mosaic and the normal backend conversion still applies. H.264 uses chroma
@@ -7217,7 +7220,8 @@ of codec names to allow only those codecs. <code>max_nvenc_sessions</code> caps 
 hardware encoders across all connections to that server (default 2, 0 for
 CPU-only). The audited driver used about 556 MiB per session, even for small
 frames, and creating a session adds first-frame latency. At the cap, H.264
-falls back to libx264. Check <code>client.negotiated_stream_codecs</code> for the accepted
+falls back to libx264 and logs a warning per affected resource and leaf on that
+connection. Check <code>client.negotiated_stream_codecs</code> for the accepted
 options. To extend the protocol, register a <code>StreamCodec</code> under the same
 unique name on both peers before connecting. The name identifies its wire
 format; duplicate registrations are rejected.</p>
