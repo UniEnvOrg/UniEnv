@@ -4,8 +4,17 @@ from __future__ import annotations
 import numpy as np
 
 from unienv_data.base import SpaceStorage
+from unienv_interface.space import DictSpace
 from unienv_interface.space.space_utils import batch_utils as sbu
 from unienv_interface.utils.dict_util import nested_get
+
+
+def _restore_order(space, rows, index):
+    # HDF5 returns only groups with stored leaves. Preserve the same tree as
+    # its scalar reads, even if the declared space includes empty DictSpaces.
+    if isinstance(space, DictSpace):
+        return {key: _restore_order(space[key], child, index) for key, child in rows.items()}
+    return sbu.get_at(space, rows, index)
 
 
 class MappedStorage(SpaceStorage):
@@ -88,7 +97,7 @@ class MappedStorage(SpaceStorage):
         # h5py requires strictly increasing indices; duplicates must be gathered once.
         physical, inverse = np.unique(self._physical(index), return_inverse=True)
         rows = self._read(self._backend_index(physical))
-        return sbu.get_at(self._single_sample_batched_space, rows, self._backend_index(inverse))
+        return _restore_order(self._single_sample_batched_space, rows, self._backend_index(inverse))
 
     def get_column(self, nested_keys):
         keys = (*self._column, *nested_keys)

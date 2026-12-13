@@ -241,3 +241,25 @@ os._exit(0)
     assert rb.get_episode_segments() == [(0, 1, 0)]
     assert rb[0] == 2 and rb.get_episode_data(0) == 20
     rb.close()
+
+
+def test_nested_empty_groups_match_plain_hdf5(tmp_path):
+    space = DictSpace(NP, {"state": DictSpace(NP, {"x": NUMBER, "choices": DictSpace(NP, {})})})
+    path = tmp_path / "batched"
+    writer = BatchedReplayBuffer.create(HDF5Storage, space, lanes=2, cache_path=path)
+    plain = ReplayBuffer.create(HDF5Storage, space, cache_path=tmp_path / "plain")
+
+    def rows(values):
+        return {"state": {"x": np.asarray(values), "choices": {}}}
+
+    writer.append(rows([1, 2]))
+    writer.append(rows([3, 4]))
+    writer.end_episodes([1, 0])
+    writer.dumps()
+    writer.close()
+    plain.extend(rows([2, 4, 1, 3]))
+    rb = ReplayBuffer.load_from(path, backend=NP)
+    for index in (0, slice(1, 3), np.array([0, 2, 3]), slice(None)):
+        assert_tree_equal(rb[index], plain[index])
+    rb.close()
+    plain.close()
