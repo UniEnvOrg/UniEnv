@@ -346,6 +346,9 @@ class HDF5Storage(SpaceStorage[
       (`CHUNK_TARGET_BYTES`). A tuple is padded with the row shape: `chunks=(16,)` groups 16 rows,
       for example. Existing files retain their layout when opened for reading or appending.
 
+    `text="vlen"` stores `TextSpace` leaves as variable-length UTF-8 instead of reserving
+    four bytes per character per row (`text="fixed"`, the default).
+
     Compression (`"gzip"`, `"lzf"`) trades write and random-read speed for size. For camera images prefer
     `VideoStorage` (or `ImageStorage` with JPEG / PNG) over gzip-compressed HDF5; keep low-dim keys uncompressed.
     `compression="blosc2-lz4"` is an opt-in lossless alternative for high-throughput writes. It uses bit shuffle
@@ -518,6 +521,7 @@ class HDF5Storage(SpaceStorage[
             Dict[str, Any],
             Optional[int]
         ] = None, # 0-9 for gzip and Blosc2/LZ4
+        text : Literal["fixed", "vlen"] = "fixed",
         lanes : Optional[int] = None,
         chunks : Union[
             Dict[str, Any],
@@ -543,7 +547,7 @@ class HDF5Storage(SpaceStorage[
                 initial_capacity=initial_capacity,
                 compression=compression,
                 compression_level=compression_level,
-                chunks=chunks, lanes=lanes,
+                chunks=chunks, lanes=lanes, text=text,
             )
 
         # `initial_capacity=0` is valid (an empty, growable dataset), so only fall back when it is None.
@@ -562,7 +566,8 @@ class HDF5Storage(SpaceStorage[
                     maxshape = (capacity,) if capacity is not None else (None,)
                     # `max_length` counts characters, the fixed-length dataset bytes: UTF-8 takes up to 4 bytes
                     # per character, so a `max_length`-byte field cut valid multi-byte strings short
-                    dtype = h5py.string_dtype(encoding='utf-8', length=__class__.TEXT_BYTES_PER_CHAR * space.max_length)
+                    width = None if text == 'vlen' else __class__.TEXT_BYTES_PER_CHAR * space.max_length
+                    dtype = h5py.string_dtype(encoding='utf-8', length=width)
                 else:
                     raise ValueError(f"Unsupported space type: {type(space)}")
 
@@ -629,7 +634,7 @@ class HDF5Storage(SpaceStorage[
                     compression_level=compression_level if not isinstance(compression_level, Mapping) else compression_level.get(
                         key, compression_level.get("*", None)
                     ),
-                    lanes=lanes,
+                    lanes=lanes, text=text,
                     chunks=chunks if not isinstance(chunks, Mapping) else chunks.get(key, chunks.get("*", None)),
                 )
 
@@ -777,6 +782,7 @@ class HDF5Storage(SpaceStorage[
             Optional[Union[bool, int, Tuple[int, ...]]]
         ] = None,
         reduce_io : bool = True,
+        text : Literal["fixed", "vlen"] = "fixed",
         lanes : Optional[int] = None,
         **kwargs
     ) -> "HDF5Storage":
@@ -784,6 +790,8 @@ class HDF5Storage(SpaceStorage[
             "cache_path must be provided for HDF5Storage"
         assert not multiprocessing, \
             "HDF5Storage does not support multiprocessing safe creation. Please create the storage in the main process and then load it in child processes."
+        if text not in ("fixed", "vlen"):
+            raise ValueError("text must be 'fixed' or 'vlen'")
         if capacity is None and initial_capacity is None:
             # Unbounded storages start empty and grow through `extend_length`.
             initial_capacity = 0
@@ -800,7 +808,7 @@ class HDF5Storage(SpaceStorage[
                 initial_capacity=initial_capacity,
                 compression=compression,
                 compression_level=compression_level,
-                chunks=chunks, lanes=lanes,
+                chunks=chunks, lanes=lanes, text=text,
             )
             return cls(single_instance_space, root, capacity=capacity, reduce_io=reduce_io, is_mutable=True)
         except Exception:
