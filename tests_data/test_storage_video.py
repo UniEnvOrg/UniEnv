@@ -607,3 +607,25 @@ def test_adopt_real_video_storage_segments(tmp_path, composite):
         np.testing.assert_array_equal(actual['video'] if composite else actual, frames)
         if composite:
             np.testing.assert_array_equal(actual['frame_id'], np.arange(6))
+
+
+def test_file_index_replace_failure_propagates(tmp_path, monkeypatch):
+    path = tmp_path / "video"
+    storage = VideoStorage.create(_rgb_space(), cache_path=path, **LOSSLESS_RGB_KWARGS)
+    storage.dumps(path)
+    index = path / "episode_index.json"
+    original = index.read_bytes()
+
+    replace = os.replace
+
+    def interrupt(src, dest):
+        if dest != index:
+            return replace(src, dest)
+        assert src.parent == path
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(os, "replace", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        storage.dumps(path)
+    assert index.read_bytes() == original and not list(path.glob("*.tmp"))
+    storage.close()

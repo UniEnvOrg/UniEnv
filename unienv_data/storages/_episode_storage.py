@@ -6,10 +6,12 @@ from unienv_interface.space.space_utils import batch_utils as sbu, flatten_utils
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.utils.symbol_util import *
 
-from unienv_data.base import SpaceStorage, BatchT, IndexableType
+from unienv_data._atomic import atomic_write
+from unienv_data.base import BufferedSegmentWriter, SpaceStorage, BatchT, IndexableType
 from ._io_pool import map_io
 
 import numpy as np
+from copy import deepcopy
 import os
 import glob
 import json
@@ -18,6 +20,12 @@ import shutil
 from abc import abstractmethod
 
 LOGGER = logging.getLogger(__name__)
+
+class _BufferedLaneWriter(BufferedSegmentWriter):
+    def _append(self, value):
+        # Per-row views must not retain a whole step or alias a reused input batch.
+        super()._append(deepcopy(value))
+
 
 class EpisodeStorageBase(SpaceStorage[
     BatchT,
@@ -36,6 +44,7 @@ class EpisodeStorageBase(SpaceStorage[
 
     # ========== Instance Implementations ==========
     single_file_ext = None
+    row_order_sensitive = True
 
     def __init__(
         self,
@@ -45,6 +54,7 @@ class EpisodeStorageBase(SpaceStorage[
         mutable : bool = True,
         capacity : Optional[int] = None,
         length : int = 0,
+        lanes : Optional[int] = None,
     ):
         assert cache_filename is not None, "EpisodeStorage requires a cache filename"
         super().__init__(single_instance_space)
@@ -58,8 +68,111 @@ class EpisodeStorageBase(SpaceStorage[
         self._file_ranges: List[Tuple[int, int]] = []
         self._cache_index_starts : BArrayType = None # For efficient index-based lookup, shape (num_cache_entries,)
         self._cache_index_ranges : BArrayType = None # File ranges for each cache entry, shape (num_cache_entries, 2)
-        self._rebuild_file_range_cache()
+        self.lanes = lanes
+        self._lane_ranges = {}
+        self._lane_lookup = {}
+        self._lane_writers = {}
+        if lanes is None:
+            self._rebuild_file_range_cache()
+        elif lanes <= 0 or capacity is not None:
+            raise ValueError("Episode lanes require a positive lane count and unbounded storage")
+        elif not mutable or os.path.exists(self._index_metadata_path):
+            self._load_lane_index()
     
+    def _lane_filename(self, lane, first, last):
+        suffix = f".{self.file_ext}" if self.file_ext else ""
+        return os.path.join(self._cache_path, f"{lane}_{first}_{last}{suffix}")
+
+    def _load_lane_index(self):
+        with open(self._index_metadata_path) as f:
+            data = json.load(f)
+        if data["lanes"] != self.lanes:
+            raise ValueError("Lane count disagrees with episode index")
+        for lane, first, last in data["file_ranges"]:
+            ranges = self._lane_ranges.setdefault(lane, [])
+            if not 0 <= lane < self.lanes or not 0 <= first <= last or (ranges and first <= ranges[-1][1]):
+                raise ValueError("Invalid lane file range")
+            filename = self._lane_filename(lane, first, last)
+            if not os.path.isfile(filename):
+                raise FileNotFoundError(filename)
+            ranges.append((first, last))
+
+    def _open_lane_writer(self):
+        return _BufferedLaneWriter(self)
+
+    def _save_lane_writer(self, writer, filename):
+        self.set_to_file_safe(filename, sbu.concatenate(self._batched_single_space, writer._values))
+
+    def append_lanes(self, step, rows, active):
+        if not self.is_mutable or self.lanes != len(active) or step * self.lanes != len(self):
+            raise ValueError("Expected the next complete step of a mutable lane storage")
+        for lane, enabled in enumerate(active):
+            runs = self._lane_writers.get(lane)
+            if not enabled:
+                # Close the encoder now. Keep the completed run unpublished until
+                # the episode ends; a discard must also drop runs before a gap.
+                if runs:
+                    runs[-1][1].finish()
+                continue
+            if runs is None:
+                runs = self._lane_writers[lane] = []
+            if not runs or runs[-1][1].is_finished:
+                runs.append((step, self._open_lane_writer()))
+            runs[-1][1].append(sbu.get_at(self._batched_single_space, rows, lane))
+        self.extend_length(self.lanes)
+
+    def end_lane_segments(self, lanes):
+        for lane in lanes:
+            runs = self._lane_writers[lane]
+            for first, writer in runs:
+                writer.finish()
+                last = first + len(writer) - 1
+                self._save_lane_writer(writer, self._lane_filename(lane, first, last))
+                self._lane_ranges.setdefault(lane, []).append((first, last))
+            self._lane_lookup.pop(lane, None)
+            del self._lane_writers[lane]
+
+    def discard_lane_segments(self, lanes):
+        for lane in lanes:
+            for _, writer in self._lane_writers.pop(lane, ()):
+                writer.abort()
+
+    def _lane_file_offsets(self, index):
+        if isinstance(index, int):
+            rows = np.array([index])
+        elif index is Ellipsis or isinstance(index, slice):
+            rows = np.arange(len(self)) if index is Ellipsis else np.arange(*index.indices(len(self)))
+        else:
+            rows = self.backend.to_numpy(index)
+            if rows.dtype.kind == "b":
+                rows = np.flatnonzero(rows)
+            if np.any(rows < 0):
+                rows = np.where(rows < 0, rows + len(self), rows)
+        steps, lanes = np.divmod(rows, self.lanes)
+        jobs = []
+        if not len(rows):
+            return 0, jobs
+        # Group once rather than scanning every requested row for every lane.
+        order = np.argsort(lanes, kind="stable")
+        for positions in np.split(order, np.flatnonzero(np.diff(lanes[order])) + 1):
+            lane = lanes[positions[0]]
+            selected = steps[positions]
+            if lane not in self._lane_lookup:
+                self._lane_lookup[lane] = np.asarray(self._lane_ranges.get(lane, ()), dtype=np.int64).reshape(-1, 2)
+            ranges = self._lane_lookup[lane]
+            files = np.searchsorted(ranges[:, 0], selected, side="right") - 1
+            if np.any(files < 0) or np.any(selected > ranges[files, 1]):
+                raise IndexError("Lane row has no published episode file")
+            order = np.argsort(files, kind="stable")
+            for mask in np.split(order, np.flatnonzero(np.diff(files[order])) + 1):
+                file = files[mask[0]]
+                first, last = ranges[file]
+                filename = self._lane_filename(lane, first, last)
+                offsets = self.backend.from_numpy(selected[mask] - first, device=self.device)
+                destinations = self.backend.from_numpy(positions[mask], device=self.device)
+                jobs.append((filename, offsets, destinations))
+        return len(rows), jobs
+
     def _make_filename(self, start_idx: int, end_idx: int) -> str:
         """Construct a filename from start and end indices."""
         if self.file_ext is not None:
@@ -101,13 +214,13 @@ class EpisodeStorageBase(SpaceStorage[
 
     def _save_file_range_cache(self):
         """Persist the current file range cache to metadata."""
-        metadata_path = self._index_metadata_path
-        try:
-            with open(metadata_path, "w") as f:
+        with atomic_write(self._index_metadata_path) as f:
+            if self.lanes is None:
                 json.dump({"file_ranges": self._file_ranges}, f)
-        except Exception as e:
-            LOGGER.warning("Failed to save episode index metadata: %s", e)
-    
+            else:
+                ranges = [(lane, first, last) for lane, runs in self._lane_ranges.items() for first, last in runs]
+                json.dump({"lanes": self.lanes, "file_ranges": ranges}, f)
+
     def get_start_end_filename_iter(self) -> Iterable[Tuple[int, int, str]]:
         """Iterate over (start_idx, end_idx, filename) tuples, constructing filenames on the fly."""
         for start_idx, end_idx in self._file_ranges:
@@ -147,7 +260,7 @@ class EpisodeStorageBase(SpaceStorage[
         self._invalidate_file_range_lookup_cache()
 
     def get_segments(self):
-        return list(self._file_ranges)
+        return list(self._file_ranges) if self.lanes is None else None
 
     def _invalidate_file_range_lookup_cache(self):
         self._cache_index_starts = None
@@ -192,7 +305,7 @@ class EpisodeStorageBase(SpaceStorage[
         """Get the length (number of time steps) stored in a given episode file."""
         base = os.path.basename(filename)
         name_part = base[:-(len(self.file_ext) + 1)] if self.file_ext is not None else base
-        start_str, end_str = name_part.split("_")
+        start_str, end_str = name_part.rsplit("_", 2)[-2:]
         start_idx = int(start_str)
         end_idx = int(end_str)
         if start_idx <= end_idx:
@@ -217,6 +330,9 @@ class EpisodeStorageBase(SpaceStorage[
         Convert an index (which can be an integer, slice, list of integers, or backend array) to a list of filenames and offsets.
         Each filename corresponds to an episode file, and the offset indicates the position within that episode.
         """
+        if self.lanes is not None:
+            return self._lane_file_offsets(index)
+
         def generate_episode_ranges(
             filename : Union[str, os.PathLike],
             start_idx : int,
@@ -676,6 +792,9 @@ class EpisodeStorageBase(SpaceStorage[
         assert self.is_mutable, "Cannot clear a read-only storage"
         if self.capacity is None:
             self.length = 0
+        self.discard_lane_segments(list(self._lane_writers))
+        self._lane_ranges.clear()
+        self._lane_lookup.clear()
         shutil.rmtree(self._cache_path)
         os.makedirs(self._cache_path, exist_ok=True)
         self._file_ranges = []
@@ -683,4 +802,4 @@ class EpisodeStorageBase(SpaceStorage[
         self._save_file_range_cache()
 
     def close(self):
-        pass
+        self.discard_lane_segments(list(getattr(self, "_lane_writers", ())))

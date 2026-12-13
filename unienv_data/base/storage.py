@@ -208,6 +208,42 @@ class SpaceStorage(abc.ABC, Generic[BatchT, BArrayType, BDeviceType, BDtypeType,
     def get_segments(self):
         return None
 
+    # Sequence-based layouts must opt in and implement the entire lane protocol.
+    row_order_sensitive = False
+    _accepts_lanes = False
+    _forwards_lanes = False
+
+    @classmethod
+    def _lane_kwargs(cls, kwargs):
+        """Route `lanes` through composites, never to an ordinary row backend."""
+        if kwargs.get("lanes") is None:
+            return kwargs
+        if cls.row_order_sensitive:
+            for method in ("append_lanes", "end_lane_segments", "discard_lane_segments"):
+                if getattr(cls, method) is getattr(SpaceStorage, method):
+                    raise TypeError(f"{cls.__name__} is row_order_sensitive but lacks lane support ({method})")
+        if cls.extend_length is SpaceStorage.extend_length and cls.append_lanes is SpaceStorage.append_lanes:
+            raise TypeError(f"{cls.__name__} needs unbounded storage with extend_length for batched replay")
+        if cls._forwards_lanes:
+            return kwargs
+        options = kwargs.copy()
+        options.pop("_published_rows", None)
+        if not (cls.row_order_sensitive or cls._accepts_lanes):
+            options.pop("lanes")
+        return options
+
+    def append_lanes(self, step: int, rows, active) -> None:
+        """Append one time-major batch. The writer already zeroed inactive rows."""
+        n = len(active)
+        self.extend_length(n)
+        self.set(slice(step * n, (step + 1) * n), rows)
+
+    def end_lane_segments(self, lanes) -> None:
+        """Finish the selected lanes' episodes (no-op for row storages)."""
+
+    def discard_lane_segments(self, lanes) -> None:
+        """Discard open segments of the selected lanes (no-op for row storages)."""
+
     def mark_segment_start(self, start_index: int) -> None:
         assert not self.has_open_segment, "A segment is already open"
         if self.capacity is None:

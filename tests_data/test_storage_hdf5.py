@@ -470,3 +470,29 @@ def test_space_metadata_roundtrips_via_hdf5_attrs_and_replay_metadata(tmp_path):
     loaded = ReplayBuffer.load_from(published, backend=B)
     with closing(loaded.storage):
         assert spaces_equal_with_metadata(loaded.single_space, space)
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_vlen_text_roundtrip(tmp_path, nested):
+    from unienv_interface.space import TextSpace
+
+    space = TextSpace(B, max_length=16384)
+    values = np.array(["", "a", "π😀", "界" * 16384], dtype=object)
+    data = values
+    if nested:
+        space = DictSpace(B, {"sub": DictSpace(B, {"info": space})})
+        data = {"sub": {"info": values}}
+    path = tmp_path / "text.hdf5"
+    with pytest.raises(ValueError, match="text must be"):
+        HDF5Storage.create(space, capacity=None, cache_path=path, text="unknown")
+    with closing(HDF5Storage.create(space, capacity=None, cache_path=path, text="vlen", compression="lzf")) as st:
+        st.extend_length(4)
+        st.set(slice(None), data)
+        ds = st.root["sub/info" if nested else HDF5Storage.DEFAULT_KEY]
+        assert ds.dtype.kind == "O" and h5py.check_string_dtype(ds.dtype).encoding == "utf-8"
+        st.dumps(path)
+    with closing(HDF5Storage.load_from(path, space)) as st:
+        assert_tree_equal(st.get(slice(None)), data)
+        column = st.get_column(["sub", "info"]) if nested else st
+        index = np.array([2, 3, 0, 2])
+        np.testing.assert_array_equal(column.get(index), values[index])
