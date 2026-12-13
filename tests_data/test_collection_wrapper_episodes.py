@@ -359,3 +359,42 @@ def test_swap_in_start_mode_finalizes_without_a_second_record(tmp_path):
     assert old.get_episode_segments() == [(0, 2, 0)]
     wrapper.step(np.zeros(2, np.float32))
     np.testing.assert_array_equal(new.get_episode_data(0), [4, 4])  # the new buffer's part gets its own record
+
+
+def test_vector_only_unbatches_context_on_start_and_info_on_end(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    env = StubEnv(batch_size=8, terminate_above=2)
+    writer = _batched(tmp_path, EPISODE_SPACE, lanes=8)
+    wrapper = ReplayBufferCollectionWrapper(env, writer)
+    wrapper.reset(seed=1)
+    context = Mock(wraps=wrapper._unbatch_context)
+    info = Mock(wraps=wrapper._slot_info)
+    monkeypatch.setattr(wrapper, "_unbatch_context", context)
+    monkeypatch.setattr(wrapper, "_slot_info", info)
+    action = np.zeros((8, 2), np.float32)
+    wrapper.step(action)
+    assert [call.args[1] for call in context.call_args_list] == list(range(8))
+    context.reset_mock()
+    with monkeypatch.context() as patch:
+        convert = Mock(wraps=wrapper.backend.to_numpy)
+        patch.setattr(wrapper.backend, "to_numpy", convert)
+        _, reward, terminated, truncated, last_info = wrapper.step(action)
+        assert [id(call.args[0]) for call in convert.call_args_list] == [id(reward), id(terminated), id(truncated)]
+    context.assert_not_called()
+    info.assert_not_called()
+    wrapper.reset(mask=np.arange(8) == 3, seed=2)
+    assert info.call_count == 1 and info.call_args.args[0] is last_info and info.call_args.args[1] == 3
+    info.reset_mock()
+    env.position[5] = 3
+    *_, last_info = wrapper.step(action)
+    assert context.call_count == 1 and context.call_args.args[1] == 3
+    assert info.call_count == 1 and info.call_args.args[0] is last_info and info.call_args.args[1] == 5
+    wrapper.reset()
+    writer.dumps()
+    writer.close()
+    rb = ReplayBuffer.load_from(tmp_path, backend=B)
+    records = _records(rb)
+    assert [int(r["length"]) for _, _, r in records] == [2, 3, 3, 3, 3, 1, 3, 3, 3]
+    assert [int(r["terminated"]) for _, _, r in records] == [0, 1, 0, 0, 0, 0, 0, 0, 0]
+    rb.close()

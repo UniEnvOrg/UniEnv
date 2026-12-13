@@ -81,6 +81,28 @@ class _EpisodeAccumulator:
     info: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
+class _LaneEpisodes:
+    """Batched accumulators for a vector writer with episode records."""
+
+    def __init__(self, lanes: int):
+        self.returns = np.zeros(lanes, dtype=np.float64)
+        self.lengths = np.zeros(lanes, dtype=np.int64)
+        self.terminated = np.zeros(lanes, dtype=bool)
+        self.truncated = np.zeros(lanes, dtype=bool)
+        self.contexts: Dict[int, Any] = {}
+        self.info: Optional[Dict[str, Any]] = None
+
+    def clear(self, lanes: Sequence[int]) -> None:
+        # Flags are overwritten for the whole batch on the next step.
+        indexes = list(lanes)
+        self.returns[indexes] = 0
+        self.lengths[indexes] = 0
+        for i in indexes:
+            del self.contexts[i]
+        if not self.contexts:
+            self.info = None
+
+
 PathLike = Union[str, "os.PathLike[str]"]
 
 
@@ -174,11 +196,12 @@ class ReplayBufferCollectionWrapper(
             raise ValueError(f"episode_data_at must be 'auto', 'start' or 'end', got {episode_data_at!r}.")
         self._episode_builder: Optional[Callable[[EpisodeSummary], Any]] = episode_builder
         self._episode_data_at: str = episode_data_at
-        # Lane index -> what is known about its open episode
+        # Plain buffers accumulate one summary; vector writers track whole batches.
         self._episode_accumulators: Dict[int, _EpisodeAccumulator] = {}
 
         self._buffer = self._checked_buffer(replay_buffers)
         self._records_at_start = self._resolve_records_at_start(self._buffer)
+        self._lane_episodes = self._new_lane_episodes(self._buffer)
 
         self._transition_builder_is_transform: bool = isinstance(
             transition_builder, DataTransformation
@@ -457,13 +480,19 @@ class ReplayBufferCollectionWrapper(
                 # Building the batched space costs ~250 us per step (BoxSpace bound checks): only when validating
                 self._validate(transition, sbu.batch_space(rb.single_space, B))
             rb.append(transition, active=np.ones(B, dtype=bool))
-            if rb.episode_space is not None:
-                for i in range(B):
-                    self._accumulate_episode(
-                        i, self._unbatch_context(prev_context, i), reward[i],
-                        terminated[i], truncated[i], self._slot_info(info, i),
-                    )
-            done = self.backend.to_numpy(self._done(terminated, truncated))
+            episodes = self._lane_episodes
+            if episodes is None:
+                done = self.backend.to_numpy(self._done(terminated, truncated))
+            else:
+                # Every lane steps, so zero length identifies exactly the new episodes.
+                for i in np.flatnonzero(episodes.lengths == 0).tolist():
+                    episodes.contexts[i] = self._unbatch_context(prev_context, i)
+                episodes.lengths += 1
+                episodes.returns += self.backend.to_numpy(reward).reshape(B)
+                episodes.terminated[:] = self.backend.to_numpy(terminated).reshape(B)
+                episodes.truncated[:] = self.backend.to_numpy(truncated).reshape(B)
+                episodes.info = info  # slice only on a done step or a later reset/swap
+                done = episodes.terminated | episodes.truncated
             lanes = np.flatnonzero(done).tolist()
             if lanes:
                 self._end_lanes(rb, lanes)
@@ -870,6 +899,12 @@ class ReplayBufferCollectionWrapper(
 
     _START_RECORD_KEYS = frozenset({"context", "env_index"})
 
+    @staticmethod
+    def _new_lane_episodes(rb) -> Optional[_LaneEpisodes]:
+        if isinstance(rb, BatchedReplayBuffer) and rb.episode_space is not None:
+            return _LaneEpisodes(rb.lanes)
+        return None
+
     def _resolve_records_at_start(self, rb) -> bool:
         if isinstance(rb, BatchedReplayBuffer):
             if self._episode_data_at == "start":
@@ -934,33 +969,35 @@ class ReplayBufferCollectionWrapper(
         if rb.episode_space is None or accumulator is None or self._records_at_start:
             rb.mark_segment_end()  # in start mode the record came with the episode's first step
             return
-        summary = self._summary(accumulator, None, cut)
-        rb.mark_segment_end(episode_data=self._build_episode_record(rb, summary))
-
-    @staticmethod
-    def _summary(accumulator, lane, cut):
-        return EpisodeSummary(
+        summary = EpisodeSummary(
             context=accumulator.context,
             total_reward=accumulator.total_reward,
             length=accumulator.length,
             terminated=False if cut else accumulator.terminated,
             truncated=True if cut else accumulator.truncated,
             info=accumulator.info,
-            env_index=lane,
+            env_index=None,
         )
+        rb.mark_segment_end(episode_data=self._build_episode_record(rb, summary))
 
     def _end_lanes(self, rb: BatchedReplayBuffer, lanes, *, cut=False) -> None:
         if not lanes:
             return
         records = None
-        if rb.episode_space is not None:
+        episodes = self._lane_episodes
+        if episodes is not None:
             records = sbu.concatenate(rb.episode_space, [
-                self._build_episode_record(rb, self._summary(self._episode_accumulators[i], i, cut))
-                for i in lanes
+                self._build_episode_record(rb, EpisodeSummary(
+                    context=episodes.contexts[i], total_reward=float(episodes.returns[i]),
+                    length=int(episodes.lengths[i]), env_index=i,
+                    terminated=False if cut else bool(episodes.terminated[i]),
+                    truncated=True if cut else bool(episodes.truncated[i]),
+                    info=self._slot_info(episodes.info, i),
+                )) for i in lanes
             ])
         rb.end_episodes(lanes, records)
-        for i in lanes:
-            self._episode_accumulators.pop(i, None)
+        if episodes is not None:
+            episodes.clear(lanes)
 
     def _handle_reset_boundary(self, mask: Optional[BArrayType]) -> None:
         if mask is not None:
@@ -1070,6 +1107,7 @@ class ReplayBufferCollectionWrapper(
         self._buffer = new
         self._records_at_start = records_at_start
         self._episode_accumulators.clear()
+        self._lane_episodes = self._new_lane_episodes(new)
         return [old]
 
     buffer_swap = set_replay_buffers
