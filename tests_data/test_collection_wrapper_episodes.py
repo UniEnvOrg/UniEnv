@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from unienv_data.replay_buffer import EpisodeSummary, ReplayBuffer, ReplayBufferCollectionWrapper
+from unienv_data.replay_buffer import BatchedReplayBuffer, EpisodeSummary, ReplayBuffer, ReplayBufferCollectionWrapper
 from unienv_data.storages.hdf5 import HDF5Storage
 from unienv_interface.backends.numpy import NumpyComputeBackend as B
 from unienv_interface.space import BoxSpace, DictSpace
@@ -33,6 +33,13 @@ def _rb(tmp_path, name, episode_space=EPISODE_SPACE):
     return ReplayBuffer.create(
         HDF5Storage, STEP_SPACE, cache_path=str(tmp_path / name),
         episode_space=episode_space, episode_storage_cls=HDF5Storage,
+    )
+
+
+def _batched(tmp_path, space, lanes=2):
+    return BatchedReplayBuffer.create(
+        HDF5Storage, STEP_SPACE, cache_path=tmp_path, lanes=lanes,
+        episode_space=space, episode_storage_cls=HDF5Storage,
     )
 
 
@@ -93,7 +100,7 @@ def test_context_space_as_episode_space_stores_each_context_once(tmp_path):
     np.testing.assert_array_equal(np.stack(contexts), [[7, 7], [8, 8]])
 
 
-def test_per_env_records_per_slot_with_masked_resets(tmp_path):
+def test_vector_records_per_slot_with_masked_resets(tmp_path):
     env = SuccessEnv(batch_size=2)
     space = DictSpace(B, {
         "context": CONTEXT,
@@ -102,8 +109,8 @@ def test_per_env_records_per_slot_with_masked_resets(tmp_path):
         "env_index": BoxSpace(B, 0, np.inf, np.int64, shape=()),
         "truncated": BoxSpace(B, 0, 1, np.int64, shape=()),
     })
-    buffers = [_rb(tmp_path, f"rb{i}", space) for i in range(2)]
-    wrapper = ReplayBufferCollectionWrapper(env, buffers, replay_mode="per_env")
+    writer = _batched(tmp_path, space)
+    wrapper = ReplayBufferCollectionWrapper(env, writer)
     wrapper.reset(seed=1)
     for _ in range(2):
         wrapper.step(np.zeros((2, 2), np.float32))
@@ -113,17 +120,61 @@ def test_per_env_records_per_slot_with_masked_resets(tmp_path):
         _, _, terminated, truncated, _ = wrapper.step(np.ones((2, 2), np.float32))
         done = terminated | truncated
 
-    (start, end, slot0), = _records(buffers[0])
+    writer.dumps()
+    if writer.open_lanes:
+        writer.discard_episodes(writer.open_lanes)
+    writer.close()
+    rb = ReplayBuffer.load_from(tmp_path, backend=B)
+    records = _records(rb)
+    (start, end, slot0), = [r for r in records if int(r[2]["env_index"]) == 0]
     assert (int(slot0["success"]), int(slot0["truncated"]), int(slot0["env_index"])) == (1, 0, 0)
     assert int(slot0["length"]) == end - start
     np.testing.assert_array_equal(slot0["context"], [1, 1])
-    slot1_records = _records(buffers[1])
+    slot1_records = [r for r in records if int(r[2]["env_index"]) == 1]
     _, _, cut = slot1_records[0]
     assert (int(cut["success"]), int(cut["truncated"]), int(cut["length"]), int(cut["env_index"])) == (0, 1, 2, 1)
     np.testing.assert_array_equal(cut["context"], [1, 1])
     if len(slot1_records) > 1:  # slot 1 also finished its second episode
         np.testing.assert_array_equal(slot1_records[1][2]["context"], [9, 9])
-    assert buffers[1].get_episode_ids(len(buffers[1]) - 1) in (-1, slot1_records[-1][2] is not None and buffers[1].get_episode_ids(len(buffers[1]) - 1))
+    rb.close()
+
+
+def test_eight_lanes_masked_reset_and_swap_finalize_summaries(tmp_path):
+    space = BoxSpace(B, 0, 7, np.int64, shape=())
+    writer = _batched(tmp_path / "old", space, lanes=8)
+    new = _batched(tmp_path / "new", space, lanes=8)
+    seen = []
+
+    def builder(summary):
+        seen.append(summary)
+        return np.asarray(summary.env_index, np.int64)
+
+    env = StubEnv(batch_size=8, terminate_above=100)
+    wrapper = ReplayBufferCollectionWrapper(env, writer, episode_builder=builder)
+    wrapper.reset(seed=1)
+    action = np.ones((8, 2), np.float32)
+    first = wrapper.step(action)[1]
+    mask = np.isin(np.arange(8), [2, 5])
+    wrapper.reset(mask=mask, seed=3)
+    second = wrapper.step(action)[1]
+    wrapper.set_replay_buffers(new, finalize_old_segments=True)
+    writer.dumps()
+    writer.close()
+    new.close()
+    rb = ReplayBuffer.load_from(tmp_path / "old", backend=B)
+    records = _records(rb)
+    assert [int(record) for _, _, record in records] == [2, 5, *range(8)]
+    assert len(seen) == len(records)
+    for k, ((start, end, record), summary) in enumerate(zip(records, seen)):
+        lane = summary.env_index
+        assert lane == int(record)
+        assert not summary.at_start and not summary.terminated and summary.truncated
+        assert summary.length == end - start == int(summary.info["step"]) == (1 if mask[lane] else 2)
+        seed = 3 if mask[lane] and k >= 2 else 1
+        np.testing.assert_array_equal(summary.context, [seed, seed])
+        expected = first[lane] if k < 2 else second[lane] + (0 if mask[lane] else first[lane])
+        assert summary.total_reward == pytest.approx(expected)
+    rb.close()
 
 
 def test_custom_episode_builder_gets_the_summary(tmp_path):
@@ -227,21 +278,27 @@ def test_auto_writes_context_records_at_the_first_step(tmp_path):
     np.testing.assert_array_equal(rb.get_episode_data(1), [8, 8])
 
 
-def test_per_env_start_records_with_env_index(tmp_path):
+def test_vector_auto_defers_context_records_until_end_and_rejects_start(tmp_path):
     env = StubEnv(batch_size=2)
-    buffers = [_rb(tmp_path, f"rb{i}", START_SPACE) for i in range(2)]
-    wrapper = ReplayBufferCollectionWrapper(env, buffers, replay_mode="per_env")
+    writer = _batched(tmp_path, START_SPACE)
+    with pytest.raises(ValueError, match="start"):
+        ReplayBufferCollectionWrapper(env, writer, episode_data_at="start")
+    wrapper = ReplayBufferCollectionWrapper(env, writer)
     wrapper.reset(seed=3)
     wrapper.step(np.zeros((2, 2), np.float32))
-    for i, rb in enumerate(buffers):
-        record = rb.get_episode_data(int(rb.get_episode_ids(0)))
-        assert int(record["env_index"]) == i
-        np.testing.assert_array_equal(record["context"], [3, 3])
+    writer.dumps()
+    snapshot = ReplayBuffer.load_from(tmp_path, backend=B)
+    assert len(snapshot) == 0
+    snapshot.close()
     wrapper.reset(mask=np.array([True, False]), seed=4)
     wrapper.step(np.zeros((2, 2), np.float32))
-    assert buffers[0].get_episode_segments()[0] == (0, 1, 0)
-    np.testing.assert_array_equal(buffers[0].get_episode_data(1)["context"], [4, 4])
-    assert buffers[1].get_episode_ids(np.arange(2)).tolist() == [0, 0]  # still the first episode
+    wrapper.reset()
+    writer.dumps()
+    writer.close()
+    rb = ReplayBuffer.load_from(tmp_path, backend=B)
+    assert [(s, e, int(r["env_index"])) for s, e, r in _records(rb)] == [(0, 1, 0), (1, 2, 0), (2, 4, 1)]
+    np.testing.assert_array_equal([r["context"] for _, _, r in _records(rb)], [[3, 3], [4, 4], [3, 3]])
+    rb.close()
 
 
 def test_auto_waits_for_the_end_when_the_record_needs_it(tmp_path):

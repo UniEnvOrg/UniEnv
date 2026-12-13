@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import pytest
 
-from unienv_data.replay_buffer import ReplayBuffer, ReplayBufferCollectionWrapper
+from unienv_data.replay_buffer import BatchedReplayBuffer, ReplayBuffer, ReplayBufferCollectionWrapper
 from unienv_data.storages.parquet import ParquetStorage
 from unienv_interface.backends.numpy import NumpyComputeBackend
 from unienv_interface.env_base.env import Env
@@ -291,6 +291,7 @@ def _make_rb(
     transition_keys,
     capacity=None,
     maintain_segment_metadata=False,
+    lanes=None,
 ):
     """Create a DictSpace replay buffer with ParquetStorage (Numpy backend)."""
     spaces = {}
@@ -355,6 +356,8 @@ def _make_rb(
             )
 
     single_space = DictSpace(NumpyComputeBackend, spaces)
+    if lanes is not None:
+        return BatchedReplayBuffer.create(ParquetStorage, single_space, lanes=lanes, cache_path=tmp_path)
     return ReplayBuffer.create(
         ParquetStorage,
         single_space,
@@ -364,17 +367,18 @@ def _make_rb(
     )
 
 
-# ===================================================================
-# Test 1: B=None, K=1, auto → shared append
-# ===================================================================
+def _finish(writer):
+    writer.end_episodes(writer.open_lanes)
+    writer.dumps()
+    writer.close()
+    return ReplayBuffer.load_from(writer.cache_path, backend=NumpyComputeBackend)
 
 
-def test_unbatched_shared_append(tmp_path):
+def test_unbatched_append(tmp_path):
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
     rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "terminated", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="auto")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
-    assert wrapper.replay_mode == "shared"
 
     wrapper.reset()
     for _ in range(5):
@@ -392,17 +396,11 @@ def test_unbatched_shared_append(tmp_path):
     assert np.abs(t0["reward"] - 1.0) < 1e-6
 
 
-# ===================================================================
-# Test 2: B=1, K=1, auto → shared append after unbatching slot 0
-# ===================================================================
-
-
-def test_batched1_shared_unbatch_append(tmp_path):
+def test_batched1_unbatch_append(tmp_path):
     env = DummyBatchedEnv1(obs_dim=3, act_dim=2)
     rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "terminated", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="auto")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
-    assert wrapper.replay_mode == "shared"
     assert wrapper.batch_size == 1
 
     wrapper.reset()
@@ -417,151 +415,76 @@ def test_batched1_shared_unbatch_append(tmp_path):
     assert t0["action"].shape == (2,)  # unbatched
 
 
-# ===================================================================
-# Test 3: B>1, K=1, segment-unaware buffer → shared extend
-# ===================================================================
-
-
-def test_batched_shared_extend(tmp_path):
+def test_batched_append(tmp_path):
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "terminated", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="auto")
+    rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
-    assert wrapper.replay_mode == "shared"
 
     wrapper.reset()
     action = np.zeros((B, 2), dtype=np.float32)
     for _ in range(5):
         wrapper.step(action)
 
+    rb = _finish(rb)
     assert len(rb) == B * 5
 
     t0 = rb.get_at(0)
     assert t0["obs"].shape == (3,)
 
 
-# ===================================================================
-# Test 4: B>1, K=1, segment-aware buffer → auto rejects
-# ===================================================================
+def test_batched_requires_one_matching_writer(tmp_path):
+    env = DummyBatchedEnvN(batch_size=3)
+    plain = _make_rb(tmp_path / "plain", ["obs"])
+    wrong = _make_rb(tmp_path / "wrong", ["obs"], lanes=2)
+    writer = _make_rb(tmp_path / "writer", ["obs"], lanes=3)
+    wrapper = ReplayBufferCollectionWrapper(env, writer)
+    for invalid in (plain, [plain] * 3, [writer], wrong):
+        with pytest.raises(TypeError, match="BatchedReplayBuffer with lanes=3"):
+            ReplayBufferCollectionWrapper(env, invalid)
+        with pytest.raises(TypeError, match="BatchedReplayBuffer with lanes=3"):
+            wrapper.set_replay_buffers(invalid)
+    for other in (DummyUnbatchedEnv(), DummyBatchedEnv1()):
+        with pytest.raises(TypeError, match="plain ReplayBuffer"):
+            ReplayBufferCollectionWrapper(other, writer)
+    assert not hasattr(wrapper, "shared") and not hasattr(wrapper, "per_env")
 
 
-def test_batched_shared_segment_aware_rejects_auto(tmp_path):
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rb = _make_rb(
-        tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-        maintain_segment_metadata=True,
-    )
-
-    with pytest.raises(ValueError, match="segment-aware"):
-        ReplayBufferCollectionWrapper(env, rb, replay_mode="auto")
-
-
-def test_batched_shared_segment_aware_rejects_explicit(tmp_path):
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rb = _make_rb(
-        tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-        maintain_segment_metadata=True,
-    )
-
-    with pytest.raises(ValueError, match="segment-unaware"):
-        ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
-
-
-# ===================================================================
-# Test 5: B>1, K=B → per-env append
-# ===================================================================
-
-
-def test_batched_per_env_append(tmp_path):
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-        )
-        for i in range(B)
-    ]
-    wrapper = ReplayBufferCollectionWrapper(env, rbs, replay_mode="auto")
-
-    assert wrapper.replay_mode == "per_env"
-
+def test_vector_step_and_dump_once_for_multiple_slots(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    env = DummyBatchedEnvN(batch_size=3)
+    env._max_steps = np.array([2, 100, 2])
+    rb = _make_rb(tmp_path / "writer", ["reward", "env_index"], lanes=3)
+    wrapper = ReplayBufferCollectionWrapper(env, rb, dump_on_episode_end=True,
+                                            dump_on_reset_boundary=True, dump_path=rb.cache_path)
+    monkeypatch.setattr(rb, "append", Mock(wraps=rb.append))
+    monkeypatch.setattr(rb, "dumps", Mock(wraps=rb.dumps))
     wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
     for _ in range(2):
-        wrapper.step(action)
-
-    # Each buffer should have 2 transitions
-    for i in range(B):
-        assert len(rbs[i]) == 2, f"Buffer {i} has {len(rbs[i])} transitions"
-
-
-# ===================================================================
-# Test 6: done mask closes only matching per-env buffers
-# ===================================================================
-
-
-def test_per_env_done_closes_segments(tmp_path):
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    # Override max_steps: env0 terminates at step 2, others run longer.
-    env._max_steps = np.array([2, 99, 99], dtype=np.int32)
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-            maintain_segment_metadata=True,
-        )
-        for i in range(B)
-    ]
-    wrapper = ReplayBufferCollectionWrapper(env, rbs, replay_mode="per_env")
-
+        wrapper.step(np.zeros((3, 2), np.float32))
+    assert rb.append.call_count == 2 and rb.dumps.call_count == 1
+    assert rb.open_lanes == (1,)
+    closed = ReplayBuffer.load_from(rb.cache_path, backend=NumpyComputeBackend)
+    assert closed.get_segments() == [(0, 2), (2, 4)]
+    assert closed[:]["env_index"].tolist() == [0, 0, 2, 2]
+    closed.close()
+    wrapper.reset(mask=np.zeros(3, bool))
+    assert rb.dumps.call_count == 1
+    wrapper.reset(mask=np.array([True, False, True]))
+    assert rb.open_lanes == (1,) and rb.dumps.call_count == 2
+    wrapper.step(np.zeros((3, 2), np.float32))
     wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    for step_idx in range(4):
-        obs, reward, terminated, truncated, info = wrapper.step(action)
-        # env 0 should terminate at step 2 (index 1 since 0-based)
-        if step_idx == 1:
-            assert terminated[0], f"Expected env 0 terminated at step {step_idx}"
-
-    # Buffer 0 should have 3 segments because env 0 keeps being stepped
-    # after termination (each step after done creates a single-transition segment).
-    # Step 0: not done
-    # Step 1: done → segment (0,2) for steps 0,1
-    # Steps 2,3: already done → each creates a 1-step segment
-    segs0 = rbs[0].get_segments()
-    assert segs0 is not None
-    assert len(segs0) == 3, f"Expected 3 segments for env 0, got {segs0}"
-    assert segs0[0] == (0, 2), f"Expected segment 0 to be (0,2), got {segs0[0]}"
-    assert segs0[1] == (2, 3), f"Expected segment 1 to be (2,3), got {segs0[1]}"
-    assert segs0[2] == (3, 4), f"Expected segment 2 to be (3,4), got {segs0[2]}"
-
-    # Buffers 1 and 2 still open (no mark_segment_end called yet)
-    assert rbs[1].storage.has_open_segment
-    assert rbs[2].storage.has_open_segment
-
-    # Clean up
-    rbs[1].mark_segment_end()
-    rbs[2].mark_segment_end()
-
-
-# ===================================================================
-# Test 7: masked reset cache merge
-# ===================================================================
+    assert not rb.open_lanes and rb.dumps.call_count == 3
+    rb.close()
 
 
 def test_masked_reset_cache_merge(tmp_path):
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
-        tmp_path / "rb", ["obs", "action", "reward", "terminated", "next_obs"]
-    )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+        tmp_path / "rb", ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     # Initial full reset
     wrapper.reset()
@@ -587,73 +510,22 @@ def test_masked_reset_cache_merge(tmp_path):
     )
 
 
-# ===================================================================
-# Test 8: invalid layouts / mode validation errors
-# ===================================================================
-
-
-def test_shared_mode_requires_exactly_one_buffer(tmp_path):
+def test_unbatched_requires_exactly_one_buffer(tmp_path):
     env = DummyUnbatchedEnv()
     rb1 = _make_rb(tmp_path / "a", ["obs", "action", "next_obs"])
     rb2 = _make_rb(tmp_path / "b", ["obs", "action", "next_obs"])
 
-    with pytest.raises(ValueError, match="exactly 1 replay buffer"):
-        ReplayBufferCollectionWrapper(env, [rb1, rb2], replay_mode="shared")
-
-
-def test_per_env_requires_batched(tmp_path):
-    env = DummyUnbatchedEnv()
-    rb = _make_rb(tmp_path / "rb", ["obs", "action", "next_obs"])
-
-    with pytest.raises(ValueError, match="batch_size > 1"):
-        ReplayBufferCollectionWrapper(env, rb, replay_mode="per_env")
-
-
-def test_per_env_requires_batch_size_gt_1(tmp_path):
-    env = DummyBatchedEnv1()
-    rbs = [_make_rb(tmp_path / "rb", ["obs", "action", "next_obs"])]
-
-    with pytest.raises(ValueError, match="batch_size > 1"):
-        ReplayBufferCollectionWrapper(env, rbs, replay_mode="per_env")
-
-
-def test_per_env_requires_matching_buffer_count(tmp_path):
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B)
-    rbs = [
-        _make_rb(tmp_path / f"rb_{i}", ["obs", "action", "next_obs"])
-        for i in range(B - 1)
-    ]
-
-    with pytest.raises(ValueError, match="exactly one replay buffer per"):
-        ReplayBufferCollectionWrapper(env, rbs, replay_mode="per_env")
+    with pytest.raises(TypeError, match="one plain ReplayBuffer"):
+        ReplayBufferCollectionWrapper(env, [rb1, rb2])
 
 
 def test_step_before_reset_raises(tmp_path):
     env = DummyUnbatchedEnv()
     rb = _make_rb(tmp_path / "rb", ["obs", "action", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     with pytest.raises(RuntimeError, match="Cannot call step"):
         wrapper.step(np.array([0.5, -0.3], dtype=np.float32))
-
-
-def test_auto_mode_cannot_resolve(tmp_path):
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B)
-    # 2 buffers for B=3 env
-    rbs = [
-        _make_rb(tmp_path / f"rb_{i}", ["obs", "action", "next_obs"])
-        for i in range(2)
-    ]
-
-    with pytest.raises(ValueError, match="Cannot auto-resolve"):
-        ReplayBufferCollectionWrapper(env, rbs, replay_mode="auto")
-
-
-# ===================================================================
-# Test 9: custom/default transition builder behavior
-# ===================================================================
 
 
 def test_default_transition_builder_dict_space(tmp_path):
@@ -661,7 +533,7 @@ def test_default_transition_builder_dict_space(tmp_path):
     rb = _make_rb(
         tmp_path / "rb", ["obs", "action", "reward", "done", "next_obs"]
     )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     action = np.array([0.5, -0.3], dtype=np.float32)
@@ -679,34 +551,12 @@ def test_default_transition_context_missing_raises(tmp_path):
     rb = _make_rb(
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "context"]
     )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     action = np.array([0.5, -0.3], dtype=np.float32)
     with pytest.raises(KeyError, match="context"):
         wrapper.step(action)
-
-
-def test_default_transition_includes_env_index_per_env(tmp_path):
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "next_obs", "env_index"],
-        )
-        for i in range(B)
-    ]
-    wrapper = ReplayBufferCollectionWrapper(env, rbs, replay_mode="per_env")
-
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    wrapper.step(action)
-
-    t0 = rbs[0].get_at(0)
-    t1 = rbs[1].get_at(0)
-    assert t0["env_index"] == 0
-    assert t1["env_index"] == 1
 
 
 def test_custom_transition_builder(tmp_path):
@@ -733,7 +583,7 @@ def test_custom_transition_builder(tmp_path):
         }
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared", transition_builder=custom_builder
+        env, rb, transition_builder=custom_builder
     )
 
     wrapper.reset()
@@ -743,11 +593,6 @@ def test_custom_transition_builder(tmp_path):
     t = rb.get_at(0)
     # obs should be doubled (cached_obs was zeros, so still zeros)
     np.testing.assert_array_equal(t["obs"], np.zeros(3, dtype=np.float32))
-
-
-# ===================================================================
-# Test 10: validate_transition flag
-# ===================================================================
 
 
 def test_validate_transition_flag_raises_on_invalid(tmp_path):
@@ -760,7 +605,6 @@ def test_validate_transition_flag_raises_on_invalid(tmp_path):
     wrapper = ReplayBufferCollectionWrapper(
         env,
         rb,
-        replay_mode="shared",
         transition_builder=bad_builder,
         validate_transition=True,
     )
@@ -780,7 +624,6 @@ def test_validate_transition_off_by_default(tmp_path):
     wrapper = ReplayBufferCollectionWrapper(
         env,
         rb,
-        replay_mode="shared",
         transition_builder=bad_builder,
     )
     # should NOT raise since validate_transition=False by default
@@ -792,80 +635,6 @@ def test_validate_transition_off_by_default(tmp_path):
     except Exception:
         # rb.append might fail internally, that's fine
         pass
-
-
-# ===================================================================
-# Test 11: helper constructors
-# ===================================================================
-
-
-def test_shared_helper_constructor(tmp_path):
-    env = DummyUnbatchedEnv()
-    rb = _make_rb(tmp_path / "rb", ["obs", "action", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper.shared(env, rb)
-    assert wrapper.replay_mode == "shared"
-
-
-def test_per_env_helper_constructor(tmp_path):
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B)
-    rbs = [
-        _make_rb(tmp_path / f"rb_{i}", ["obs", "action", "next_obs"])
-        for i in range(B)
-    ]
-    wrapper = ReplayBufferCollectionWrapper.per_env(env, rbs)
-    assert wrapper.replay_mode == "per_env"
-
-
-# ===================================================================
-# Test 12: per-env reset marks segment boundaries
-# ===================================================================
-
-
-def test_per_env_reset_marks_segments(tmp_path):
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    env._max_steps = np.array([99, 99], dtype=np.int32)  # never auto-terminate
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-            maintain_segment_metadata=True,
-        )
-        for i in range(B)
-    ]
-    wrapper = ReplayBufferCollectionWrapper(env, rbs, replay_mode="per_env")
-
-    # First episode
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    for _ in range(3):
-        wrapper.step(action)
-
-    # Reset (full reset) – should close segments
-    wrapper.reset()
-    for _ in range(2):
-        wrapper.step(action)
-
-    # Close remaining open segments before inspecting
-    for i in range(B):
-        if rbs[i].storage.has_open_segment:
-            rbs[i].mark_segment_end()
-
-    # Check that both buffers have 2 segments
-    for i in range(B):
-        segs = rbs[i].get_segments()
-        assert len(segs) == 2, f"Buffer {i}: expected 2 segments, got {segs}"
-        assert segs[0] == (0, 3), f"Buffer {i} segment 0: {segs}"
-        assert segs[1] == (3, 5), f"Buffer {i} segment 1: {segs}"
-
-    assert len(rbs[0]) == 5
-    assert len(rbs[1]) == 5
-
-
-# ===================================================================
-# Test 13: transition_builder as DataTransformation (unbatched)
-# ===================================================================
 
 
 def test_transition_builder_as_identity_transform_unbatched(tmp_path):
@@ -881,7 +650,6 @@ def test_transition_builder_as_identity_transform_unbatched(tmp_path):
     wrapper = ReplayBufferCollectionWrapper(
         env,
         rb,
-        replay_mode="shared",
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -932,7 +700,6 @@ def test_transition_builder_as_custom_transform_unbatched(tmp_path):
     wrapper = ReplayBufferCollectionWrapper(
         env,
         rb,
-        replay_mode="shared",
         transition_builder=RenameTransform(),
         validate_transition=True,
     )
@@ -946,13 +713,8 @@ def test_transition_builder_as_custom_transform_unbatched(tmp_path):
     assert set(t.keys()) == {"obs", "action", "reward", "terminated", "next_obs"}
 
 
-# ===================================================================
-# Test 14: DataTransformation builder in batched shared extend mode
-# ===================================================================
-
-
-def test_transform_builder_batched_shared_extend(tmp_path):
-    """DataTransformation builder with B>1 shared extend validates against
+def test_transform_builder_batched_append(tmp_path):
+    """DataTransformation builder with B>1 append validates against
     batched space."""
     from unienv_interface.space import Space
     from unienv_interface.transformations.identity import IdentityTransformation
@@ -961,13 +723,11 @@ def test_transform_builder_batched_shared_extend(tmp_path):
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
         env,
         rb,
-        replay_mode="shared",
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -977,10 +737,11 @@ def test_transform_builder_batched_shared_extend(tmp_path):
     for _ in range(3):
         wrapper.step(action)
 
+    rb = _finish(rb)
     assert len(rb) == B * 3
 
 
-def test_transform_builder_batched_shared_extend_invalid(tmp_path):
+def test_transform_builder_batched_append_invalid(tmp_path):
     """DataTransformation that produces output not matching batched space
     should raise with validate_transition=True."""
     from unienv_interface.space import Space
@@ -1004,13 +765,11 @@ def test_transform_builder_batched_shared_extend_invalid(tmp_path):
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
         env,
         rb,
-        replay_mode="shared",
         transition_builder=BadTransform(),
         validate_transition=True,
     )
@@ -1020,54 +779,11 @@ def test_transform_builder_batched_shared_extend_invalid(tmp_path):
         wrapper.step(np.zeros((B, 2), dtype=np.float32))
 
 
-# ===================================================================
-# Test 15: DataTransformation builder in per_env mode
-# ===================================================================
-
-
-def test_transform_builder_per_env(tmp_path):
-    """DataTransformation builder in per_env mode with per-slot unbatching."""
-    from unienv_interface.transformations.identity import IdentityTransformation
-
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-        )
-        for i in range(B)
-    ]
-
-    wrapper = ReplayBufferCollectionWrapper(
-        env,
-        rbs,
-        replay_mode="per_env",
-        transition_builder=IdentityTransformation(),
-        validate_transition=True,
-    )
-
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    for _ in range(2):
-        wrapper.step(action)
-
-    for i in range(B):
-        assert len(rbs[i]) == 2
-        t = rbs[i].get_at(0)
-        assert t["obs"].shape == (3,)  # unbatched
-
-
-# ===================================================================
-# Test 16: simplified scalar assumptions (unbatched & batched)
-# ===================================================================
-
-
 def test_scalar_unbatched_reward_is_python_float(tmp_path):
     """In unbatched mode, reward is a Python float, not an array."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
     rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     _, reward, _, _, _ = wrapper.step(np.array([0.5, -0.3], dtype=np.float32))
@@ -1082,8 +798,8 @@ def test_scalar_batched_reward_is_backend_array(tmp_path):
     """In batched mode, reward is a backend array, not a Python list/dict."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "next_obs"], lanes=B)
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     _, reward, _, _, _ = wrapper.step(np.zeros((B, 2), dtype=np.float32))
@@ -1098,7 +814,7 @@ def test_unbatch_scalar_uses_batch_size_invariant(tmp_path):
     the value should not be indexed."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
     rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     # The invariant: batch_size is None → scalar, no unbatching attempted
     assert wrapper.batch_size is None
@@ -1112,17 +828,12 @@ def test_unbatch_scalar_batched_indexing(tmp_path):
     """In batched mode, _unbatch_scalar indexes into the array."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "next_obs"])
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    rb = _make_rb(tmp_path / "rb", ["obs", "action", "reward", "next_obs"], lanes=B)
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
     result = wrapper._unbatch_scalar(arr, 1)
     assert result == 2.0
-
-
-# ===================================================================
-# Test 17: callable builder still works alongside DataTransformation
-# ===================================================================
 
 
 def test_callable_and_transform_both_work(tmp_path):
@@ -1136,7 +847,7 @@ def test_callable_and_transform_both_work(tmp_path):
 
     # Callable builder
     w1 = ReplayBufferCollectionWrapper(
-        env1, rb1, replay_mode="shared",
+        env1, rb1,
         transition_builder=lambda *, cached_obs, action, next_obs, reward, **kw: {
             "obs": cached_obs, "action": action,
             "reward": reward, "next_obs": next_obs,
@@ -1148,7 +859,7 @@ def test_callable_and_transform_both_work(tmp_path):
 
     # DataTransformation builder
     w2 = ReplayBufferCollectionWrapper(
-        env2, rb2, replay_mode="shared",
+        env2, rb2,
         transition_builder=IdentityTransformation(),
     )
     w2.reset()
@@ -1156,21 +867,15 @@ def test_callable_and_transform_both_work(tmp_path):
     assert len(rb2) == 1
 
 
-# ===================================================================
-# Test 18: Bug-fix — batched shared validation applies to ALL builders
-# ===================================================================
-
-
-def test_validate_batched_shared_default_builder(tmp_path):
-    """Default builder with B>1 shared & validate_transition=True uses batched space."""
+def test_validate_batched_default_builder(tmp_path):
+    """Default builder with B>1 & validate_transition=True uses batched space."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         validate_transition=True,  # default builder (no transition_builder arg)
     )
 
@@ -1178,17 +883,17 @@ def test_validate_batched_shared_default_builder(tmp_path):
     action = np.zeros((B, 2), dtype=np.float32)
     # Must not raise — validates against the batched space, not single_space.
     wrapper.step(action)
+    rb = _finish(rb)
     assert len(rb) == B
 
 
-def test_validate_batched_shared_callable_builder(tmp_path):
-    """Callable builder with B>1 shared & validate_transition=True uses batched space."""
+def test_validate_batched_callable_builder(tmp_path):
+    """Callable builder with B>1 & validate_transition=True uses batched space."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
     def builder(*, cached_obs, action, next_obs, reward, terminated, **kw):
         return {
@@ -1196,11 +901,11 @@ def test_validate_batched_shared_callable_builder(tmp_path):
             "action": action,
             "next_obs": next_obs,
             "reward": reward,
-            "terminated": terminated,
+            "terminated": terminated.astype(np.float32),
         }
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=builder,
         validate_transition=True,
     )
@@ -1209,19 +914,19 @@ def test_validate_batched_shared_callable_builder(tmp_path):
     action = np.zeros((B, 2), dtype=np.float32)
     # Must not raise — validates against the batched space.
     wrapper.step(action)
+    rb = _finish(rb)
     assert len(rb) == B
 
 
-def test_validate_batched_shared_invalid_callable_raises(tmp_path):
+def test_validate_batched_invalid_callable_raises(tmp_path):
     """Invalid callable-built transition with B>1 & validate_transition=True raises."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=lambda *, cached_obs, **kw: {"obs": cached_obs},
         validate_transition=True,
     )
@@ -1229,11 +934,6 @@ def test_validate_batched_shared_invalid_callable_raises(tmp_path):
     wrapper.reset()
     with pytest.raises(ValueError, match="does not match target space"):
         wrapper.step(np.zeros((B, 2), dtype=np.float32))
-
-
-# ===================================================================
-# Test 19: Bug-fix — canonical dict places context/env_index placeholders
-# ===================================================================
 
 
 def test_data_transform_context_missing_raises_unbatched(tmp_path):
@@ -1246,7 +946,7 @@ def test_data_transform_context_missing_raises_unbatched(tmp_path):
         ["obs", "action", "reward", "next_obs", "context"],
     )
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
@@ -1264,10 +964,9 @@ def test_data_transform_context_missing_raises_batched(tmp_path):
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "next_obs", "context"],
-    )
+        ["obs", "action", "reward", "next_obs", "context"], lanes=B)
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
@@ -1277,8 +976,8 @@ def test_data_transform_context_missing_raises_batched(tmp_path):
         wrapper.step(action)
 
 
-def test_data_transform_env_index_shared_raises(tmp_path):
-    """DataTransformation builder: shared mode env_index → clear error."""
+def test_data_transform_env_index_raises(tmp_path):
+    """DataTransformation builder: plain mode env_index → clear error."""
     from unienv_interface.transformations.identity import IdentityTransformation
 
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -1287,7 +986,7 @@ def test_data_transform_env_index_shared_raises(tmp_path):
         ["obs", "action", "reward", "next_obs", "env_index"],
     )
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
@@ -1297,46 +996,17 @@ def test_data_transform_env_index_shared_raises(tmp_path):
         wrapper.step(action)
 
 
-def test_data_transform_env_index_per_env(tmp_path):
-    """DataTransformation builder: per_env mode provides real env_index values."""
-    from unienv_interface.transformations.identity import IdentityTransformation
-
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "next_obs", "env_index"],
-        )
-        for i in range(B)
-    ]
-    wrapper = ReplayBufferCollectionWrapper(
-        env, rbs, replay_mode="per_env",
-        transition_builder=IdentityTransformation(),
-    )
-
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    wrapper.step(action)
-
-    t0 = rbs[0].get_at(0)
-    t1 = rbs[1].get_at(0)
-    assert t0["env_index"] == 0
-    assert t1["env_index"] == 1
-
-
-def test_data_transform_env_index_shared_batched(tmp_path):
-    """DataTransformation builder: shared B>1 mode provides batched env_index."""
+def test_data_transform_env_index_vector(tmp_path):
+    """DataTransformation builder: B>1 provides batched env_index."""
     from unienv_interface.transformations.identity import IdentityTransformation
 
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "next_obs", "env_index"],
-    )
+        ["obs", "action", "reward", "next_obs", "env_index"], lanes=B)
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -1344,14 +1014,15 @@ def test_data_transform_env_index_shared_batched(tmp_path):
     wrapper.reset()
     wrapper.step(np.zeros((B, 2), dtype=np.float32))
 
+    rb = _finish(rb)
     assert len(rb) == B
     for i in range(B):
         t = rb.get_at(i)
         assert int(t["env_index"]) == i
 
 
-def test_data_transform_env_index_shared_b1_raises(tmp_path):
-    """DataTransformation builder: shared B=1 mode still rejects env_index."""
+def test_data_transform_env_index_b1_raises(tmp_path):
+    """DataTransformation builder: B=1 mode still rejects env_index."""
     from unienv_interface.transformations.identity import IdentityTransformation
 
     env = DummyBatchedEnv1(obs_dim=3, act_dim=2)
@@ -1360,18 +1031,13 @@ def test_data_transform_env_index_shared_b1_raises(tmp_path):
         ["obs", "action", "reward", "next_obs", "env_index"],
     )
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
     wrapper.reset()
     with pytest.raises(KeyError, match="env_index"):
         wrapper.step(np.array([[0.5, -0.3]], dtype=np.float32))
-
-
-# ===================================================================
-# Test 20: Fail-fast – unknown key in default builder
-# ===================================================================
 
 
 def test_default_builder_unknown_key_raises(tmp_path):
@@ -1380,47 +1046,39 @@ def test_default_builder_unknown_key_raises(tmp_path):
     rb = _make_rb(
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "foobar"]
     )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     with pytest.raises(KeyError, match="foobar"):
         wrapper.step(np.array([0.5, -0.3], dtype=np.float32))
 
 
-def test_default_builder_env_index_shared_raises(tmp_path):
-    """Default builder: env_index in shared mode → KeyError."""
+def test_default_builder_env_index_raises(tmp_path):
+    """Default builder: env_index in plain mode → KeyError."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "env_index"]
     )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     with pytest.raises(KeyError, match="env_index"):
         wrapper.step(np.array([0.5, -0.3], dtype=np.float32))
 
 
-def test_default_builder_env_index_batched_shared_raises(tmp_path):
-    """Default builder: env_index in batched shared mode with B>1 now succeeds
-    (env_index is a batched field of shape (B,)).  See positive test below."""
-    # This test is intentionally left as a placeholder; the positive behavior
-    # is verified by test_default_builder_env_index_batched_shared below.
-    pass
-
-
-def test_default_builder_env_index_batched_shared(tmp_path):
-    """Default builder: env_index in shared B>1 mode produces batched values."""
+def test_default_builder_env_index_batched(tmp_path):
+    """Default builder: env_index in B>1 produces batched values."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
-        tmp_path / "rb", ["obs", "action", "reward", "next_obs", "env_index"]
-    )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+        tmp_path / "rb", ["obs", "action", "reward", "next_obs", "env_index"], lanes=B)
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     wrapper.step(np.zeros((B, 2), dtype=np.float32))
 
-    # The buffer should have B transitions (one per slot, via extend).
+    # The buffer should have B transitions (one per slot, via append).
+    rb = _finish(rb)
     assert len(rb) == B
     # Each stored transition should carry its slot index as env_index.
     for i in range(B):
@@ -1428,22 +1086,17 @@ def test_default_builder_env_index_batched_shared(tmp_path):
         assert int(t["env_index"]) == i, f"Expected env_index={i}, got {t['env_index']}"
 
 
-def test_default_builder_env_index_shared_b1_raises(tmp_path):
-    """Default builder: env_index in shared B=1 mode still raises KeyError."""
+def test_default_builder_env_index_b1_raises(tmp_path):
+    """Default builder: env_index in B=1 mode still raises KeyError."""
     env = DummyBatchedEnv1(obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "env_index"]
     )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     with pytest.raises(KeyError, match="env_index"):
         wrapper.step(np.array([[0.5, -0.3]], dtype=np.float32))
-
-
-# ===================================================================
-# Test 21: Fail-fast – unknown key in DataTransformation canonical path
-# ===================================================================
 
 
 def test_transform_unknown_key_raises(tmp_path):
@@ -1455,7 +1108,7 @@ def test_transform_unknown_key_raises(tmp_path):
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "unknown_field"]
     )
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
@@ -1464,18 +1117,13 @@ def test_transform_unknown_key_raises(tmp_path):
         wrapper.step(np.array([0.5, -0.3], dtype=np.float32))
 
 
-# ===================================================================
-# Test 22: Positive – context works when env provides context_space
-# ===================================================================
-
-
 def test_default_builder_context_available(tmp_path):
     """Default builder: context key works when env has context_space."""
     env = DummyUnbatchedEnvWithContext(obs_dim=3, act_dim=2, ctx_dim=3)
     rb = _make_rb(
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "context"]
     )
-    wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb)
 
     wrapper.reset()
     action = np.array([0.5, -0.3], dtype=np.float32)
@@ -1496,7 +1144,7 @@ def test_transform_context_available(tmp_path):
         tmp_path / "rb", ["obs", "action", "reward", "next_obs", "context"]
     )
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -1508,11 +1156,6 @@ def test_transform_context_available(tmp_path):
     t = rb.get_at(0)
     assert "context" in t
     np.testing.assert_array_equal(t["context"], np.ones(3, dtype=np.float32))
-
-
-# ===================================================================
-# Test 23: Source-space construction – no double-batching of env spaces
-# ===================================================================
 
 
 class DummyBatchedEnvNWithContext(
@@ -1578,8 +1221,8 @@ class DummyBatchedEnvNWithContext(
         pass
 
 
-def test_source_space_no_double_batch_batched_shared(tmp_path):
-    """In batched shared mode (B>1) with a DataTransformation, the source
+def test_source_space_no_double_batch_batched(tmp_path):
+    """In vector mode (B>1) with a DataTransformation, the source
     space for obs/action/context must use the env spaces as-is (already
     batched), NOT batch them again."""
     from unienv_interface.transformations.identity import IdentityTransformation
@@ -1588,17 +1231,16 @@ def test_source_space_no_double_batch_batched_shared(tmp_path):
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
 
     # Build the source space as the wrapper would internally.
-    # Simulate is_batched=True (shared B>1 path).
+    # Simulate is_batched=True (B>1 path).
     source_space = wrapper._build_canonical_source_space(
         rb.single_space, is_batched=True,
     )
@@ -1627,11 +1269,10 @@ def test_source_space_no_double_batch_with_context(tmp_path):
     env = DummyBatchedEnvNWithContext(batch_size=B, obs_dim=3, act_dim=2, ctx_dim=4)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "next_obs", "context"],
-    )
+        ["obs", "action", "reward", "next_obs", "context"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -1657,7 +1298,7 @@ def test_source_space_unbatched_env_unchanged(tmp_path):
     )
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
@@ -1672,8 +1313,8 @@ def test_source_space_unbatched_env_unchanged(tmp_path):
     assert source_space.spaces["terminated"].shape == ()
 
 
-def test_batched_shared_extend_with_transform_no_double_batch(tmp_path):
-    """End-to-end: batched shared extend with DataTransformation + validation
+def test_batched_append_with_transform_no_double_batch(tmp_path):
+    """End-to-end: batched append with DataTransformation + validation
     must succeed (would fail if source space were double-batched because the
     canonical data shape wouldn't match the double-batched source space)."""
     from unienv_interface.transformations.identity import IdentityTransformation
@@ -1682,11 +1323,10 @@ def test_batched_shared_extend_with_transform_no_double_batch(tmp_path):
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -1698,13 +1338,14 @@ def test_batched_shared_extend_with_transform_no_double_batch(tmp_path):
     # (B, 3) = (3, 3), causing a mismatch in the transformation.
     wrapper.step(action)
 
+    rb = _finish(rb)
     assert len(rb) == B
     t0 = rb.get_at(0)
     assert t0["obs"].shape == (3,)  # individual transition is unbatched in storage
 
 
-def test_batched_shared_extend_with_context_transform(tmp_path):
-    """End-to-end: batched shared extend with context in DataTransformation."""
+def test_batched_append_with_context_transform(tmp_path):
+    """End-to-end: batched append with context in DataTransformation."""
     from unienv_interface.transformations.identity import IdentityTransformation
 
     B = 2
@@ -1712,11 +1353,10 @@ def test_batched_shared_extend_with_context_transform(tmp_path):
     env = DummyBatchedEnvNWithContext(batch_size=B, obs_dim=3, act_dim=2, ctx_dim=3)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "next_obs", "context"],
-    )
+        ["obs", "action", "reward", "next_obs", "context"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
         validate_transition=True,
     )
@@ -1725,30 +1365,25 @@ def test_batched_shared_extend_with_context_transform(tmp_path):
     action = np.zeros((B, 2), dtype=np.float32)
     wrapper.step(action)
 
+    rb = _finish(rb)
     assert len(rb) == B
     t0 = rb.get_at(0)
     assert "context" in t0
     assert t0["context"].shape == (3,)  # individual transition unbatched
 
 
-# ===================================================================
-# Test 24: Source-space for env_index in shared B>1 mode
-# ===================================================================
-
-
-def test_source_space_env_index_shared_batched(tmp_path):
-    """In shared B>1 mode, the source space for env_index is batched (B,)."""
+def test_source_space_env_index_vector(tmp_path):
+    """In B>1, the source space for env_index is batched (B,)."""
     from unienv_interface.transformations.identity import IdentityTransformation
 
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "next_obs", "env_index"],
-    )
+        ["obs", "action", "reward", "next_obs", "env_index"], lanes=B)
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         transition_builder=IdentityTransformation(),
     )
 
@@ -1761,8 +1396,8 @@ def test_source_space_env_index_shared_batched(tmp_path):
     assert source_space.spaces["env_index"].shape == (B,)
 
 
-def test_source_space_env_index_shared_unbatched_raises(tmp_path):
-    """In shared B=None mode, source space for env_index raises KeyError."""
+def test_source_space_env_index_unbatched_raises(tmp_path):
+    """In B=None mode, source space for env_index raises KeyError."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
@@ -1770,7 +1405,7 @@ def test_source_space_env_index_shared_unbatched_raises(tmp_path):
     )
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
     )
 
     with pytest.raises(KeyError, match="env_index"):
@@ -1779,8 +1414,8 @@ def test_source_space_env_index_shared_unbatched_raises(tmp_path):
         )
 
 
-def test_source_space_env_index_shared_b1_raises(tmp_path):
-    """In shared B=1 mode, source space for env_index raises KeyError."""
+def test_source_space_env_index_b1_raises(tmp_path):
+    """In B=1 mode, source space for env_index raises KeyError."""
     env = DummyBatchedEnv1(obs_dim=3, act_dim=2)
     rb = _make_rb(
         tmp_path / "rb",
@@ -1788,7 +1423,7 @@ def test_source_space_env_index_shared_b1_raises(tmp_path):
     )
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
     )
 
     # is_batched=False because B=1 unbatch path produces unbatched data.
@@ -1798,13 +1433,8 @@ def test_source_space_env_index_shared_b1_raises(tmp_path):
         )
 
 
-# ===================================================================
-# Test 25: Auto-dump – unbatched shared mode
-# ===================================================================
-
-
-def test_auto_dump_unbatched_shared_on_episode_end(tmp_path):
-    """Unbatched shared mode: done step closes segment and auto-dumps."""
+def test_auto_dump_unbatched_on_episode_end(tmp_path):
+    """Unbatched plain mode: done step closes segment and auto-dumps."""
     import os
 
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -1817,7 +1447,7 @@ def test_auto_dump_unbatched_shared_on_episode_end(tmp_path):
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_episode_end=True,
         dump_path=dump_dir,
     )
@@ -1834,8 +1464,8 @@ def test_auto_dump_unbatched_shared_on_episode_end(tmp_path):
     assert os.path.exists(os.path.join(dump_dir, "metadata.json"))
 
 
-def test_auto_dump_unbatched_shared_no_segment_open(tmp_path):
-    """Unbatched shared mode: segment is closed before dump."""
+def test_auto_dump_unbatched_no_segment_open(tmp_path):
+    """Unbatched plain mode: segment is closed before dump."""
     import os
 
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -1848,7 +1478,7 @@ def test_auto_dump_unbatched_shared_no_segment_open(tmp_path):
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_episode_end=True,
         dump_path=dump_dir,
     )
@@ -1864,13 +1494,8 @@ def test_auto_dump_unbatched_shared_no_segment_open(tmp_path):
     assert os.path.exists(dump_dir)
 
 
-# ===================================================================
-# Test 26: Auto-dump – B=1 shared mode
-# ===================================================================
-
-
-def test_auto_dump_batched1_shared_on_episode_end(tmp_path):
-    """B=1 shared mode: auto-dumps after done."""
+def test_auto_dump_batched1_on_episode_end(tmp_path):
+    """B=1 plain mode: auto-dumps after done."""
     import os
 
     env = DummyBatchedEnv1(obs_dim=3, act_dim=2)
@@ -1883,7 +1508,7 @@ def test_auto_dump_batched1_shared_on_episode_end(tmp_path):
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_episode_end=True,
         dump_path=dump_dir,
     )
@@ -1900,108 +1525,8 @@ def test_auto_dump_batched1_shared_on_episode_end(tmp_path):
     assert os.path.exists(os.path.join(dump_dir, "metadata.json"))
 
 
-# ===================================================================
-# Test 27: Auto-dump – per_env mode
-# ===================================================================
-
-
-def test_auto_dump_per_env_only_done_slots(tmp_path):
-    """Per-env mode: only done slots dump on step."""
-    import os
-
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    # env0 terminates at step 2, others run longer
-    env._max_steps = np.array([2, 99, 99], dtype=np.int32)
-
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-            maintain_segment_metadata=True,
-        )
-        for i in range(B)
-    ]
-
-    dump_dir = str(tmp_path / "dump")
-
-    wrapper = ReplayBufferCollectionWrapper(
-        env, rbs, replay_mode="per_env",
-        dump_on_episode_end=True,
-        dump_path=dump_dir,
-    )
-
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-
-    # Run for 3 steps
-    for _ in range(3):
-        wrapper.step(action)
-
-    # Buffer 0 should have dumped (env0 terminates at step 2).
-    # Buffers 1 and 2 should not have dumped.
-    # Since all buffers dump to the same path, we verify by checking
-    # that buffer 0's segment was closed (indicating dump happened).
-    assert not rbs[0].storage.has_open_segment
-    # Buffers 1 and 2 still have open segments (no dump triggered)
-    assert rbs[1].storage.has_open_segment
-    assert rbs[2].storage.has_open_segment
-
-    # The dump directory should exist
-    assert os.path.exists(dump_dir)
-
-
-def test_auto_dump_per_env_masked_reset_boundary(tmp_path):
-    """Per-env mode: masked reset boundary dumps only selected slots."""
-    import os
-
-    B = 3
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    env._max_steps = np.array([99, 99, 99], dtype=np.int32)  # never auto-terminate
-
-    rbs = [
-        _make_rb(
-            tmp_path / f"rb_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-            maintain_segment_metadata=True,
-        )
-        for i in range(B)
-    ]
-
-    dump_dir = str(tmp_path / "dump")
-
-    wrapper = ReplayBufferCollectionWrapper(
-        env, rbs, replay_mode="per_env",
-        dump_on_reset_boundary=True,
-        dump_path=dump_dir,
-    )
-
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    for _ in range(3):
-        wrapper.step(action)
-
-    # Masked reset: only reset slot 0 and 2
-    mask = np.array([True, False, True], dtype=bool)
-    wrapper.reset(mask=mask)
-
-    # Buffers 0 and 2 should have been dumped (segments closed)
-    assert not rbs[0].storage.has_open_segment
-    assert not rbs[2].storage.has_open_segment
-    # Buffer 1 should still have an open segment (not reset)
-    assert rbs[1].storage.has_open_segment
-
-    # The dump directory should exist
-    assert os.path.exists(dump_dir)
-
-
-# ===================================================================
-# Test 28: Auto-dump – shared B>1 mode
-# ===================================================================
-
-
-def test_auto_dump_shared_batched_any_done(tmp_path):
-    """Shared B>1 mode: any done triggers one dump, without segment semantics."""
+def test_auto_dump_vector_any_done(tmp_path):
+    """Any done triggers a dump of ended episodes."""
     import os
 
     B = 3
@@ -2011,13 +1536,12 @@ def test_auto_dump_shared_batched_any_done(tmp_path):
 
     rb = _make_rb(
         tmp_path / "rb",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_episode_end=True,
         dump_path=dump_dir,
     )
@@ -2034,11 +1558,6 @@ def test_auto_dump_shared_batched_any_done(tmp_path):
     assert os.path.exists(os.path.join(dump_dir, "metadata.json"))
 
 
-# ===================================================================
-# Test 29: Auto-dump – error when dump_path is None
-# ===================================================================
-
-
 def test_auto_dump_without_path_raises():
     """Dumping requested without dump_path -> clear error at init."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -2049,7 +1568,7 @@ def test_auto_dump_without_path_raises():
 
     with pytest.raises(ValueError, match="dump_path must be provided"):
         ReplayBufferCollectionWrapper(
-            env, rb, replay_mode="shared",
+            env, rb,
             dump_on_episode_end=True,
             dump_path=None,
         )
@@ -2065,15 +1584,10 @@ def test_auto_dump_reset_boundary_without_path_raises():
 
     with pytest.raises(ValueError, match="dump_path must be provided"):
         ReplayBufferCollectionWrapper(
-            env, rb, replay_mode="shared",
+            env, rb,
             dump_on_reset_boundary=True,
             dump_path=None,
         )
-
-
-# ===================================================================
-# Test 29b: Auto-dump – dump_path is mutable after construction
-# ===================================================================
 
 
 def test_dump_path_mutable_after_init(tmp_path):
@@ -2091,7 +1605,7 @@ def test_dump_path_mutable_after_init(tmp_path):
     dump_dir_2 = str(tmp_path / "dump_2")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_episode_end=True,
         dump_path=dump_dir_1,
     )
@@ -2133,7 +1647,7 @@ def test_dump_path_repeated_overwrites(tmp_path):
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_episode_end=True,
         dump_path=dump_dir,
     )
@@ -2158,11 +1672,6 @@ def test_dump_path_repeated_overwrites(tmp_path):
     assert os.path.exists(os.path.join(dump_dir, "metadata.json"))
 
 
-# ===================================================================
-# Test 30: Buffer swapping – rejects open segments by default
-# ===================================================================
-
-
 def test_swap_rejects_open_segments_by_default(tmp_path):
     """Swap rejects open segments by default in append-based modes."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -2177,7 +1686,7 @@ def test_swap_rejects_open_segments_by_default(tmp_path):
         maintain_segment_metadata=True,
     )
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
     action = np.array([0.5, -0.3], dtype=np.float32)
@@ -2205,7 +1714,7 @@ def test_swap_with_finalize_old_segments(tmp_path):
         maintain_segment_metadata=True,
     )
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
     action = np.array([0.5, -0.3], dtype=np.float32)
@@ -2239,7 +1748,7 @@ def test_swap_with_dump_old(tmp_path):
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb_old, replay_mode="shared",
+        env, rb_old,
         dump_path=dump_dir,
     )
 
@@ -2257,36 +1766,29 @@ def test_swap_with_dump_old(tmp_path):
     assert not rb_old.storage.has_open_segment
 
 
-def test_swap_shared_batched_no_open_segment_issues(tmp_path):
-    """Shared B>1 swap works without open-segment issues."""
+def test_swap_vector_discards_open_lanes(tmp_path):
+    """Swapping writers discards unfinished episodes unless asked to finalize."""
     B = 3
     env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
     rb_old = _make_rb(
         tmp_path / "rb_old",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
     rb_new = _make_rb(
         tmp_path / "rb_new",
-        ["obs", "action", "reward", "terminated", "next_obs"],
-    )
+        ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
     action = np.zeros((B, 2), dtype=np.float32)
     wrapper.step(action)
 
-    # Shared B>1 uses extend, no open segments
-    # Swap should work without issues
+    # Swapping without finalizing discards all open lanes.
     old_buffers = wrapper.set_replay_buffers(rb_new)
 
+    assert not rb_old.open_lanes and len(_finish(rb_old)) == 0
     assert old_buffers == [rb_old]
     assert wrapper.replay_buffers == [rb_new]
-
-
-# ===================================================================
-# Test 31: Buffer swapping – require_same_space validation
-# ===================================================================
 
 
 def test_swap_require_same_space_validation(tmp_path):
@@ -2302,7 +1804,7 @@ def test_swap_require_same_space_validation(tmp_path):
         ["obs", "action", "next_obs"],
     )
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
 
@@ -2322,84 +1824,13 @@ def test_swap_allow_different_space(tmp_path):
         ["obs", "action", "next_obs"],
     )
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
 
     # Should not raise
     old_buffers = wrapper.set_replay_buffers(rb_new, require_same_space=False)
     assert old_buffers == [rb_old]
-
-
-# ===================================================================
-# Test 32: Buffer swapping – per_env mode
-# ===================================================================
-
-
-def test_swap_per_env_mode(tmp_path):
-    """Swap in per_env mode."""
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rbs_old = [
-        _make_rb(
-            tmp_path / f"rb_old_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-            maintain_segment_metadata=True,
-        )
-        for i in range(B)
-    ]
-    rbs_new = [
-        _make_rb(
-            tmp_path / f"rb_new_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-            maintain_segment_metadata=True,
-        )
-        for i in range(B)
-    ]
-
-    wrapper = ReplayBufferCollectionWrapper(env, rbs_old, replay_mode="per_env")
-
-    wrapper.reset()
-    action = np.zeros((B, 2), dtype=np.float32)
-    wrapper.step(action)
-
-    # Swap with finalize
-    old_buffers = wrapper.set_replay_buffers(rbs_new, finalize_old_segments=True)
-
-    assert old_buffers == rbs_old
-    assert wrapper.replay_buffers == rbs_new
-
-
-def test_swap_per_env_rejects_wrong_count(tmp_path):
-    """Swap in per_env mode rejects wrong buffer count."""
-    B = 2
-    env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-    rbs_old = [
-        _make_rb(
-            tmp_path / f"rb_old_{i}",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-        )
-        for i in range(B)
-    ]
-    # Only 1 buffer for B=2
-    rbs_new = [
-        _make_rb(
-            tmp_path / "rb_new",
-            ["obs", "action", "reward", "terminated", "next_obs"],
-        )
-    ]
-
-    wrapper = ReplayBufferCollectionWrapper(env, rbs_old, replay_mode="per_env")
-
-    wrapper.reset()
-
-    with pytest.raises(ValueError, match="exactly one replay buffer per"):
-        wrapper.set_replay_buffers(rbs_new)
-
-
-# ===================================================================
-# Test 33: Buffer swapping – alias
-# ===================================================================
 
 
 def test_buffer_swap_alias(tmp_path):
@@ -2414,7 +1845,7 @@ def test_buffer_swap_alias(tmp_path):
         ["obs", "action", "reward", "terminated", "next_obs"],
     )
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
 
@@ -2425,13 +1856,8 @@ def test_buffer_swap_alias(tmp_path):
     assert wrapper.replay_buffers == [rb_new]
 
 
-# ===================================================================
-# Test 34: Auto-dump – reset boundary in shared mode
-# ===================================================================
-
-
-def test_auto_dump_shared_reset_boundary(tmp_path):
-    """Shared mode: reset boundary dumps the buffer."""
+def test_auto_dump_reset_boundary(tmp_path):
+    """A reset boundary dumps the plain buffer."""
     import os
 
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -2444,7 +1870,7 @@ def test_auto_dump_shared_reset_boundary(tmp_path):
     dump_dir = str(tmp_path / "dump")
 
     wrapper = ReplayBufferCollectionWrapper(
-        env, rb, replay_mode="shared",
+        env, rb,
         dump_on_reset_boundary=True,
         dump_path=dump_dir,
     )
@@ -2461,11 +1887,6 @@ def test_auto_dump_shared_reset_boundary(tmp_path):
     assert os.path.exists(os.path.join(dump_dir, "metadata.json"))
 
 
-# ===================================================================
-# Test 35: Buffer swapping – allow_mid_episode
-# ===================================================================
-
-
 def test_swap_allow_mid_episode(tmp_path):
     """Swap with allow_mid_episode=True allows mid-episode swap."""
     env = DummyUnbatchedEnv(obs_dim=3, act_dim=2)
@@ -2480,7 +1901,7 @@ def test_swap_allow_mid_episode(tmp_path):
         maintain_segment_metadata=True,
     )
 
-    wrapper = ReplayBufferCollectionWrapper(env, rb_old, replay_mode="shared")
+    wrapper = ReplayBufferCollectionWrapper(env, rb_old)
 
     wrapper.reset()
     action = np.array([0.5, -0.3], dtype=np.float32)
@@ -2498,8 +1919,8 @@ def test_swap_allow_mid_episode(tmp_path):
     assert rb_old.storage.has_open_segment
 
 
-def test_batched_shared_extend_builds_batched_space_only_when_validating(tmp_path, monkeypatch):
-    """B > 1 shared mode used to build `batch_space(rb.single_space, B)` on every step, even without validation."""
+def test_batched_append_builds_batched_space_only_when_validating(tmp_path, monkeypatch):
+    """B > 1 used to build `batch_space(rb.single_space, B)` on every step, even without validation."""
     from unienv_data.replay_buffer import collection_wrapper as collection_wrapper_module
 
     calls = []
@@ -2513,13 +1934,14 @@ def test_batched_shared_extend_builds_batched_space_only_when_validating(tmp_pat
     action = np.zeros((B, 2), dtype=np.float32)
     for validate in (False, True):
         env = DummyBatchedEnvN(batch_size=B, obs_dim=3, act_dim=2)
-        rb = _make_rb(tmp_path / f"rb_{validate}", ["obs", "action", "reward", "terminated", "next_obs"])
-        wrapper = ReplayBufferCollectionWrapper(env, rb, replay_mode="shared", validate_transition=validate)
+        rb = _make_rb(tmp_path / f"rb_{validate}", ["obs", "action", "reward", "terminated", "next_obs"], lanes=B)
+        wrapper = ReplayBufferCollectionWrapper(env, rb, validate_transition=validate)
         wrapper.reset()
         calls.clear()
         monkeypatch.setattr(collection_wrapper_module.sbu, "batch_space", counting_batch_space)
         for _ in range(4):
             wrapper.step(action)
         monkeypatch.undo()
+        rb = _finish(rb)
         assert len(rb) == B * 4
         assert (calls.count(B) > 0) == validate

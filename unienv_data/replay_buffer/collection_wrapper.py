@@ -1,7 +1,6 @@
 """ReplayBufferCollectionWrapper – transparently records transitions into replay buffers.
 
-This wrapper sits around any ``Env`` and writes every *step* transition into one
-or more ``ReplayBuffer`` instances according to the chosen ``replay_mode``.
+A single writer records the environment: plain for one slot, batched for two or more.
 
 Environment-space invariant
 ---------------------------
@@ -42,6 +41,7 @@ from unienv_interface.space import DictSpace, Space
 from unienv_interface.transformations import DataTransformation
 
 from .replay_buffer import ReplayBuffer
+from .batched import BatchedReplayBuffer
 
 
 @dataclasses.dataclass
@@ -65,7 +65,7 @@ class EpisodeSummary:
     truncated: bool
     #: ``info`` of the last step (one env slot's entries for batched envs)
     info: Dict[str, Any]
-    #: The env slot (per-env mode), else ``None``
+    #: The env slot (batch size > 1), else ``None``
     env_index: Optional[int]
     #: ``True`` when the record is built at the episode's first step, ``False`` when its segment closes
     at_start: bool = False
@@ -95,19 +95,15 @@ class ReplayBufferCollectionWrapper(
         BArrayType, ContextType, ObsType, ActType, RenderFrame, BDeviceType, BDtypeType, BRNGType,
     ]
 ):
-    """Automatically record every transition into one or more replay buffers.
+    """Automatically record every transition into a replay buffer.
 
     Parameters
     ----------
     env : Env
         The environment to wrap.
-    replay_buffers : ReplayBuffer | Sequence[ReplayBuffer]
-        One replay buffer (shared mode) or one per environment slot (per‑env
-        mode).
-    replay_mode : ``"auto"``, ``"shared"`` or ``"per_env"``
-        * ``"shared"`` - a single flat replay buffer.
-        * ``"per_env"`` - one buffer per batched slot, with episode segments.
-        * ``"auto"`` - resolve based on *batch_size* and buffer count.
+    replay_buffers : ReplayBuffer | BatchedReplayBuffer
+        One plain buffer for unbatched environments or a batch of one. For a
+        larger batch, pass one BatchedReplayBuffer with one lane per slot.
     transition_builder : callable or DataTransformation, optional
         Either a callable ``(cached_obs, cached_context, action, next_obs,
         reward, terminated, truncated, env_index, rb_single_space) ->
@@ -117,16 +113,16 @@ class ReplayBufferCollectionWrapper(
     validate_transition : bool
         When ``True`` every built transition is validated against the target
         replay buffer's space (single‑instance for append / batched for
-        shared ``extend``).  Off by default for speed.
+        a vector step).  Off by default for speed.
     dump_on_episode_end : bool
         When ``True``, automatically call ``dumps(path)`` on the replay
-        buffer(s) after an episode ends (i.e., when ``terminated or truncated``
+        buffer after an episode ends (i.e., when ``terminated or truncated``
         is true).  Requires ``dump_path`` to be set.
     dump_on_reset_boundary : bool
         When ``True``, automatically call ``dumps(path)`` on reset boundaries
         (full reset or masked reset).  Requires ``dump_path`` to be set.
     dump_path : str | os.PathLike | None
-        Filesystem path where the replay buffer(s) should be dumped when
+        Filesystem path where the replay buffer should be dumped when
         auto-dump is triggered.  May be reassigned after construction to
         redirect subsequent dumps.  Required if ``dump_on_episode_end`` or
         ``dump_on_reset_boundary`` is ``True``.  Repeated dumps overwrite
@@ -149,33 +145,12 @@ class ReplayBufferCollectionWrapper(
         ``"auto"`` picks ``"start"`` when the default record needs nothing
         else (a non-``DictSpace`` episode space, or one with only ``context``
         and ``env_index`` keys) and ``"end"`` otherwise, including whenever an
-        ``episode_builder`` is given.
+        ``episode_builder`` is given. With two or more slots ``"auto"`` always
+        means ``"end"`` and ``"start"`` is unsupported.
 
     Episodes end on ``terminated or truncated`` and on resets (and buffer swaps
     with ``finalize_old_segments``) that cut an episode short.
     """
-
-    # ---- helper constructors ------------------------------------------------
-
-    @classmethod
-    def shared(
-        cls,
-        env: Env,
-        replay_buffer: ReplayBuffer,
-        **kwargs: Any,
-    ) -> "ReplayBufferCollectionWrapper":
-        """Create a wrapper in **shared** mode with a single replay buffer."""
-        return cls(env, replay_buffer, replay_mode="shared", **kwargs)
-
-    @classmethod
-    def per_env(
-        cls,
-        env: Env,
-        replay_buffers: Sequence[ReplayBuffer],
-        **kwargs: Any,
-    ) -> "ReplayBufferCollectionWrapper":
-        """Create a wrapper in **per‑env** mode with one buffer per slot."""
-        return cls(env, replay_buffers, replay_mode="per_env", **kwargs)
 
     # ---- init ---------------------------------------------------------------
 
@@ -185,8 +160,7 @@ class ReplayBufferCollectionWrapper(
             BArrayType, ContextType, ObsType, ActType, RenderFrame,
             BDeviceType, BDtypeType, BRNGType,
         ],
-        replay_buffers: Union[ReplayBuffer, Sequence[ReplayBuffer]],
-        replay_mode: Literal["auto", "shared", "per_env"] = "auto",
+        replay_buffers: Union[ReplayBuffer, Sequence[ReplayBuffer], BatchedReplayBuffer],
         transition_builder: Optional[Union[Callable[..., Any], DataTransformation]] = None,
         validate_transition: bool = False,
         dump_on_episode_end: bool = False,
@@ -200,18 +174,11 @@ class ReplayBufferCollectionWrapper(
             raise ValueError(f"episode_data_at must be 'auto', 'start' or 'end', got {episode_data_at!r}.")
         self._episode_builder: Optional[Callable[[EpisodeSummary], Any]] = episode_builder
         self._episode_data_at: str = episode_data_at
-        # Buffer index -> what is known about its open episode
+        # Lane index -> what is known about its open episode
         self._episode_accumulators: Dict[int, _EpisodeAccumulator] = {}
 
-        self._replay_buffers: List[ReplayBuffer] = self._normalize_replay_buffers(
-            replay_buffers
-        )
-        self._replay_mode: Literal["shared", "per_env"] = self._resolve_replay_mode(
-            replay_mode
-        )
-        self._validate_mode_layout()
-        # Buffer index -> whether its episode records are written with the episode's first step
-        self._records_at_start: List[bool] = self._resolve_records_at_start(self._replay_buffers)
+        self._buffer = self._checked_buffer(replay_buffers)
+        self._records_at_start = self._resolve_records_at_start(self._buffer)
 
         self._transition_builder_is_transform: bool = isinstance(
             transition_builder, DataTransformation
@@ -251,14 +218,8 @@ class ReplayBufferCollectionWrapper(
     ) -> Tuple[ContextType, ObsType, Dict[str, Any]]:
         context, obs, info = self.env.reset(*args, mask=mask, seed=seed, **kwargs)
 
-        # Mark segment boundaries in per‑env mode before caching the new state.
-        if self._replay_mode == "per_env" and self._initialized:
-            self._mark_reset_boundaries(mask)
-
-        # Handle the reset boundary (episode close, dumping) for shared mode.
-        # For per_env mode, this is handled in _mark_reset_boundaries.
-        if self._replay_mode == "shared" and self._initialized:
-            self._handle_shared_reset_boundary(mask)
+        if self._initialized:
+            self._handle_reset_boundary(mask)
 
         # Merge compact reset results for masked batched resets.
         if mask is not None and self._initialized:
@@ -348,13 +309,8 @@ class ReplayBufferCollectionWrapper(
         mask = getattr(self, "_async_reset_mask", None)
         context, obs, info = self.env.reset_wait()
 
-        if self._replay_mode == "per_env" and self._initialized:
-            self._mark_reset_boundaries(mask)
-
-        # Handle the reset boundary (episode close, dumping) for shared mode.
-        # For per_env mode, this is handled in _mark_reset_boundaries.
-        if self._replay_mode == "shared" and self._initialized:
-            self._handle_shared_reset_boundary(mask)
+        if self._initialized:
+            self._handle_reset_boundary(mask)
 
         if mask is not None and self._initialized:
             context, obs = self._merge_masked_reset(context, obs, mask)
@@ -408,18 +364,9 @@ class ReplayBufferCollectionWrapper(
     # ===================================================================
 
     @property
-    def replay_buffers(self) -> List[ReplayBuffer]:
-        """The list of managed replay buffers."""
-        return self._replay_buffers
-
-    @property
-    def replay_mode(self) -> str:
-        """The resolved replay mode (``"shared"`` or ``"per_env"``)."""
-        return self._replay_mode
-
-    # ===================================================================
-    # Internal – recording dispatch
-    # ===================================================================
+    def replay_buffers(self) -> List[Union[ReplayBuffer, BatchedReplayBuffer]]:
+        """The managed writer as a one-element list."""
+        return [self._buffer]
 
     def _record_transition(
         self,
@@ -432,42 +379,7 @@ class ReplayBufferCollectionWrapper(
         truncated: Union[bool, BArrayType],
         info: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Build and write transitions according to the resolved mode."""
-        if self._replay_mode == "shared":
-            self._record_shared(
-                prev_obs=prev_obs,
-                prev_context=prev_context,
-                action=action,
-                obs=obs,
-                reward=reward,
-                terminated=terminated,
-                truncated=truncated,
-                info=info,
-            )
-        else:
-            self._record_per_env(
-                prev_obs=prev_obs,
-                prev_context=prev_context,
-                action=action,
-                obs=obs,
-                reward=reward,
-                terminated=terminated,
-                truncated=truncated,
-                info=info,
-            )
-
-    def _record_shared(
-        self,
-        prev_obs: ObsType,
-        prev_context: Optional[ContextType],
-        action: ActType,
-        obs: ObsType,
-        reward: Union[SupportsFloat, BArrayType],
-        terminated: Union[bool, BArrayType],
-        truncated: Union[bool, BArrayType],
-        info: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        rb = self._replay_buffers[0]
+        rb = self._buffer
         B = self.batch_size
 
         if B is None:
@@ -527,10 +439,6 @@ class ReplayBufferCollectionWrapper(
                     self._dump_buffer(rb)
 
         else:
-            # B > 1 – use extend for the whole batch.
-            # In shared batched mode env_index is a batched field of shape
-            # (B,) so that downstream builders / transforms can record which
-            # env slot each transition came from.
             env_index_batched: Any = self.backend.arange(
                 B, dtype=self.backend.default_integer_dtype, device=self.device,
             )
@@ -545,64 +453,20 @@ class ReplayBufferCollectionWrapper(
                 env_index=env_index_batched,
                 rb_single_space=rb.single_space,
             )
-            # In B > 1 shared-extend mode all builders (callable, default,
-            # and DataTransformation) produce batched transitions, so
-            # validate against the *batched* replay-buffer space.
             if self._validate_transition_flag:
                 # Building the batched space costs ~250 us per step (BoxSpace bound checks): only when validating
                 self._validate(transition, sbu.batch_space(rb.single_space, B))
-            rb.extend(transition)
-
-            # B > 1 shared mode: flat transition replay, no segment semantics.
-            # If any slot is done, dump once for the shared buffer.
-            if self._dump_on_episode_end:
-                done_any = self._done_any_batched(terminated, truncated)
-                if done_any:
-                    self._dump_buffer(rb)
-
-    def _record_per_env(
-        self,
-        prev_obs: ObsType,
-        prev_context: Optional[ContextType],
-        action: ActType,
-        obs: ObsType,
-        reward: Union[SupportsFloat, BArrayType],
-        terminated: Union[bool, BArrayType],
-        truncated: Union[bool, BArrayType],
-        info: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        B = self.batch_size
-        assert B is not None and B > 1, "per_env mode requires batch_size > 1"
-
-        for i in range(B):
-            rb = self._replay_buffers[i]
-            term_i = self._unbatch_scalar(terminated, i)
-            trunc_i = self._unbatch_scalar(truncated, i)
-            transition = self._build_transition(
-                cached_obs=self._unbatch_generic(self.observation_space, prev_obs, i),
-                cached_context=(
-                    self._unbatch_context(prev_context, i)
-                    if prev_context is not None
-                    else None
-                ),
-                action=self._unbatch_generic(self.action_space, action, i),
-                next_obs=self._unbatch_generic(self.observation_space, obs, i),
-                reward=self._unbatch_scalar(reward, i),
-                terminated=term_i,
-                truncated=trunc_i,
-                env_index=i,
-                rb_single_space=rb.single_space,
-            )
-            self._validate(transition, rb.single_space)
-            self._append_step(
-                rb, i, transition,
-                self._unbatch_context(prev_context, i) if prev_context is not None else None,
-                self._unbatch_scalar(reward, i), term_i, trunc_i, self._slot_info(info, i),
-            )
-
-            done = self._done(term_i, trunc_i)
-            if done:
-                self._close_episode(rb, i)
+            rb.append(transition, active=np.ones(B, dtype=bool))
+            if rb.episode_space is not None:
+                for i in range(B):
+                    self._accumulate_episode(
+                        i, self._unbatch_context(prev_context, i), reward[i],
+                        terminated[i], truncated[i], self._slot_info(info, i),
+                    )
+            done = self.backend.to_numpy(self._done(terminated, truncated))
+            lanes = np.flatnonzero(done).tolist()
+            if lanes:
+                self._end_lanes(rb, lanes)
                 if self._dump_on_episode_end:
                     self._dump_buffer(rb)
 
@@ -730,15 +594,7 @@ class ReplayBufferCollectionWrapper(
                 result[key] = cached_context
             elif key == "env_index":
                 if env_index is None:
-                    raise KeyError(
-                        f"Replay buffer space requests key 'env_index' but it is "
-                        f"not available in '{self._replay_mode}' replay mode with "
-                        f"batch_size={self.batch_size}. "
-                        f"'env_index' is available in 'per_env' mode and in "
-                        f"'shared' mode when batch_size > 1. "
-                        f"Remove 'env_index' from the replay buffer space or "
-                        f"switch to per_env mode."
-                    )
+                    raise KeyError("'env_index' is only available when batch_size > 1")
                 result[key] = self._coerce_scalar(env_index, subspace)
             else:
                 raise KeyError(
@@ -805,8 +661,7 @@ class ReplayBufferCollectionWrapper(
 
         # Scalar fields – derive shape/dtype from the rb subspace, but
         # add a batch dimension when the canonical data is batched
-        # (shared B>1 mode).  For unbatched envs or unbatched data
-        # (shared B=1, per_env) the scalar subspace is used as-is.
+        # (B > 1). Otherwise the scalar subspace is used as-is.
         for scalar_key in ("reward", "terminated", "truncated", "done"):
             if scalar_key not in rb_subspaces:
                 continue
@@ -831,32 +686,9 @@ class ReplayBufferCollectionWrapper(
 
         # --- optional env_index ---
         if "env_index" in rb_subspaces:
-            # env_index is available in per_env mode (scalar per-slot) and
-            # in shared mode when batch_size > 1 (batched field of shape (B,)).
-            # It is NOT available in shared mode with batch_size None or 1.
-            if self._replay_mode == "per_env":
-                sub = rb_subspaces["env_index"]
-                # In per_env mode the data is always unbatched (per-slot), so
-                # env_index is a scalar.
-                spaces["env_index"] = sub
-            elif (
-                self._replay_mode == "shared"
-                and B is not None
-                and B > 1
-                and is_batched
-            ):
-                sub = rb_subspaces["env_index"]
-                spaces["env_index"] = sbu.batch_space(sub, B)
-            else:
-                raise KeyError(
-                    f"Replay buffer space requests key 'env_index' but it is "
-                    f"not available in '{self._replay_mode}' replay mode with "
-                    f"batch_size={B}. "
-                    f"'env_index' is available in 'per_env' mode and in "
-                    f"'shared' mode when batch_size > 1. "
-                    f"Remove 'env_index' from the replay buffer space or "
-                    f"switch to per_env mode."
-                )
+            if B is None or B <= 1 or not is_batched:
+                raise KeyError("'env_index' is only available when batch_size > 1")
+            spaces["env_index"] = sbu.batch_space(rb_subspaces["env_index"], B)
 
         return DictSpace(backend, spaces)
 
@@ -882,7 +714,7 @@ class ReplayBufferCollectionWrapper(
         Raises ``KeyError`` if the space requests a key that cannot be
         supplied from the current env transition/context/config (e.g.
         ``context`` when the env has no context space, ``env_index`` in
-        shared mode with batch_size None or 1, or any unknown key).
+        an environment with batch_size None or 1, or any unknown key).
 
         If the space is not a ``DictSpace`` the raw *next_obs* is returned
         unchanged as a fallback.
@@ -919,15 +751,7 @@ class ReplayBufferCollectionWrapper(
                 result[key] = cached_context
             elif key == "env_index":
                 if env_index is None:
-                    raise KeyError(
-                        f"Replay buffer space requests key 'env_index' but it is "
-                        f"not available in '{self._replay_mode}' replay mode with "
-                        f"batch_size={self.batch_size}. "
-                        f"'env_index' is available in 'per_env' mode and in "
-                        f"'shared' mode when batch_size > 1. "
-                        f"Remove 'env_index' from the replay buffer space or "
-                        f"switch to per_env mode."
-                    )
+                    raise KeyError("'env_index' is only available when batch_size > 1")
                 result[key] = self._coerce_scalar(env_index, subspace)
             else:
                 raise KeyError(
@@ -958,87 +782,17 @@ class ReplayBufferCollectionWrapper(
     # Internal – helpers
     # ===================================================================
 
-    @staticmethod
-    def _normalize_replay_buffers(
-        replay_buffers: Union[ReplayBuffer, Sequence[ReplayBuffer]],
-    ) -> List[ReplayBuffer]:
-        if isinstance(replay_buffers, ReplayBuffer):
-            return [replay_buffers]
-        return list(replay_buffers)
-
-    def _resolve_replay_mode(
-        self,
-        mode: Literal["auto", "shared", "per_env"],
-        buffers: Optional[List[ReplayBuffer]] = None,
-    ) -> Literal["shared", "per_env"]:
-        """Resolve ``mode`` for ``buffers`` (default: the current replay buffers)."""
-        if mode != "auto":
-            return mode
-        if buffers is None:
-            buffers = self._replay_buffers
-
+    def _checked_buffer(self, buffer):
         B = self.batch_size
-        K = len(buffers)
-
-        if K == 1:
-            if B is None or B == 1:
-                return "shared"
-            if B > 1:
-                if self._has_segment_metadata(buffers[0]):
-                    raise ValueError(
-                        f"Cannot auto-resolve replay mode: batch_size={B}, "
-                        f"K=1 but the replay buffer is segment-aware. "
-                        f"Use per_env mode with K={B} buffers or a "
-                        f"non-segment-aware buffer."
-                    )
-                return "shared"
-
-        if B is not None and B > 1 and K == B:
-            return "per_env"
-
-        raise ValueError(
-            f"Cannot auto-resolve replay mode: batch_size={B}, K={K}. "
-            f"Specify replay_mode explicitly or adjust the layout."
-        )
-
-    def _validate_mode_layout(self) -> None:
-        B = self.batch_size
-        K = len(self._replay_buffers)
-
-        if self._replay_mode == "shared":
-            if K != 1:
-                raise ValueError(
-                    f"Shared mode requires exactly 1 replay buffer, got {K}."
-                )
-            if B is not None and B > 1:
-                if self._has_segment_metadata(self._replay_buffers[0]):
-                    raise ValueError(
-                        f"Shared mode with batch_size={B} > 1 requires a "
-                        f"segment-unaware replay buffer."
-                    )
-
-        elif self._replay_mode == "per_env":
-            if B is None:
-                raise ValueError(
-                    "Per-env mode requires a batched environment (batch_size > 1)."
-                )
-            if B == 1:
-                raise ValueError(
-                    "Per-env mode requires batch_size > 1, got batch_size=1."
-                )
-            if K != B:
-                raise ValueError(
-                    f"Per-env mode requires exactly one replay buffer per "
-                    f"environment slot: got {K} buffers for batch_size={B}."
-                )
-
-    @staticmethod
-    def _has_segment_metadata(rb: ReplayBuffer) -> bool:
-        """Return ``True`` if the buffer maintains segment information."""
-        if rb.maintain_segment_metadata:
-            return True
-        segments = rb.get_segments()
-        return segments is not None
+        if B is not None and B > 1:
+            if not isinstance(buffer, BatchedReplayBuffer) or buffer.lanes != B:
+                raise TypeError(f"For batch_size={B}, pass one BatchedReplayBuffer with lanes={B}")
+            return buffer
+        if isinstance(buffer, Sequence) and len(buffer) == 1:
+            buffer = buffer[0]
+        if not isinstance(buffer, ReplayBuffer):
+            raise TypeError(f"For batch_size={B}, pass one plain ReplayBuffer")
+        return buffer
 
     def _require_initialized(self) -> None:
         if not self._initialized:
@@ -1046,22 +800,6 @@ class ReplayBufferCollectionWrapper(
                 "Cannot call step() before reset(). "
                 "Call reset() first to initialize the environment."
             )
-
-    def _mark_reset_boundaries(self, mask: Optional[BArrayType]) -> None:
-        """Close per-env segments for slots that are being reset."""
-        B = self.batch_size
-        if B is None:
-            return
-        for i in range(B):
-            if mask is None or bool(mask[i]):
-                rb = self._replay_buffers[i]
-                # Close any open segment before starting a new episode.
-                if rb.storage is not None and rb.storage.has_open_segment:
-                    self._close_episode(rb, i, cut=True)
-                # Dump on reset boundary if enabled (per_env mode), as shared mode does: also
-                # after an episode that already ended with terminated / truncated
-                if self._dump_on_reset_boundary and rb.storage is not None and len(rb) > 0:
-                    self._dump_buffer(rb)
 
     def _done(
         self,
@@ -1111,10 +849,6 @@ class ReplayBufferCollectionWrapper(
             )
 
     # ===================================================================
-    # Internal – auto-dump helpers
-    # ===================================================================
-
-    # ===================================================================
     # Internal – episode records
     # ===================================================================
 
@@ -1136,36 +870,34 @@ class ReplayBufferCollectionWrapper(
 
     _START_RECORD_KEYS = frozenset({"context", "env_index"})
 
-    def _resolve_records_at_start(self, buffers: List[ReplayBuffer]) -> List[bool]:
-        """Per buffer: whether its episode records are written with the episode's first step."""
-        at_start = []
-        for rb in buffers:
-            space = rb.episode_space
-            if space is None or self._episode_data_at == "end":
-                at_start.append(False)
-                continue
-            start_keys_only = not isinstance(space, DictSpace) or set(space.spaces) <= self._START_RECORD_KEYS
-            if self._episode_data_at == "auto":
-                at_start.append(self._episode_builder is None and start_keys_only)
-                continue
-            if self._episode_builder is None and not start_keys_only:
-                missing = sorted(set(space.spaces) - self._START_RECORD_KEYS)
-                raise ValueError(
-                    f"episode_data_at='start' builds the default episode record at the episode's first step, "
-                    f"which cannot provide {missing}; use episode_data_at='end' or pass an episode_builder."
-                )
-            at_start.append(True)
-        return at_start
+    def _resolve_records_at_start(self, rb) -> bool:
+        if isinstance(rb, BatchedReplayBuffer):
+            if self._episode_data_at == "start":
+                raise ValueError("episode_data_at='start' is unsupported with a BatchedReplayBuffer; use 'end'")
+            return False
+        space = rb.episode_space
+        if space is None or self._episode_data_at == "end":
+            return False
+        start_keys_only = not isinstance(space, DictSpace) or set(space.spaces) <= self._START_RECORD_KEYS
+        if self._episode_data_at == "auto":
+            return self._episode_builder is None and start_keys_only
+        if self._episode_builder is None and not start_keys_only:
+            missing = sorted(set(space.spaces) - self._START_RECORD_KEYS)
+            raise ValueError(
+                f"episode_data_at='start' builds the default episode record at the episode's first step, "
+                f"which cannot provide {missing}; use episode_data_at='end' or pass an episode_builder."
+            )
+        return True
 
     def _append_step(
         self, rb: ReplayBuffer, index: int, transition: Any,
         context: Any, reward: Any, terminated: Any, truncated: Any, info: Dict[str, Any],
     ) -> None:
-        """Append one transition to buffer ``index``; the episode's first step carries its record in start mode."""
-        if self._records_at_start[index] and index not in self._episode_accumulators:
+        """Append one transition to the plain buffer; the episode's first step carries its record in start mode."""
+        if self._records_at_start and index not in self._episode_accumulators:
             summary = EpisodeSummary(
                 context=context, total_reward=0.0, length=0, terminated=False, truncated=False, info={},
-                env_index=index if self._replay_mode == "per_env" else None, at_start=True,
+                env_index=None, at_start=True,
             )
             rb.append(transition, episode_data=self._build_episode_record(rb, summary))
             context = None  # the record holds it; the accumulator only counts
@@ -1173,7 +905,7 @@ class ReplayBufferCollectionWrapper(
             rb.append(transition)
         self._accumulate_episode(index, context, reward, terminated, truncated, info)
 
-    def _build_episode_record(self, rb: ReplayBuffer, summary: EpisodeSummary) -> Any:
+    def _build_episode_record(self, rb: Union[ReplayBuffer, BatchedReplayBuffer], summary: EpisodeSummary) -> Any:
         if self._episode_builder is not None:
             record = self._episode_builder(summary)
         else:
@@ -1194,45 +926,55 @@ class ReplayBufferCollectionWrapper(
         accumulator.info = info
 
     def _close_episode(self, rb: ReplayBuffer, index: int, cut: bool = False) -> None:
-        """Close buffer ``index``'s open segment, with its episode record if the buffer stores them.
+        """Close the plain buffer's open segment, with its episode record if the buffer stores them.
 
         ``cut``: the episode is cut short by a reset or a buffer swap (``truncated``).
         """
         accumulator = self._episode_accumulators.pop(index, None)
-        if rb.episode_space is None or accumulator is None or self._records_at_start[index]:
+        if rb.episode_space is None or accumulator is None or self._records_at_start:
             rb.mark_segment_end()  # in start mode the record came with the episode's first step
             return
-        summary = EpisodeSummary(
+        summary = self._summary(accumulator, None, cut)
+        rb.mark_segment_end(episode_data=self._build_episode_record(rb, summary))
+
+    @staticmethod
+    def _summary(accumulator, lane, cut):
+        return EpisodeSummary(
             context=accumulator.context,
             total_reward=accumulator.total_reward,
             length=accumulator.length,
             terminated=False if cut else accumulator.terminated,
             truncated=True if cut else accumulator.truncated,
             info=accumulator.info,
-            env_index=index if self._replay_mode == "per_env" else None,
+            env_index=lane,
         )
-        rb.mark_segment_end(episode_data=self._build_episode_record(rb, summary))
 
-    def _handle_shared_reset_boundary(self, mask: Optional[BArrayType]) -> None:
-        """A reset in shared mode: close the open episode and dump if enabled, unless ``mask``
-        resets no env slot (e.g. ``reset(mask=done)`` while nothing is done)."""
+    def _end_lanes(self, rb: BatchedReplayBuffer, lanes, *, cut=False) -> None:
+        if not lanes:
+            return
+        records = None
+        if rb.episode_space is not None:
+            records = sbu.concatenate(rb.episode_space, [
+                self._build_episode_record(rb, self._summary(self._episode_accumulators[i], i, cut))
+                for i in lanes
+            ])
+        rb.end_episodes(lanes, records)
+        for i in lanes:
+            self._episode_accumulators.pop(i, None)
+
+    def _handle_reset_boundary(self, mask: Optional[BArrayType]) -> None:
         if mask is not None:
-            any_reset = (
-                bool(self.backend.any(mask)) if self.backend.is_backendarray(mask)
-                else bool(np.any(np.asarray(mask)))
-            )
-            if not any_reset:
+            mask = self.backend.to_numpy(mask) if self.backend.is_backendarray(mask) else np.asarray(mask)
+            if not mask.any():
                 return
-        if self._dump_on_reset_boundary:
-            self._dump_shared_on_reset_boundary()
-        else:
-            # A reset starts a new episode: close the one a segment-aware buffer has open
-            self._close_open_shared_episode()
-
-    def _close_open_shared_episode(self) -> None:
-        rb = self._replay_buffers[0]
-        if rb.storage is not None and rb.storage.has_open_segment:
+        rb = self._buffer
+        if isinstance(rb, BatchedReplayBuffer):
+            lanes = [i for i in rb.open_lanes if mask is None or mask[i]]
+            self._end_lanes(rb, lanes, cut=True)
+        elif rb.storage is not None and rb.storage.has_open_segment:
             self._close_episode(rb, 0, cut=True)
+        if self._dump_on_reset_boundary and (isinstance(rb, BatchedReplayBuffer) or len(rb) > 0):
+            self._dump_buffer(rb)
 
     def _default_episode_record(self, summary: EpisodeSummary, space: Space) -> Any:
         """The episode record from ``summary`` (see ``episode_builder`` in the class docstring)."""
@@ -1269,7 +1011,7 @@ class ReplayBufferCollectionWrapper(
                 record[key] = self._coerce_scalar(summary.info["success"], subspace)
             elif key == "env_index":
                 if summary.env_index is None:
-                    raise KeyError("The episode_space requests 'env_index', which only per_env mode provides.")
+                    raise KeyError("The episode_space requests 'env_index', which requires batch_size > 1.")
                 record[key] = self._coerce_scalar(summary.env_index, subspace)
             else:
                 raise KeyError(
@@ -1278,12 +1020,8 @@ class ReplayBufferCollectionWrapper(
                 )
         return record
 
-    def _dump_buffer(self, rb: ReplayBuffer) -> None:
-        """Dump a replay buffer to the configured ``dump_path``.
-
-        This method assumes that any open segment has already been closed
-        (via ``mark_segment_end``) before calling this method.
-        """
+    def _dump_buffer(self, rb: Union[ReplayBuffer, BatchedReplayBuffer]) -> None:
+        """Dump the replay buffer to the configured ``dump_path``."""
         if self.dump_path is None:
             raise RuntimeError(
                 "Cannot dump replay buffer: dump_path is not set. "
@@ -1292,227 +1030,49 @@ class ReplayBufferCollectionWrapper(
             )
         rb.dumps(self.dump_path)
 
-    def _dump_shared_on_reset_boundary(self) -> None:
-        """Dump the shared replay buffer on a reset boundary.
-
-        This is called for shared mode (unbatched or B=1) when
-        ``dump_on_reset_boundary`` is enabled.  For shared B>1 mode, this
-        represents flat-buffer persistence, not per-episode dumping.
-        """
-        rb = self._replay_buffers[0]
-        # Check if there's an open segment to close (for segment-aware buffers).
-        # For shared B>1 mode, buffers are segment-unaware, so this check is safe.
-        has_open = (
-            rb.storage is not None
-            and rb.storage.has_open_segment
-        )
-        if has_open:
-            self._close_episode(rb, 0, cut=True)
-
-        # Only dump if there's data to dump
-        if len(rb) > 0:
-            self._dump_buffer(rb)
-
-    def _done_any_batched(
-        self,
-        terminated: Union[bool, BArrayType],
-        truncated: Union[bool, BArrayType],
-    ) -> bool:
-        """Check if any slot in a batched done signal is True."""
-        done = self._done(terminated, truncated)
-        if self.backend.is_backendarray(done):
-            return bool(self.backend.any(done))
-        return bool(done)
-
-    # ===================================================================
-    # Public – replay buffer swapping
-    # ===================================================================
-
     def set_replay_buffers(
         self,
-        replay_buffers: Union[ReplayBuffer, Sequence[ReplayBuffer]],
+        replay_buffers: Union[ReplayBuffer, Sequence[ReplayBuffer], BatchedReplayBuffer],
         *,
-        replay_mode: Optional[Literal["auto", "shared", "per_env"]] = None,
         require_same_space: bool = True,
         allow_mid_episode: bool = False,
         finalize_old_segments: bool = False,
         dump_old: bool = False,
-    ) -> List[ReplayBuffer]:
-        """Swap the replay buffer(s) without rebuilding the wrapper.
+    ) -> List[Union[ReplayBuffer, BatchedReplayBuffer]]:
+        """Swap writers, returning the previous one in a list.
 
-        Parameters
-        ----------
-        replay_buffers : ReplayBuffer | Sequence[ReplayBuffer]
-            The new replay buffer(s) to use.
-        replay_mode : ``"auto"``, ``"shared"``, ``"per_env"``, or None
-            If provided, change the replay mode.  If ``None``, keep the
-            current mode.
-        require_same_space : bool
-            If ``True``, the new buffers must have the same ``single_space``
-            as the old buffers.  Default is ``True``.
-        allow_mid_episode : bool
-            If ``True``, allow swapping even if this splits an episode
-            across old/new buffers.  Default is ``False``.
-        finalize_old_segments : bool
-            If ``True``, close any open segments in the old buffers before
-            swapping.  Default is ``False``.
-        dump_old : bool
-            If ``True``, dump the old buffers before swapping.  Requires
-            ``dump_path`` to be set.  Only does this safely after
-            segment finalization where needed.  Default is ``False``.
-
-        Returns
-        -------
-        List[ReplayBuffer]
-            The old replay buffer(s) that were replaced.
-
-        Raises
-        ------
-        ValueError
-            If the new buffers don't match the expected layout or space.
-        RuntimeError
-            If there are open segments and ``allow_mid_episode`` and
-            ``finalize_old_segments`` are both ``False``.
+        The new writer must match the env batch size and, by default, the old step space.
+        With a batched writer, finalize open episodes as truncated if ``finalize_old_segments``
+        is true, otherwise discard them. Plain buffers reject mid-episode swaps unless
+        ``allow_mid_episode``, ``finalize_old_segments`` or ``dump_old`` is set; dumping a
+        plain buffer also finalizes its segment. ``dump_old`` uses the configured dump path.
         """
-        new_buffers = self._normalize_replay_buffers(replay_buffers)
-        new_mode = (
-            self._resolve_replay_mode(replay_mode, new_buffers)
-            if replay_mode is not None
-            else self._replay_mode
-        )
-        old_buffers = self._replay_buffers
-
-        # Validate the new layout
-        self._validate_swap_layout(new_buffers, new_mode)
-
-        # Validate spaces if required
-        if require_same_space:
-            self._validate_swap_spaces(old_buffers, new_buffers, new_mode)
-        new_records_at_start = self._resolve_records_at_start(new_buffers)
-
-        # Handle open segments in old buffers
-        has_open_segments = self._has_open_segments(old_buffers, new_mode)
-
-        if has_open_segments:
-            if not allow_mid_episode and not finalize_old_segments and not dump_old:
+        new = self._checked_buffer(replay_buffers)
+        old = self._buffer
+        if require_same_space and old.single_space != new.single_space:
+            raise ValueError(f"New replay buffer has different single_space. Old: {old.single_space}, New: {new.single_space}")
+        records_at_start = self._resolve_records_at_start(new)
+        if isinstance(old, BatchedReplayBuffer):
+            if finalize_old_segments:
+                self._end_lanes(old, old.open_lanes, cut=True)
+            else:
+                old.discard_episodes(old.open_lanes)
+        elif old.storage is not None and old.storage.has_open_segment:
+            if dump_old or finalize_old_segments:
+                self._close_episode(old, 0, cut=True)
+            elif not allow_mid_episode:
                 raise RuntimeError(
                     "Cannot swap replay buffers: old buffers have open segments. "
-                    "Set finalize_old_segments=True to close them, "
-                    "allow_mid_episode=True to allow mid-episode swap, or "
-                    "dump_old=True to dump before swapping."
+                    "Set finalize_old_segments=True, allow_mid_episode=True or dump_old=True."
                 )
-
-            # Open segments are closed before dumping (a buffer cannot be dumped mid-segment)
-            if dump_old or finalize_old_segments:
-                self._finalize_all_segments(old_buffers, new_mode)
-
-        # Dump old buffers if requested, whether or not they had an open segment
-        if dump_old:
-            self._dump_all_buffers(old_buffers)
-
-        # Perform the swap; episodes of the new buffers start from their next step
-        self._replay_buffers = new_buffers
-        self._records_at_start = new_records_at_start
+        if dump_old and (isinstance(old, BatchedReplayBuffer) or len(old) > 0):
+            self._dump_buffer(old)
+        self._buffer = new
+        self._records_at_start = records_at_start
         self._episode_accumulators.clear()
-        if replay_mode is not None:
-            self._replay_mode = new_mode
+        return [old]
 
-        return old_buffers
-
-    # Alias for convenience
     buffer_swap = set_replay_buffers
 
-    def _validate_swap_layout(
-        self,
-        new_buffers: List[ReplayBuffer],
-        new_mode: Literal["shared", "per_env"],
-    ) -> None:
-        """Validate that the new buffers match the expected layout."""
-        B = self.batch_size
-        K = len(new_buffers)
-
-        if new_mode == "shared":
-            if K != 1:
-                raise ValueError(
-                    f"Shared mode requires exactly 1 replay buffer, got {K}."
-                )
-            if B is not None and B > 1:
-                if self._has_segment_metadata(new_buffers[0]):
-                    raise ValueError(
-                        f"Shared mode with batch_size={B} > 1 requires a "
-                        f"segment-unaware replay buffer."
-                    )
-
-        elif new_mode == "per_env":
-            if B is None:
-                raise ValueError(
-                    "Per-env mode requires a batched environment (batch_size > 1)."
-                )
-            if B == 1:
-                raise ValueError(
-                    "Per-env mode requires batch_size > 1, got batch_size=1."
-                )
-            if K != B:
-                raise ValueError(
-                    f"Per-env mode requires exactly one replay buffer per "
-                    f"environment slot: got {K} buffers for batch_size={B}."
-                )
-
-    def _validate_swap_spaces(
-        self,
-        old_buffers: List[ReplayBuffer],
-        new_buffers: List[ReplayBuffer],
-        new_mode: Literal["shared", "per_env"],
-    ) -> None:
-        """Validate that new buffers have the same single_space as old buffers."""
-        if new_mode == "shared":
-            old_space = old_buffers[0].single_space
-            new_space = new_buffers[0].single_space
-            if old_space != new_space:
-                raise ValueError(
-                    f"New shared replay buffer has different single_space. "
-                    f"Old: {old_space}, New: {new_space}"
-                )
-        elif new_mode == "per_env":
-            for i, (old_rb, new_rb) in enumerate(zip(old_buffers, new_buffers)):
-                old_space = old_rb.single_space
-                new_space = new_rb.single_space
-                if old_space != new_space:
-                    raise ValueError(
-                        f"New per_env replay buffer {i} has different single_space. "
-                        f"Old: {old_space}, New: {new_space}"
-                    )
-
-    def _has_open_segments(
-        self,
-        buffers: List[ReplayBuffer],
-        mode: Literal["shared", "per_env"],
-    ) -> bool:
-        """Check if any buffer has an open segment."""
-        for rb in buffers:
-            if rb.storage is not None and rb.storage.has_open_segment:
-                return True
-        return False
-
-    def _finalize_all_segments(
-        self,
-        buffers: List[ReplayBuffer],
-        mode: Literal["shared", "per_env"],
-    ) -> None:
-        """Close all open segments in the buffers."""
-        for index, rb in enumerate(buffers):
-            if rb.storage is not None and rb.storage.has_open_segment:
-                self._close_episode(rb, index, cut=True)
-
-    def _dump_all_buffers(self, buffers: List[ReplayBuffer]) -> None:
-        """Dump all buffers (used for dump_old during swap)."""
-        for rb in buffers:
-            # Only dump if there's data
-            if len(rb) > 0:
-                self._dump_buffer(rb)
-
-# ===================================================================
-# Module compatibility
-# ===================================================================
 
 __all__ = ["ReplayBufferCollectionWrapper"]

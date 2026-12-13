@@ -4,7 +4,7 @@ import os
 import numpy as np
 import pytest
 
-from unienv_data.replay_buffer import ReplayBuffer, ReplayBufferCollectionWrapper
+from unienv_data.replay_buffer import BatchedReplayBuffer, ReplayBuffer, ReplayBufferCollectionWrapper
 from unienv_data.storages.hdf5 import HDF5Storage
 from unienv_interface.backends.numpy import NumpyComputeBackend as B
 from unienv_interface.space import BoxSpace, DictSpace
@@ -18,6 +18,10 @@ STEP_SPACE = DictSpace(B, {"obs": OBS, "next_obs": OBS, "action": ACTION,
 
 def _rb(tmp_path, name, **kwargs):
     return ReplayBuffer.create(HDF5Storage, STEP_SPACE, cache_path=str(tmp_path / name), **kwargs)
+
+
+def _batched(tmp_path, name):
+    return BatchedReplayBuffer.create(HDF5Storage, STEP_SPACE, cache_path=tmp_path / name, lanes=2)
 
 
 def _dumped(path):
@@ -35,16 +39,15 @@ def _run_unbatched_episode(wrapper):
 # set_replay_buffers(dump_old=True)
 # ---------------------------------------------------------------------------
 
-def test_dump_old_dumps_shared_batched_buffers(tmp_path):
-    # Regression: the dump only happened when an old buffer had an open segment, which
-    # buffers recorded in shared B>1 mode (extend) never have: nothing was dumped.
+def test_dump_old_dumps_batched_buffer_even_without_open_lanes(tmp_path):
     dump = str(tmp_path / "dump")
-    rb = _rb(tmp_path, "old")
+    rb = _batched(tmp_path, "old")
     wrapper = ReplayBufferCollectionWrapper(StubEnv(batch_size=2), rb, dump_path=dump)
     wrapper.reset(seed=0)
     for _ in range(3):
         wrapper.step(np.zeros((2, 2), np.float32))
-    wrapper.set_replay_buffers(_rb(tmp_path, "new"), dump_old=True)
+    wrapper.reset()
+    wrapper.set_replay_buffers(_batched(tmp_path, "new"), dump_old=True)
     assert _dumped(dump)
     assert len(ReplayBuffer.load_from(dump, backend=B)) == 6
 
@@ -73,29 +76,6 @@ def test_dump_old_still_finalizes_open_segments_first(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# set_replay_buffers(replay_mode="auto")
-# ---------------------------------------------------------------------------
-
-def test_auto_mode_on_swap_is_resolved_for_the_new_buffers(tmp_path):
-    # Regression: "auto" was resolved from the old buffers, so swapping between one shared
-    # buffer and one buffer per env slot raised a layout error.
-    wrapper = ReplayBufferCollectionWrapper(StubEnv(batch_size=2), _rb(tmp_path, "shared"))
-    assert wrapper.replay_mode == "shared"
-    wrapper.reset(seed=0)
-    wrapper.step(np.zeros((2, 2), np.float32))
-    per_env = [_rb(tmp_path, f"env{i}", maintain_segment_metadata=True) for i in range(2)]
-    wrapper.set_replay_buffers(per_env, replay_mode="auto")
-    assert wrapper.replay_mode == "per_env"
-    wrapper.step(np.zeros((2, 2), np.float32))
-    assert [len(rb) for rb in per_env] == [1, 1]
-    shared = _rb(tmp_path, "shared2")
-    wrapper.set_replay_buffers(shared, replay_mode="auto", finalize_old_segments=True)
-    assert wrapper.replay_mode == "shared"
-    wrapper.step(np.zeros((2, 2), np.float32))
-    assert len(shared) == 2
-
-
-# ---------------------------------------------------------------------------
 # Reset boundaries
 # ---------------------------------------------------------------------------
 
@@ -117,14 +97,11 @@ def test_masked_reset_of_no_slot_keeps_the_shared_episode_open(tmp_path):
     assert _dumped(str(tmp_path / "dump"))
 
 
-def test_per_env_reset_boundary_dumps_after_a_natural_episode_end(tmp_path):
-    # Regression: per_env mode only dumped on a reset that cut an episode short; after an
-    # episode ended with terminated / truncated, the reset dumped nothing (shared mode did).
+def test_vector_reset_boundary_dumps_after_a_natural_episode_end(tmp_path):
     dump = str(tmp_path / "dump")
-    rbs = [_rb(tmp_path, f"env{i}", maintain_segment_metadata=True) for i in range(2)]
-    wrapper = ReplayBufferCollectionWrapper(StubEnv(batch_size=2, terminate_above=0.5), rbs,
-                                            replay_mode="per_env", dump_on_reset_boundary=True,
-                                            dump_path=dump)
+    rb = _batched(tmp_path, "rb")
+    wrapper = ReplayBufferCollectionWrapper(StubEnv(batch_size=2, terminate_above=0.5), rb,
+                                            dump_on_reset_boundary=True, dump_path=dump)
     wrapper.reset(seed=0)
     done = np.zeros(2, bool)
     while not done.any():
@@ -184,26 +161,20 @@ def _cuda_env_and_space():
     return torch, CudaEnv, space
 
 
-@pytest.mark.parametrize("mode", ["shared", "per_env"])
 @pytest.mark.parametrize("validate", [False, True], ids=["plain", "validated"])
-def test_coerced_fields_follow_the_buffer_device(mode, validate):
+def test_coerced_fields_follow_the_buffer_device(tmp_path, validate):
     # Regression: env_index (and other coerced scalars) were created on the CPU, so
     # recording from a CUDA env into a CUDA buffer failed with a device mismatch.
     torch, CudaEnv, space = _cuda_env_and_space()
-    from unienv_data.storages.flattened import FlattenedStorage
-    from unienv_data.storages.pytorch import PytorchTensorStorage
+    from unienv_data.storages.backend_compat import ToBackendOrDeviceStorage
 
-    def make():
-        return ReplayBuffer.create(FlattenedStorage, space, inner_storage_cls=PytorchTensorStorage,
-                                   capacity=10, is_memmap=False,
-                                   maintain_segment_metadata=mode == "per_env")
-
-    rbs = [make(), make()] if mode == "per_env" else make()
-    wrapper = ReplayBufferCollectionWrapper(CudaEnv(), rbs, replay_mode=mode, validate_transition=validate)
+    rb = BatchedReplayBuffer.create(ToBackendOrDeviceStorage, space, HDF5Storage,
+                                    backend=B, lanes=2, cache_path=tmp_path)
+    wrapper = ReplayBufferCollectionWrapper(CudaEnv(), rb, validate_transition=validate)
     wrapper.reset()
     wrapper.step(torch.ones(2, 2, device="cuda:0"))
     wrapper.step(torch.ones(2, 2, device="cuda:0"))
-    if mode == "shared":
-        assert rbs.get_at(Ellipsis)["env_index"].tolist() == [0, 1, 0, 1]
-    else:
-        assert [rb.get_at(Ellipsis)["env_index"].tolist() for rb in rbs] == [[0, 0], [1, 1]]
+    wrapper.reset()
+    rb.dumps()
+    rb.close()
+    assert ReplayBuffer.load_from(tmp_path, backend=B)[:]["env_index"].tolist() == [0, 0, 1, 1]
