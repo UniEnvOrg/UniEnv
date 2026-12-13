@@ -865,6 +865,56 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#recording-vector-environments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recording Vector Environments
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Recording Vector Environments">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#collection-wrapper-migration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Collection Wrapper Migration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#layout-and-recovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Layout And Recovery
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#lane-aware-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Lane-Aware Storage
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#storage-backends" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5554,6 +5604,8 @@
       
         
       
+        
+      
     
     
     
@@ -5605,6 +5657,34 @@
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_data/replay_buffer/batched/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    batched
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -5830,6 +5910,8 @@
       
         
       
+        
+      
     
     
     
@@ -6009,6 +6091,34 @@
     
   
     image_storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/unienv_data/storages/mapped/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    mapped
   
 
     
@@ -6597,6 +6707,56 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#recording-vector-environments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recording Vector Environments
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Recording Vector Environments">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#collection-wrapper-migration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Collection Wrapper Migration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#layout-and-recovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Layout And Recovery
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#lane-aware-storage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Lane-Aware Storage
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#storage-backends" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6821,10 +6981,68 @@
 <li><code>get_episode_ids(idx)</code> maps steps to episode ids (<code>-1</code> for steps of an open segment whose record comes at its end); <code>get_episode_data(ids)</code> returns the records; <code>get_episode_segments()</code> lists <code>(start, end, episode_id)</code>. Ids increase in the order records are written and are never reused (not even after <code>clear()</code>).</li>
 <li>A record is available for as long as any step of its episode is in the buffer; with a fixed capacity, overwriting the last step of an episode makes its record unavailable. <code>episode_capacity</code> (default: the buffer's <code>capacity</code>, which always suffices) bounds the stored records.</li>
 <li>Reading the buffer itself is unchanged. <code>with_episode_data()</code> is a read-only view whose samples' metadata holds <code>episode_id</code> and <code>episode</code> (the record, converted to the buffer's backend and device); reading a step of an open segment without its record yet raises <code>ValueError</code>. Samplers and stacked batches built on the view carry episodes too.</li>
-<li><code>dumps()</code> / <code>load_from()</code> keep the records (under <code>episodes/</code>) and the step-to-episode mapping (<code>episode_ids.npy</code>); a reloaded writable buffer continues the ids. The records can use another storage, and another backend, than the steps (e.g. HDF5 records with text for a PyTorch buffer).</li>
-<li><code>ReplayBufferCollectionWrapper</code> writes the records itself: by default from the episode's context, return, length, <code>terminated</code> / <code>truncated</code>, <code>info["success"]</code> and env slot (the keys of a <code>DictSpace</code> episode space), or the context alone for any other space (<code>episode_space=env.context_space</code>); <code>episode_builder(summary)</code> builds custom ones from an <code>EpisodeSummary</code>. <code>episode_data_at="start"</code> writes each record with the episode's first step, so the wrapper holds no context while the episode runs (only <code>context</code> / <code>env_index</code> are known then); <code>"end"</code> writes it when the episode ends or is cut by a reset or a buffer swap (<code>truncated</code>); the default <code>"auto"</code> picks start whenever the default record needs nothing more. Resets in shared mode close the open segment.</li>
+<li><code>dumps()</code> / <code>load_from()</code> keep the records (under <code>episodes/</code>) and the step-to-episode mapping (<code>episode_ids-&lt;uuid&gt;.npy</code>, named in <code>metadata.json</code>); a reloaded writable buffer continues the ids. The records can use another storage, and another backend, than the steps (e.g. HDF5 records with text for a PyTorch buffer).</li>
+<li><code>ReplayBufferCollectionWrapper</code> writes the records itself: by default from the episode's context, return, length, <code>terminated</code> / <code>truncated</code>, <code>info["success"]</code> and env slot (the keys of a <code>DictSpace</code> episode space), or the context alone for any other space (<code>episode_space=env.context_space</code>); <code>episode_builder(summary)</code> builds custom ones from an <code>EpisodeSummary</code>. For plain buffers, <code>episode_data_at="start"</code> writes each record with the episode's first step, so the wrapper holds no context while the episode runs (only <code>context</code> / <code>env_index</code> are known then); <code>"end"</code> writes it when the episode ends or is cut by a reset or a buffer swap (<code>truncated</code>); the default <code>"auto"</code> picks start whenever the default record needs nothing more.</li>
 <li>Like other maintained segment metadata, episode records are not supported with <code>multiprocessing=True</code> on a writable buffer (read-only loads are fine).</li>
 </ul>
+<h2 id="recording-vector-environments">Recording Vector Environments<a class="headerlink" href="#recording-vector-environments" title="Permanent link">&para;</a></h2>
+<p>Use one <code>BatchedReplayBuffer</code> when a step produces rows for multiple environment slots. It is an append-only writer. <code>ReplayBuffer.load_from</code> opens its last dump as an ordinary read-only <code>ReplayBuffer</code>, with each ended episode contiguous. You don't have to split the batch into separate datasets or reorder it after recording.</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.replay_buffer</span><span class="w"> </span><span class="kn">import</span> <span class="n">BatchedReplayBuffer</span><span class="p">,</span> <span class="n">ReplayBuffer</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.storages.hdf5</span><span class="w"> </span><span class="kn">import</span> <span class="n">HDF5Storage</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_interface.backends.numpy</span><span class="w"> </span><span class="kn">import</span> <span class="n">NumpyComputeBackend</span> <span class="k">as</span> <span class="n">NP</span>
+<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_interface.space</span><span class="w"> </span><span class="kn">import</span> <span class="n">BoxSpace</span>
+<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>
+<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="n">step_space</span> <span class="o">=</span> <span class="n">BoxSpace</span><span class="p">(</span><span class="n">NP</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">100</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">,</span> <span class="n">shape</span><span class="o">=</span><span class="p">())</span>  <span class="c1"># one slot, not the batch</span>
+<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="n">writer</span> <span class="o">=</span> <span class="n">BatchedReplayBuffer</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
+<a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="n">HDF5Storage</span><span class="p">,</span> <span class="n">step_space</span><span class="p">,</span> <span class="n">lanes</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">cache_path</span><span class="o">=</span><span class="s2">"cache/vector"</span><span class="p">,</span>
+<a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>    <span class="n">episode_space</span><span class="o">=</span><span class="n">step_space</span><span class="p">,</span> <span class="n">episode_storage_cls</span><span class="o">=</span><span class="n">HDF5Storage</span><span class="p">,</span>
+<a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a><span class="p">)</span>
+<a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="n">writer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">10</span><span class="p">,</span> <span class="mi">20</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span>
+<a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="n">writer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">11</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">),</span> <span class="n">active</span><span class="o">=</span><span class="p">[</span><span class="kc">True</span><span class="p">,</span> <span class="kc">False</span><span class="p">])</span>
+<a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="k">assert</span> <span class="n">writer</span><span class="o">.</span><span class="n">end_episodes</span><span class="p">([</span><span class="mi">0</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">21</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span> <span class="o">==</span> <span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+<a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a><span class="n">writer</span><span class="o">.</span><span class="n">dumps</span><span class="p">()</span>  <span class="c1"># readers see only lane 0's episode; lane 1 stays open</span>
+<a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a><span class="n">writer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">12</span><span class="p">,</span> <span class="mi">22</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span>
+<a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a><span class="n">writer</span><span class="o">.</span><span class="n">end_episodes</span><span class="p">([</span><span class="mi">1</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mi">42</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span>
+<a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a><span class="n">writer</span><span class="o">.</span><span class="n">discard_episodes</span><span class="p">([</span><span class="mi">0</span><span class="p">])</span>  <span class="c1"># drop the unfinished episode containing 12</span>
+<a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a><span class="n">writer</span><span class="o">.</span><span class="n">dumps</span><span class="p">()</span>
+<a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a><span class="n">writer</span><span class="o">.</span><span class="n">close</span><span class="p">()</span>
+<a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a>
+<a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">load_from</span><span class="p">(</span><span class="s2">"cache/vector"</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="n">NP</span><span class="p">)</span>
+<a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a><span class="k">assert</span> <span class="n">rb</span><span class="p">[:]</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span> <span class="o">==</span> <span class="p">[</span><span class="mi">10</span><span class="p">,</span> <span class="mi">11</span><span class="p">,</span> <span class="mi">20</span><span class="p">,</span> <span class="mi">22</span><span class="p">]</span>
+<a id="__codelineno-4-25" name="__codelineno-4-25" href="#__codelineno-4-25"></a><span class="k">assert</span> <span class="n">rb</span><span class="o">.</span><span class="n">get_episode_segments</span><span class="p">()</span> <span class="o">==</span> <span class="p">[(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">1</span><span class="p">)]</span>
+<a id="__codelineno-4-26" name="__codelineno-4-26" href="#__codelineno-4-26"></a><span class="k">assert</span> <span class="nb">int</span><span class="p">(</span><span class="n">rb</span><span class="o">.</span><span class="n">get_episode_data</span><span class="p">(</span><span class="mi">1</span><span class="p">))</span> <span class="o">==</span> <span class="mi">42</span>
+<a id="__codelineno-4-27" name="__codelineno-4-27" href="#__codelineno-4-27"></a><span class="n">rb</span><span class="o">.</span><span class="n">close</span><span class="p">()</span>
+</code></pre></div>
+<ul>
+<li><code>append(rows, active=None)</code> writes one vector step. The leading dimension of each leaf is <code>lanes</code>; shapes and dtypes must match the step space. The optional boolean mask has shape <code>(lanes,)</code>. A lane opens on its first active step. Inactive steps leave zero-filled holes (empty strings for text) without ending that lane's episode.</li>
+<li><code>end_episodes(lanes, records)</code> takes distinct open lanes and one batch of records in the same order. The returned episode IDs follow that order, not start time. To record segments without episode data, omit both <code>episode_space</code> and <code>episode_storage_cls</code> and call <code>end_episodes(lanes)</code> without records. <code>discard_episodes(lanes)</code> drops unfinished episodes; it doesn't compact the stored rows.</li>
+<li>Call <code>dumps()</code> to publish at the writer's cache path. It never ends open episodes: they become visible only after <code>end_episodes</code> and another dump. Check <code>writer.open_lanes</code> and end or discard them before <code>close()</code>. Closing does <strong>not</strong> dump.</li>
+<li>A loaded batched dataset cannot be modified or dumped again. Copy the dataset directory, or call <code>writer.dumps(path)</code> on the writer to copy it when the storages support that. As with plain replay, <code>NPZStorage</code>, <code>ImageStorage</code> and <code>EpisodeStorageBase</code> (including <code>VideoStorage</code>) only support dumping to their own paths, including when used as children of <code>DictStorage</code>.</li>
+<li>Use an unbounded, single-writer storage. Fixed-capacity <code>PytorchTensorStorage</code> doesn't support the required <code>extend_length</code>. To collect PyTorch rows into a NumPy-backed storage, use <code>ToBackendOrDeviceStorage</code> around that storage.</li>
+</ul>
+<h3 id="collection-wrapper-migration">Collection Wrapper Migration<a class="headerlink" href="#collection-wrapper-migration" title="Permanent link">&para;</a></h3>
+<p>For <code>env.batch_size</code> of <code>None</code> or <code>1</code>, use <code>ReplayBufferCollectionWrapper(env, plain_buffer)</code>. The wrapper appends one unbatched step, and a reset closes its open segment. For <code>B = env.batch_size &gt;= 2</code>, pass <strong>one</strong> <code>BatchedReplayBuffer</code> with <code>lanes=B</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.replay_buffer</span><span class="w"> </span><span class="kn">import</span> <span class="n">BatchedReplayBuffer</span><span class="p">,</span> <span class="n">ReplayBufferCollectionWrapper</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.storages.hdf5</span><span class="w"> </span><span class="kn">import</span> <span class="n">HDF5Storage</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="c1"># transition_space describes one slot, e.g. a DictSpace with obs, action and reward.</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="n">writer</span> <span class="o">=</span> <span class="n">BatchedReplayBuffer</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    <span class="n">HDF5Storage</span><span class="p">,</span> <span class="n">transition_space</span><span class="p">,</span> <span class="n">lanes</span><span class="o">=</span><span class="n">env</span><span class="o">.</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">cache_path</span><span class="o">=</span><span class="s2">"cache/run"</span><span class="p">,</span>
+<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="p">)</span>
+<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="n">wrapped</span> <span class="o">=</span> <span class="n">ReplayBufferCollectionWrapper</span><span class="p">(</span>
+<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>    <span class="n">env</span><span class="p">,</span> <span class="n">writer</span><span class="p">,</span> <span class="n">dump_on_episode_end</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">dump_path</span><span class="o">=</span><span class="n">writer</span><span class="o">.</span><span class="n">cache_path</span><span class="p">,</span>
+<a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a><span class="p">)</span>
+</code></pre></div>
+<p>Remove <code>replay_mode</code> from the constructor and <code>set_replay_buffers</code>; replace <code>.shared()</code> and <code>.per_env()</code> with the constructor. Neither a flat interleaved plain buffer nor a list of buffers is supported for <code>B &gt;= 2</code>.</p>
+<p>The wrapper appends once per vector step. <code>env_index</code> is available as a batched field. Each done slot ends separately; if there's an episode space, <code>episode_builder</code> receives an <code>EpisodeSummary</code> for that slot with <code>env_index</code> set to its lane. <code>episode_data_at="auto"</code> means <code>"end"</code> for vector writers; <code>"start"</code> raises. Full or masked resets truncate only the open episodes being reset. <code>set_replay_buffers(new_writer, finalize_old_segments=True)</code> also truncates the old writer's open episodes; by default a vector swap discards them. With <code>dump_path</code> set, <code>dump_on_episode_end</code> dumps once for a step with any done slot and <code>dump_on_reset_boundary</code> once per reset boundary, not once per slot.</p>
+<h3 id="layout-and-recovery">Layout And Recovery<a class="headerlink" href="#layout-and-recovery" title="Permanent link">&para;</a></h3>
+<p>Physical step <code>t</code> occupies <code>lanes</code> consecutive rows starting at <code>t * lanes</code>. The parent <code>metadata.json</code> lists ended episodes in ID order under <code>episodes_index</code>, with a lane and <code>[first_step, length]</code> runs for each episode. A gap in activity starts another run. <code>MappedStorage</code> uses memory proportional to the number of runs and gathers physical rows in sorted order, restoring requested order and duplicates for the caller. Indexing, <code>get_column</code>, samplers and <code>get_segments()</code> use logical episode order. When episode records are enabled, the flat reader also builds a dense step-to-episode ID array (8 bytes per logical row).</p>
+<p>For both plain and batched replay, <code>dumps</code> writes storage and episode records before replacing the parent <code>metadata.json</code> atomically. The parent determines which records are published; a later, unpublished append-only tail is ignored. If a fixed-capacity ring's records have already been overwritten, an interrupted dump can leave inconsistent records and loading can fail. This is not a transaction over the data files: there is no <code>fsync</code>, and later writes can still damage earlier rows.</p>
+<h3 id="lane-aware-storage">Lane-Aware Storage<a class="headerlink" href="#lane-aware-storage" title="Permanent link">&para;</a></h3>
+<p>The <code>SpaceStorage</code> default <code>append_lanes(step, rows, active)</code> extends by <code>len(active)</code> and writes one slice. <code>end_lane_segments(lanes)</code> and <code>discard_lane_segments(lanes)</code> do nothing for ordinary row storage. <code>DictStorage</code>, <code>FlattenedStorage</code>, <code>TransformedStorage</code> and <code>ToBackendOrDeviceStorage</code> forward these operations, so a camera can use video alongside HDF5 numbers. A storage that depends on row order must set <code>row_order_sensitive = True</code>, accept <code>lanes</code> on create/load and implement all three operations; otherwise the batched writer rejects it.</p>
+<p><code>VideoStorage</code> encodes each active lane separately. A gap starts a new clip on the next active step. Ended clips use <code>{lane}_{first_step}_{last_step}.{ext}</code> names and an <code>episode_index.json</code> file; inactive rows have no video frame. Compressed output for unfinished episodes stays in memory. <code>max_open_bytes</code> (default 1 GiB across lanes) limits this output: when exceeded, the largest buffered clip spills to a temporary file. Encoders don't each hold a file descriptor open. Encoder CPU and working memory still scale with the number of active lanes and are <strong>not</strong> covered by <code>max_open_bytes</code>.</p>
 <h2 id="storage-backends">Storage Backends<a class="headerlink" href="#storage-backends" title="Permanent link">&para;</a></h2>
 <p>UniEnv includes multiple storage implementations, each useful for a different tradeoff.</p>
 <ul>
@@ -6838,52 +7056,52 @@
 <li><code>DictStorage</code>: structured composition over multiple sub-storages</li>
 </ul>
 <p>The storage layer is intentionally separate from the replay-buffer semantics, so you can swap persistence formats without changing higher-level code.</p>
-<p><code>VideoStorage</code> streams frames into a temporary file for the active segment and only registers the final file on <code>mark_segment_end()</code>. Do not read from the active segment before finalizing it.</p>
-<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.replay_buffer</span><span class="w"> </span><span class="kn">import</span> <span class="n">ReplayBuffer</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.storages.video_storage</span><span class="w"> </span><span class="kn">import</span> <span class="n">VideoStorage</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="n">VideoStorage</span><span class="p">,</span>
-<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>    <span class="n">space</span><span class="p">,</span>  <span class="c1"># e.g. BoxSpace(..., shape=(H, W, 3))</span>
-<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>    <span class="n">cache_path</span><span class="o">=</span><span class="s2">"cache/video"</span><span class="p">,</span>
-<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>    <span class="n">capacity</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>    <span class="n">codec</span><span class="o">=</span><span class="s2">"libx264rgb"</span><span class="p">,</span>          <span class="c1"># RGB video</span>
-<a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="n">file_pixel_format</span><span class="o">=</span><span class="s2">"rgb24"</span><span class="p">,</span>
-<a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>    <span class="n">buffer_pixel_format</span><span class="o">=</span><span class="s2">"rgb24"</span><span class="p">,</span>
-<a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>    <span class="n">file_ext</span><span class="o">=</span><span class="s2">"mkv"</span><span class="p">,</span>
-<a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="p">)</span>
-<a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>
-<a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="k">for</span> <span class="n">frame</span> <span class="ow">in</span> <span class="n">frames</span><span class="p">:</span>
-<a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a>    <span class="n">rb</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
-<a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a><span class="n">rb</span><span class="o">.</span><span class="n">mark_segment_end</span><span class="p">()</span>
-<a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>
-<a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a><span class="nb">print</span><span class="p">(</span><span class="n">rb</span><span class="o">.</span><span class="n">storage</span><span class="o">.</span><span class="n">get_segments</span><span class="p">())</span>  <span class="c1"># backend-specific physical file ranges</span>
-<a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a><span class="nb">print</span><span class="p">(</span><span class="n">rb</span><span class="o">.</span><span class="n">get_segments</span><span class="p">())</span>          <span class="c1"># logical half-open ranges, e.g. [(0, 3)]</span>
+<p>With a plain buffer, <code>VideoStorage</code> streams frames into a temporary file for the active segment and only registers the final file on <code>mark_segment_end()</code>. Do not read from the active segment before finalizing it.</p>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.replay_buffer</span><span class="w"> </span><span class="kn">import</span> <span class="n">ReplayBuffer</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.storages.video_storage</span><span class="w"> </span><span class="kn">import</span> <span class="n">VideoStorage</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
+<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="n">VideoStorage</span><span class="p">,</span>
+<a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>    <span class="n">space</span><span class="p">,</span>  <span class="c1"># e.g. BoxSpace(..., shape=(H, W, 3))</span>
+<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>    <span class="n">cache_path</span><span class="o">=</span><span class="s2">"cache/video"</span><span class="p">,</span>
+<a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>    <span class="n">capacity</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a>    <span class="n">codec</span><span class="o">=</span><span class="s2">"libx264rgb"</span><span class="p">,</span>          <span class="c1"># RGB video</span>
+<a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a>    <span class="n">file_pixel_format</span><span class="o">=</span><span class="s2">"rgb24"</span><span class="p">,</span>
+<a id="__codelineno-6-11" name="__codelineno-6-11" href="#__codelineno-6-11"></a>    <span class="n">buffer_pixel_format</span><span class="o">=</span><span class="s2">"rgb24"</span><span class="p">,</span>
+<a id="__codelineno-6-12" name="__codelineno-6-12" href="#__codelineno-6-12"></a>    <span class="n">file_ext</span><span class="o">=</span><span class="s2">"mkv"</span><span class="p">,</span>
+<a id="__codelineno-6-13" name="__codelineno-6-13" href="#__codelineno-6-13"></a><span class="p">)</span>
+<a id="__codelineno-6-14" name="__codelineno-6-14" href="#__codelineno-6-14"></a>
+<a id="__codelineno-6-15" name="__codelineno-6-15" href="#__codelineno-6-15"></a><span class="k">for</span> <span class="n">frame</span> <span class="ow">in</span> <span class="n">frames</span><span class="p">:</span>
+<a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a>    <span class="n">rb</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
+<a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a><span class="n">rb</span><span class="o">.</span><span class="n">mark_segment_end</span><span class="p">()</span>
+<a id="__codelineno-6-18" name="__codelineno-6-18" href="#__codelineno-6-18"></a>
+<a id="__codelineno-6-19" name="__codelineno-6-19" href="#__codelineno-6-19"></a><span class="nb">print</span><span class="p">(</span><span class="n">rb</span><span class="o">.</span><span class="n">storage</span><span class="o">.</span><span class="n">get_segments</span><span class="p">())</span>  <span class="c1"># backend-specific physical file ranges</span>
+<a id="__codelineno-6-20" name="__codelineno-6-20" href="#__codelineno-6-20"></a><span class="nb">print</span><span class="p">(</span><span class="n">rb</span><span class="o">.</span><span class="n">get_segments</span><span class="p">())</span>          <span class="c1"># logical half-open ranges, e.g. [(0, 3)]</span>
 </code></pre></div>
 <p>For depth or other single-channel videos, prefer <code>ffv1</code> with a 2D <code>(H, W)</code> space and a grayscale pixel format such as <code>gray16le</code>. For RGB video, use an RGB-capable codec such as <code>libx264rgb</code> (or <code>h264</code>/<code>libx264</code> with a matching YUV pixel format like <code>yuv420p</code>). Set pixel formats explicitly; there is no automatic RGB fallback.</p>
 <h3 id="routing-leaves-by-metadata">Routing Leaves By Metadata<a class="headerlink" href="#routing-leaves-by-metadata" title="Permanent link">&para;</a></h3>
 <p>When the observation space describes its leaves with <a href="../../concepts/spaces-and-backends/#space-metadata">space metadata</a>, <code>dict_storage_kwargs_from_space</code> builds the <code>DictStorage</code> layout for you: every <code>kind == "image"</code> <code>(H, W, 3)</code> uint8 leaf goes to an <code>ImageStorage</code> (JPEG files by default) and all other leaves to one <code>HDF5Storage</code>.</p>
-<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.storages</span><span class="w"> </span><span class="kn">import</span> <span class="n">DictStorage</span><span class="p">,</span> <span class="n">dict_storage_kwargs_from_space</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>    <span class="n">DictStorage</span><span class="p">,</span>
-<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>    <span class="n">obs_space</span><span class="p">,</span>
-<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    <span class="n">cache_path</span><span class="o">=</span><span class="s2">"cache/rb"</span><span class="p">,</span>
-<a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>    <span class="n">capacity</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>    <span class="o">**</span><span class="n">dict_storage_kwargs_from_space</span><span class="p">(</span>
-<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>        <span class="n">obs_space</span><span class="p">,</span>
-<a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>        <span class="n">kind_kwargs</span><span class="o">=</span><span class="p">{</span><span class="s2">"image"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"format"</span><span class="p">:</span> <span class="s2">"PNG"</span><span class="p">}},</span>     <span class="c1"># lossless image files</span>
-<a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>        <span class="n">key_storage_cls</span><span class="o">=</span><span class="p">{</span><span class="s2">"cameras/debug"</span><span class="p">:</span> <span class="kc">None</span><span class="p">},</span>      <span class="c1"># keep this camera in the default storage</span>
-<a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>    <span class="p">),</span>
-<a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unienv_data.storages</span><span class="w"> </span><span class="kn">import</span> <span class="n">DictStorage</span><span class="p">,</span> <span class="n">dict_storage_kwargs_from_space</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="n">DictStorage</span><span class="p">,</span>
+<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>    <span class="n">obs_space</span><span class="p">,</span>
+<a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">cache_path</span><span class="o">=</span><span class="s2">"cache/rb"</span><span class="p">,</span>
+<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>    <span class="n">capacity</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>    <span class="o">**</span><span class="n">dict_storage_kwargs_from_space</span><span class="p">(</span>
+<a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>        <span class="n">obs_space</span><span class="p">,</span>
+<a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a>        <span class="n">kind_kwargs</span><span class="o">=</span><span class="p">{</span><span class="s2">"image"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"format"</span><span class="p">:</span> <span class="s2">"PNG"</span><span class="p">}},</span>     <span class="c1"># lossless image files</span>
+<a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a>        <span class="n">key_storage_cls</span><span class="o">=</span><span class="p">{</span><span class="s2">"cameras/debug"</span><span class="p">:</span> <span class="kc">None</span><span class="p">},</span>      <span class="c1"># keep this camera in the default storage</span>
+<a id="__codelineno-7-12" name="__codelineno-7-12" href="#__codelineno-7-12"></a>    <span class="p">),</span>
+<a id="__codelineno-7-13" name="__codelineno-7-13" href="#__codelineno-7-13"></a><span class="p">)</span>
 </code></pre></div>
 <p>Storages per kind (<code>kind_storage_cls</code>, e.g. <code>{"image": VideoStorage}</code>, which then also receives the leaf's declared <code>fps</code>), per key (<code>key_storage_cls</code>) and the default storage (<code>default_storage_cls</code>) are all configurable, as are their keyword arguments. Channel-first or non-uint8 images stay in the default storage. <code>create_dict_storage_from_space</code> creates the <code>DictStorage</code> directly.</p>
 <p>Storages keep the metadata of the space they are given, and <code>ReplayBuffer.dumps</code> / <code>load_from</code> persist it with the rest of the space. When <code>HDF5Storage.create</code> writes a file, it also stores nonempty space metadata in the <code>unienv_space_metadata</code> attribute of the corresponding groups and datasets, encoded as JSON with key types preserved. The raw HDF5 loader restores these annotations when present and still reads older files without them.</p>
 <h2 id="publishing-already-written-storage">Publishing Already-Written Storage<a class="headerlink" href="#publishing-already-written-storage" title="Permanent link">&para;</a></h2>
 <p>If a recorder writes directly to a <code>SpaceStorage</code> in blocks, it can publish those rows without reading them back or appending them again:</p>
-<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># storage already contains count rows starting at index zero.</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">from_written_storage</span><span class="p">(</span><span class="n">storage</span><span class="p">,</span> <span class="n">count</span><span class="p">,</span> <span class="n">cache_path</span><span class="o">=</span><span class="n">staging_directory</span><span class="p">)</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="n">rb</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">staging_directory</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="c1"># storage already contains count rows starting at index zero.</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">rb</span> <span class="o">=</span> <span class="n">ReplayBuffer</span><span class="o">.</span><span class="n">from_written_storage</span><span class="p">(</span><span class="n">storage</span><span class="p">,</span> <span class="n">count</span><span class="p">,</span> <span class="n">cache_path</span><span class="o">=</span><span class="n">staging_directory</span><span class="p">)</span>
+<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="n">rb</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">staging_directory</span><span class="p">)</span>
 </code></pre></div>
 <p>If the storage tracks its own segments (for example, <code>VideoStorage</code>), they must cover exactly the adopted rows and are used by default. Otherwise, the default is one closed segment for all rows (none for an empty storage). To specify boundaries, pass <code>segment_lengths=[...]</code> in order; they must match the storage’s own segments, if present. Adopt each storage into only one buffer. To attach episode records, pass <code>episodes=records</code>, where <code>records</code> is a separate replay buffer with one row per segment in the same order. The step-to-episode IDs are assigned for you. <code>dumps()</code> uses the ordinary replay format; e.g. an HDF5 file already staged as <code>storage.hdf5</code> is flushed in place.</p>
 <h2 id="trajectories-and-samplers">Trajectories And Samplers<a class="headerlink" href="#trajectories-and-samplers" title="Permanent link">&para;</a></h2>
@@ -6905,7 +7123,9 @@
 </ul>
 <h3 id="hdf5-write-performance">HDF5 Write Performance<a class="headerlink" href="#hdf5-write-performance" title="Permanent link">&para;</a></h3>
 <ul>
-<li>Set <code>capacity</code> when you know the maximum number of rows: fixed-capacity storage avoids extending every dataset on every write. Unbounded datasets still grow to the exact logical length, with no reserved rows visible to other readers.</li>
+<li><code>HDF5Storage.create(..., text="vlen")</code> stores <code>TextSpace</code> leaves as variable-length UTF-8 instead of reserving four bytes per allowed character per row. Fixed width remains the default. You can pass <code>text="vlen"</code> through <code>BatchedReplayBuffer.create</code> for short strings with a large maximum length.</li>
+<li>With a batched writer, the default chunks span at least <code>lanes</code> rows to accommodate one whole vector step. If most reads are single episodes, try <code>chunks=1</code> to avoid decoding other lanes' rows. Expect more metadata, larger files and slower random sampling.</li>
+<li>With a plain buffer, set <code>capacity</code> when you know the maximum number of rows: fixed-capacity storage avoids extending every dataset on every write. Unbounded datasets still grow to the exact logical length, with no reserved rows visible to other readers.</li>
 <li>Use contiguous arrays and match the chunk’s row count to your usual <code>extend</code> batch (e.g. <code>chunks=(16,)</code> for 16 rows, or a per-leaf mapping). New compressed files target about 16 KiB per chunk per leaf, rounding down to a whole number of rows (at least one). This puts even mid-size rows over 8 KiB in their own chunks. Per-step recorders that flush after each step can explicitly use <code>chunks=(1,)</code> to avoid recompressing other rows. Smaller chunks reduce recompression on partial writes, but add metadata and can slow contiguous reads and <code>dumps()</code> to a new path. <code>chunks=True</code> retains the approximately 64 KiB whole-row layout. Existing files keep the chunks they were created with.</li>
 <li>Compression is a size/speed trade-off. On a synthetic row with two RGB cameras and float32 depth (about 3 MB total), LZF took about 31 ms per row versus a few ms uncompressed. The default compression selection is unchanged.</li>
 <li>For faster lossless image compression, install <code>unienv[hdf5-fast]</code> and pass <code>compression="blosc2-lz4"</code>. This uses Blosc2 with LZ4; <code>compression_level</code> selects a level from 0 to 9 (default 1), with bit shuffle on numeric leaves. Blosc2/LZ4 still uses more CPU than uncompressed storage. Prefer no compression or larger chunks for small vector leaves: filter overhead can make small-chunk reads and writes slower and files larger. More chunks also increase the work to copy a file in <code>dumps()</code>. The same setting can be applied to individual leaves, e.g. <code>compression={"camera": "blosc2-lz4"}</code>. Every reader of those files needs Blosc2 support. This UniEnv version loads the optional plugin automatically. With older UniEnv versions or raw h5py, install and <code>import hdf5plugin</code> before reading the data.</li>

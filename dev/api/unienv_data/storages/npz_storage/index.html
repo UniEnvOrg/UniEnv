@@ -5398,6 +5398,8 @@
       
         
       
+        
+      
     
     
     
@@ -5449,6 +5451,34 @@
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../replay_buffer/batched/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    batched
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -5676,6 +5706,8 @@
       
         
       
+        
+      
     
     
     
@@ -5855,6 +5887,34 @@
     
   
     image_storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mapped/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    mapped
   
 
     
@@ -6107,6 +6167,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.row_order_sensitive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;row_order_sensitive
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_data.storages.npz_storage.NPZStorage.file_ext" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6199,6 +6270,39 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;get_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.append_lanes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;append_lanes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.end_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;end_lane_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.discard_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;discard_lane_segments
       
     </span>
   </a>
@@ -6978,6 +7082,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.row_order_sensitive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;row_order_sensitive
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_data.storages.npz_storage.NPZStorage.file_ext" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7070,6 +7185,39 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;get_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.append_lanes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;append_lanes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.end_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;end_lane_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.npz_storage.NPZStorage.discard_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;discard_lane_segments
       
     </span>
   </a>
@@ -7400,6 +7548,30 @@
               </td>
             </tr>
             <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            append_lanes (unienv_data.storages.npz_storage.NPZStorage.append_lanes)" href="#unienv_data.storages.npz_storage.NPZStorage.append_lanes">append_lanes</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Append one time-major batch. The writer already zeroed inactive rows.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            end_lane_segments (unienv_data.storages.npz_storage.NPZStorage.end_lane_segments)" href="#unienv_data.storages.npz_storage.NPZStorage.end_lane_segments">end_lane_segments</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Finish the selected lanes' episodes (no-op for row storages).</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            discard_lane_segments (unienv_data.storages.npz_storage.NPZStorage.discard_lane_segments)" href="#unienv_data.storages.npz_storage.NPZStorage.discard_lane_segments">discard_lane_segments</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Discard open segments of the selected lanes (no-op for row storages).</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
               <td><code><a class="autorefs autorefs-internal" title="            mark_segment_start (unienv_data.storages.npz_storage.NPZStorage.mark_segment_start)" href="#unienv_data.storages.npz_storage.NPZStorage.mark_segment_start">mark_segment_start</a></code></td>
               <td>
                 <div class="doc-md-description">
@@ -7676,6 +7848,22 @@
    (unienv_data.storages.npz_storage.NPZStorage.pending_segment_length)" href="#unienv_data.storages.npz_storage.NPZStorage.pending_segment_length">pending_segment_length</a></code></td>
             <td>
                   <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            row_order_sensitive
+
+
+  
+      class-attribute
+      instance-attribute
+   (unienv_data.storages.npz_storage.NPZStorage.row_order_sensitive)" href="#unienv_data.storages.npz_storage.NPZStorage.row_order_sensitive">row_order_sensitive</a></code></td>
+            <td>
             </td>
             <td>
               <div class="doc-md-description">
@@ -7974,6 +8162,29 @@
 
 
 
+<h3 id="unienv_data.storages.npz_storage.NPZStorage.row_order_sensitive" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">row_order_sensitive</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+<a href="#unienv_data.storages.npz_storage.NPZStorage.row_order_sensitive" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">row_order_sensitive</span> <span class="o">=</span> <span class="kc">False</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
 <h3 id="unienv_data.storages.npz_storage.NPZStorage.file_ext" class="doc doc-heading">
 <code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">file_ext</span>
 
@@ -8161,6 +8372,66 @@
 </code></pre></div>
 
     <div class="doc doc-contents ">
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_data.storages.npz_storage.NPZStorage.append_lanes" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">append_lanes</span>
+
+
+<a href="#unienv_data.storages.npz_storage.NPZStorage.append_lanes" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">append_lanes</span><span class="p">(</span><span class="n">step</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">active</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Append one time-major batch. The writer already zeroed inactive rows.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_data.storages.npz_storage.NPZStorage.end_lane_segments" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">end_lane_segments</span>
+
+
+<a href="#unienv_data.storages.npz_storage.NPZStorage.end_lane_segments" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">end_lane_segments</span><span class="p">(</span><span class="n">lanes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Finish the selected lanes' episodes (no-op for row storages).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_data.storages.npz_storage.NPZStorage.discard_lane_segments" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">discard_lane_segments</span>
+
+
+<a href="#unienv_data.storages.npz_storage.NPZStorage.discard_lane_segments" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">discard_lane_segments</span><span class="p">(</span><span class="n">lanes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Discard open segments of the selected lanes (no-op for row storages).</p>
 
 
     </div>

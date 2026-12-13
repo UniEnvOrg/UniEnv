@@ -5398,6 +5398,8 @@
       
         
       
+        
+      
     
     
     
@@ -5449,6 +5451,34 @@
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../replay_buffer/batched/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    batched
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -5653,6 +5683,8 @@
   
     
     
+      
+        
       
         
       
@@ -6089,6 +6121,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.row_order_sensitive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;row_order_sensitive
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_data.storages.hdf5.HDF5Storage.build_space_from_hdf5_file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6276,6 +6319,39 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.append_lanes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;append_lanes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.end_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;end_lane_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.discard_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;discard_lane_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_data.storages.hdf5.HDF5Storage.mark_segment_start" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6436,6 +6512,34 @@
     
   
     image_storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mapped/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    mapped
   
 
     
@@ -7198,6 +7302,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.row_order_sensitive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;row_order_sensitive
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unienv_data.storages.hdf5.HDF5Storage.build_space_from_hdf5_file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7378,6 +7493,39 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;get_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.append_lanes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;append_lanes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.end_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;end_lane_segments
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unienv_data.storages.hdf5.HDF5Storage.discard_lane_segments" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;discard_lane_segments
       
     </span>
   </a>
@@ -7835,6 +7983,8 @@ the remaining keys):</p>
   (<code>CHUNK_TARGET_BYTES</code>). A tuple is padded with the row shape: <code>chunks=(16,)</code> groups 16 rows,
   for example. Existing files retain their layout when opened for reading or appending.</li>
 </ul>
+<p><code>text="vlen"</code> stores <code>TextSpace</code> leaves as variable-length UTF-8 instead of reserving
+four bytes per character per row (<code>text="fixed"</code>, the default).</p>
 <p>Compression (<code>"gzip"</code>, <code>"lzf"</code>) trades write and random-read speed for size. For camera images prefer
 <code>VideoStorage</code> (or <code>ImageStorage</code> with JPEG / PNG) over gzip-compressed HDF5; keep low-dim keys uncompressed.
 <code>compression="blosc2-lz4"</code> is an opt-in lossless alternative for high-throughput writes. It uses bit shuffle
@@ -8034,6 +8184,30 @@ reading this filter.</p>
               <td>
                 <div class="doc-md-description">
                   
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            append_lanes (unienv_data.storages.hdf5.HDF5Storage.append_lanes)" href="#unienv_data.storages.hdf5.HDF5Storage.append_lanes">append_lanes</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Append one time-major batch. The writer already zeroed inactive rows.</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            end_lane_segments (unienv_data.storages.hdf5.HDF5Storage.end_lane_segments)" href="#unienv_data.storages.hdf5.HDF5Storage.end_lane_segments">end_lane_segments</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Finish the selected lanes' episodes (no-op for row storages).</p>
+                </div>
+              </td>
+            </tr>
+            <tr class="doc-section-item">
+              <td><code><a class="autorefs autorefs-internal" title="            discard_lane_segments (unienv_data.storages.hdf5.HDF5Storage.discard_lane_segments)" href="#unienv_data.storages.hdf5.HDF5Storage.discard_lane_segments">discard_lane_segments</a></code></td>
+              <td>
+                <div class="doc-md-description">
+                  <p>Discard open segments of the selected lanes (no-op for row storages).</p>
                 </div>
               </td>
             </tr>
@@ -8326,6 +8500,22 @@ reading this filter.</p>
    (unienv_data.storages.hdf5.HDF5Storage.pending_segment_length)" href="#unienv_data.storages.hdf5.HDF5Storage.pending_segment_length">pending_segment_length</a></code></td>
             <td>
                   <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="            row_order_sensitive
+
+
+  
+      class-attribute
+      instance-attribute
+   (unienv_data.storages.hdf5.HDF5Storage.row_order_sensitive)" href="#unienv_data.storages.hdf5.HDF5Storage.row_order_sensitive">row_order_sensitive</a></code></td>
+            <td>
             </td>
             <td>
               <div class="doc-md-description">
@@ -8681,6 +8871,29 @@ reading this filter.</p>
 
 </div>
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unienv_data.storages.hdf5.HDF5Storage.row_order_sensitive" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">row_order_sensitive</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+<a href="#unienv_data.storages.hdf5.HDF5Storage.row_order_sensitive" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">row_order_sensitive</span> <span class="o">=</span> <span class="kc">False</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
 
 
 
@@ -8899,10 +9112,12 @@ reading this filter.</p>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">initial_capacity</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">compression</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">],</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">compression_level</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">],</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">chunks</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">],</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="bool">bool</span></span><span class="p">,</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">,</span> <span class="o">...</span><span class="p">]]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">chunks</span><span class="p">:</span> <span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="typing.Dict">Dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">],</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="typing.Union">Union</span></span><span class="p">[</span><span class="n"><span title="bool">bool</span></span><span class="p">,</span> <span class="n"><span title="int">int</span></span><span class="p">,</span> <span class="n"><span title="typing.Tuple">Tuple</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">,</span> <span class="o">...</span><span class="p">]]]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">reduce_io</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            HDF5Storage (unienv_data.storages.hdf5.HDF5Storage)" href="#unienv_data.storages.hdf5.HDF5Storage">HDF5Storage</a></span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"fixed"</span><span class="p">,</span> <span class="s2">"vlen"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"fixed"</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">lanes</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            HDF5Storage (unienv_data.storages.hdf5.HDF5Storage)" href="#unienv_data.storages.hdf5.HDF5Storage">HDF5Storage</a></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -8932,8 +9147,9 @@ reading this filter.</p>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">read_only</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">multiprocessing</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">reduce_io</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            HDF5Storage (unienv_data.storages.hdf5.HDF5Storage)" href="#unienv_data.storages.hdf5.HDF5Storage">HDF5Storage</a></span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">lanes</span><span class="p">:</span> <span class="n"><span title="typing.Optional">Optional</span></span><span class="p">[</span><span class="n"><span title="int">int</span></span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            HDF5Storage (unienv_data.storages.hdf5.HDF5Storage)" href="#unienv_data.storages.hdf5.HDF5Storage">HDF5Storage</a></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -9099,6 +9315,66 @@ reading this filter.</p>
 </code></pre></div>
 
     <div class="doc doc-contents ">
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_data.storages.hdf5.HDF5Storage.append_lanes" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">append_lanes</span>
+
+
+<a href="#unienv_data.storages.hdf5.HDF5Storage.append_lanes" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">append_lanes</span><span class="p">(</span><span class="n">step</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">active</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Append one time-major batch. The writer already zeroed inactive rows.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_data.storages.hdf5.HDF5Storage.end_lane_segments" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">end_lane_segments</span>
+
+
+<a href="#unienv_data.storages.hdf5.HDF5Storage.end_lane_segments" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">end_lane_segments</span><span class="p">(</span><span class="n">lanes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Finish the selected lanes' episodes (no-op for row storages).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="unienv_data.storages.hdf5.HDF5Storage.discard_lane_segments" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">discard_lane_segments</span>
+
+
+<a href="#unienv_data.storages.hdf5.HDF5Storage.discard_lane_segments" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">discard_lane_segments</span><span class="p">(</span><span class="n">lanes</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Discard open segments of the selected lanes (no-op for row storages).</p>
 
 
     </div>
