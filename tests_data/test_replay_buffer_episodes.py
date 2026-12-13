@@ -331,3 +331,50 @@ def test_view_requires_episode_space(tmp_path):
     rb = ReplayBuffer.create(HDF5Storage, STEP, cache_path=str(tmp_path / "rb"))
     with pytest.raises(RuntimeError, match="no episode_space"):
         rb.with_episode_data()
+
+
+@pytest.mark.parametrize("capacity", [None, 2])
+def test_interrupted_metadata_publish(tmp_path, monkeypatch, capacity):
+    import os
+    import json
+
+    path = tmp_path / "rb"
+    rb = _buffer(tmp_path, capacity)
+    for i in range(2):
+        rb.extend(_steps(1, i), episode_data=_episode(i))
+    rb.dumps(path)
+    meta = path / "metadata.json"
+    previous = meta.read_bytes()
+    ids = path / json.loads(previous)["episodes"]["step_episode_ids_file"]
+    rb.extend(_steps(20, 2), episode_data=_episode(2))
+    replace = os.replace
+    targets = []
+
+    def interrupt(src, dest):
+        assert src.parent == dest.parent and src.name.startswith(f".{dest.name}.")
+        assert src.suffix == ".tmp" and ids.exists()
+        targets.append(dest)
+        if dest == meta:
+            raise OSError("interrupted")
+        replace(src, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            rb.dumps(path)
+    assert targets[0] == path / "episodes" / "metadata.json"
+    assert targets[1].suffix == ".npy" and targets[1] != ids
+    assert targets[2] == meta and meta.read_bytes() == previous
+    assert not list(path.rglob("*.tmp"))
+    (path / ".metadata.json.orphan.tmp").write_text("bad")
+    if capacity is None:
+        old = ReplayBuffer.load_from(path, backend=NB)
+        assert len(old) == 2 and old.get_episode_data(0)["task"] == "task 0"
+        np.testing.assert_array_equal(old.get_episode_ids(slice(None)), [0, 1])
+        old.close()
+    else:
+        with pytest.raises(ValueError, match="interrupted mid-dumps"):
+            ReplayBuffer.load_from(path, backend=NB)
+    rb.dumps(path)
+    assert not ids.exists()
+    rb.close()

@@ -1,4 +1,7 @@
 import abc
+from pathlib import Path
+from uuid import uuid4
+from unienv_data._atomic import atomic_write
 import os
 import dataclasses
 import multiprocessing as mp
@@ -20,7 +23,29 @@ import numpy as np
 
 #: Directory (inside a saved buffer) holding the episode records, and the file mapping storage slots to episodes
 _EPISODES_DIR = "episodes"
-_STEP_EPISODE_IDS_FILE = "episode_ids.npy"
+
+
+def _load_episode_records(path, episodes, backend, device, read_only):
+    episode_backend = get_class_from_full_name(episodes["backend"])
+    return ReplayBuffer.load_from(
+        os.path.join(path, episodes["path_relative"]), backend=episode_backend,
+        device=device if episode_backend == backend else None, read_only=read_only,
+        _published_records=episodes,
+    )
+
+
+def _previous_ids_file(path):
+    try:
+        with (path / "metadata.json").open() as f:
+            name = json.load(f).get("episodes", {}).get("step_episode_ids_file")
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    # Only remove files of our own naming convention in this directory.
+    if (isinstance(name, str) and Path(name).name == name and name.endswith(".npy")
+            and (name == "episode_ids.npy" or name.startswith("episode_ids-"))):
+        return path / name
+    return None
+
 
 def _scalar_index_to_int(
     backend : ComputeBackend,
@@ -578,6 +603,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         read_only : bool = True,
         multiprocessing : bool = False,
         single_instance_space : Optional[Space[BatchT, BDeviceType, BDtypeType, BRNGType]] = None,
+        _published_records=None,
         **storage_kwargs
     ) -> "ReplayBuffer[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGType]":
         """Load a replay buffer plus its backing storage from disk.
@@ -598,6 +624,16 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         capacity = metadata.get("capacity", None)
         if capacity is not None:
             capacity = int(capacity)
+        if _published_records is not None:
+            # A newer nested dump can precede parent publication. Ignore an
+            # append-only tail, but reject overwritten records (even a whole
+            # revolution where the ring offset is unchanged).
+            published = _published_records.get("count", count)
+            end = metadata.get("record_end_id")
+            if (count < published or offset != _published_records.get("offset", offset)
+                    or (end is not None and end - count != _published_records["next_episode_id"] - published)):
+                raise ValueError("Replay buffer interrupted mid-dumps: inconsistent episode records")
+            count = published
         loaded_space = bsu.json_to_space(
             metadata["single_instance_space"], backend, device
         )
@@ -634,14 +670,12 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         next_episode_id = 0
         episodes = metadata.get("episodes")
         if episodes is not None:
-            episode_backend = get_class_from_full_name(episodes["backend"])
-            episode_buffer = ReplayBuffer.load_from(
-                os.path.join(path, episodes["path_relative"]),
-                backend=episode_backend,
-                device=device if episode_backend == backend else None,
-                read_only=read_only,
-            )
+            episode_buffer = _load_episode_records(path, episodes, backend, device, read_only)
             step_episode_ids = np.load(os.path.join(path, episodes["step_episode_ids_file"]))
+            size = count if capacity is None else capacity
+            if len(step_episode_ids) < size:
+                raise ValueError("Replay buffer interrupted mid-dumps: incomplete episode IDs")
+            step_episode_ids = step_episode_ids[:size]
             next_episode_id = int(episodes["next_episode_id"])
 
         return ReplayBuffer(
@@ -659,7 +693,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         )
 
     # =========== Instance Attributes and Methods ==========
-    def dumps(self, path : Union[str, os.PathLike]):
+    def dumps(self, path : Union[str, os.PathLike], *, _record_end_id=None):
         """Persist the replay buffer metadata and its backing storage."""
         with self._lock_scope():
             if self.storage.has_open_segment or (
@@ -683,17 +717,27 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
                 "single_instance_space": bsu.space_to_json(self.storage.single_instance_space),
                 "physical_segments": None if not self._maintain_segment_metadata else [list(segment) for segment in self._physical_segments],
             }
+            path = Path(path)
+            if _record_end_id is not None:
+                metadata["record_end_id"] = _record_end_id
+            previous = _previous_ids_file(path)
             if self._episode_buffer is not None:
-                self._episode_buffer.dumps(os.path.join(path, _EPISODES_DIR))
-                np.save(os.path.join(path, _STEP_EPISODE_IDS_FILE), self._step_episode_ids[:self._step_episode_id_length()])
+                self._episode_buffer.dumps(path / _EPISODES_DIR, _record_end_id=int(self._next_episode_id))
+                ids_file = f"episode_ids-{uuid4().hex}.npy"
+                with atomic_write(path / ids_file, "wb") as f:
+                    np.save(f, self._step_episode_ids[:self._step_episode_id_length()])
                 metadata["episodes"] = {
                     "path_relative": _EPISODES_DIR,
                     "backend": get_full_class_name(self._episode_buffer.backend),
-                    "step_episode_ids_file": _STEP_EPISODE_IDS_FILE,
+                    "count": len(self._episode_buffer),
+                    "offset": self._episode_buffer.offset,
+                    "step_episode_ids_file": ids_file,
                     "next_episode_id": int(self._next_episode_id),
                 }
-            with open(os.path.join(path, "metadata.json"), "w") as f:
+            with atomic_write(path / "metadata.json") as f:
                 json.dump(metadata, f)
+            if previous is not None:
+                previous.unlink(missing_ok=True)
 
     def __init__(
         self,

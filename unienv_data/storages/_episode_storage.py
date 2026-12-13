@@ -6,6 +6,7 @@ from unienv_interface.space.space_utils import batch_utils as sbu, flatten_utils
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.utils.symbol_util import *
 
+from unienv_data._atomic import atomic_write
 from unienv_data.base import SpaceStorage, BatchT, IndexableType
 from ._io_pool import map_io
 
@@ -101,13 +102,9 @@ class EpisodeStorageBase(SpaceStorage[
 
     def _save_file_range_cache(self):
         """Persist the current file range cache to metadata."""
-        metadata_path = self._index_metadata_path
-        try:
-            with open(metadata_path, "w") as f:
-                json.dump({"file_ranges": self._file_ranges}, f)
-        except Exception as e:
-            LOGGER.warning("Failed to save episode index metadata: %s", e)
-    
+        with atomic_write(self._index_metadata_path) as f:
+            json.dump({"file_ranges": self._file_ranges}, f)
+
     def get_start_end_filename_iter(self) -> Iterable[Tuple[int, int, str]]:
         """Iterate over (start_idx, end_idx, filename) tuples, constructing filenames on the fly."""
         for start_idx, end_idx in self._file_ranges:
