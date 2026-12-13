@@ -144,9 +144,82 @@ metadata["episode_id"], metadata["episode"]["instruction"], metadata["episode"][
 - `get_episode_ids(idx)` maps steps to episode ids (`-1` for steps of an open segment whose record comes at its end); `get_episode_data(ids)` returns the records; `get_episode_segments()` lists `(start, end, episode_id)`. Ids increase in the order records are written and are never reused (not even after `clear()`).
 - A record is available for as long as any step of its episode is in the buffer; with a fixed capacity, overwriting the last step of an episode makes its record unavailable. `episode_capacity` (default: the buffer's `capacity`, which always suffices) bounds the stored records.
 - Reading the buffer itself is unchanged. `with_episode_data()` is a read-only view whose samples' metadata holds `episode_id` and `episode` (the record, converted to the buffer's backend and device); reading a step of an open segment without its record yet raises `ValueError`. Samplers and stacked batches built on the view carry episodes too.
-- `dumps()` / `load_from()` keep the records (under `episodes/`) and the step-to-episode mapping (`episode_ids.npy`); a reloaded writable buffer continues the ids. The records can use another storage, and another backend, than the steps (e.g. HDF5 records with text for a PyTorch buffer).
-- `ReplayBufferCollectionWrapper` writes the records itself: by default from the episode's context, return, length, `terminated` / `truncated`, `info["success"]` and env slot (the keys of a `DictSpace` episode space), or the context alone for any other space (`episode_space=env.context_space`); `episode_builder(summary)` builds custom ones from an `EpisodeSummary`. `episode_data_at="start"` writes each record with the episode's first step, so the wrapper holds no context while the episode runs (only `context` / `env_index` are known then); `"end"` writes it when the episode ends or is cut by a reset or a buffer swap (`truncated`); the default `"auto"` picks start whenever the default record needs nothing more. Resets in shared mode close the open segment.
+- `dumps()` / `load_from()` keep the records (under `episodes/`) and the step-to-episode mapping (`episode_ids-<uuid>.npy`, named in `metadata.json`); a reloaded writable buffer continues the ids. The records can use another storage, and another backend, than the steps (e.g. HDF5 records with text for a PyTorch buffer).
+- `ReplayBufferCollectionWrapper` writes the records itself: by default from the episode's context, return, length, `terminated` / `truncated`, `info["success"]` and env slot (the keys of a `DictSpace` episode space), or the context alone for any other space (`episode_space=env.context_space`); `episode_builder(summary)` builds custom ones from an `EpisodeSummary`. For plain buffers, `episode_data_at="start"` writes each record with the episode's first step, so the wrapper holds no context while the episode runs (only `context` / `env_index` are known then); `"end"` writes it when the episode ends or is cut by a reset or a buffer swap (`truncated`); the default `"auto"` picks start whenever the default record needs nothing more.
 - Like other maintained segment metadata, episode records are not supported with `multiprocessing=True` on a writable buffer (read-only loads are fine).
+
+## Recording Vector Environments
+
+Use one `BatchedReplayBuffer` when a step produces rows for multiple environment slots. It is an append-only writer. `ReplayBuffer.load_from` opens its last dump as an ordinary read-only `ReplayBuffer`, with each ended episode contiguous. You don't have to split the batch into separate datasets or reorder it after recording.
+
+```python
+import numpy as np
+
+from unienv_data.replay_buffer import BatchedReplayBuffer, ReplayBuffer
+from unienv_data.storages.hdf5 import HDF5Storage
+from unienv_interface.backends.numpy import NumpyComputeBackend as NP
+from unienv_interface.space import BoxSpace
+
+step_space = BoxSpace(NP, 0, 100, np.int64, shape=())  # one slot, not the batch
+writer = BatchedReplayBuffer.create(
+    HDF5Storage, step_space, lanes=2, cache_path="cache/vector",
+    episode_space=step_space, episode_storage_cls=HDF5Storage,
+)
+writer.append(np.array([10, 20], np.int64))
+writer.append(np.array([11, 0], np.int64), active=[True, False])
+assert writer.end_episodes([0], np.array([21], np.int64)) == [0]
+writer.dumps()  # readers see only lane 0's episode; lane 1 stays open
+writer.append(np.array([12, 22], np.int64))
+writer.end_episodes([1], np.array([42], np.int64))
+writer.discard_episodes([0])  # drop the unfinished episode containing 12
+writer.dumps()
+writer.close()
+
+rb = ReplayBuffer.load_from("cache/vector", backend=NP)
+assert rb[:].tolist() == [10, 11, 20, 22]
+assert rb.get_episode_segments() == [(0, 2, 0), (2, 4, 1)]
+assert int(rb.get_episode_data(1)) == 42
+rb.close()
+```
+
+- `append(rows, active=None)` writes one vector step. The leading dimension of each leaf is `lanes`; shapes and dtypes must match the step space. The optional boolean mask has shape `(lanes,)`. A lane opens on its first active step. Inactive steps leave zero-filled holes (empty strings for text) without ending that lane's episode.
+- `end_episodes(lanes, records)` takes distinct open lanes and one batch of records in the same order. The returned episode IDs follow that order, not start time. To record segments without episode data, omit both `episode_space` and `episode_storage_cls` and call `end_episodes(lanes)` without records. `discard_episodes(lanes)` drops unfinished episodes; it doesn't compact the stored rows.
+- Call `dumps()` to publish at the writer's cache path. It never ends open episodes: they become visible only after `end_episodes` and another dump. Check `writer.open_lanes` and end or discard them before `close()`. Closing does **not** dump.
+- A loaded batched dataset cannot be modified or dumped again. Copy the dataset directory, or call `writer.dumps(path)` on the writer to copy it when the storages support that. As with plain replay, `NPZStorage`, `ImageStorage` and `EpisodeStorageBase` (including `VideoStorage`) only support dumping to their own paths, including when used as children of `DictStorage`.
+- Use an unbounded, single-writer storage. Fixed-capacity `PytorchTensorStorage` doesn't support the required `extend_length`. To collect PyTorch rows into a NumPy-backed storage, use `ToBackendOrDeviceStorage` around that storage.
+
+### Collection Wrapper Migration
+
+For `env.batch_size` of `None` or `1`, use `ReplayBufferCollectionWrapper(env, plain_buffer)`. The wrapper appends one unbatched step, and a reset closes its open segment. For `B = env.batch_size >= 2`, pass **one** `BatchedReplayBuffer` with `lanes=B`:
+
+```python
+from unienv_data.replay_buffer import BatchedReplayBuffer, ReplayBufferCollectionWrapper
+from unienv_data.storages.hdf5 import HDF5Storage
+
+# transition_space describes one slot, e.g. a DictSpace with obs, action and reward.
+writer = BatchedReplayBuffer.create(
+    HDF5Storage, transition_space, lanes=env.batch_size, cache_path="cache/run",
+)
+wrapped = ReplayBufferCollectionWrapper(
+    env, writer, dump_on_episode_end=True, dump_path=writer.cache_path,
+)
+```
+
+Remove `replay_mode` from the constructor and `set_replay_buffers`; replace `.shared()` and `.per_env()` with the constructor. Neither a flat interleaved plain buffer nor a list of buffers is supported for `B >= 2`.
+
+The wrapper appends once per vector step. `env_index` is available as a batched field. Each done slot ends separately; if there's an episode space, `episode_builder` receives an `EpisodeSummary` for that slot with `env_index` set to its lane. `episode_data_at="auto"` means `"end"` for vector writers; `"start"` raises. Full or masked resets truncate only the open episodes being reset. `set_replay_buffers(new_writer, finalize_old_segments=True)` also truncates the old writer's open episodes; by default a vector swap discards them. With `dump_path` set, `dump_on_episode_end` dumps once for a step with any done slot and `dump_on_reset_boundary` once per reset boundary, not once per slot.
+
+### Layout And Recovery
+
+Physical step `t` occupies `lanes` consecutive rows starting at `t * lanes`. The parent `metadata.json` lists ended episodes in ID order under `episodes_index`, with a lane and `[first_step, length]` runs for each episode. A gap in activity starts another run. `MappedStorage` uses memory proportional to the number of runs and gathers physical rows in sorted order, restoring requested order and duplicates for the caller. Indexing, `get_column`, samplers and `get_segments()` use logical episode order. When episode records are enabled, the flat reader also builds a dense step-to-episode ID array (8 bytes per logical row).
+
+For both plain and batched replay, `dumps` writes storage and episode records before replacing the parent `metadata.json` atomically. The parent determines which records are published; a later, unpublished append-only tail is ignored. If a fixed-capacity ring's records have already been overwritten, an interrupted dump can leave inconsistent records and loading can fail. This is not a transaction over the data files: there is no `fsync`, and later writes can still damage earlier rows.
+
+### Lane-Aware Storage
+
+The `SpaceStorage` default `append_lanes(step, rows, active)` extends by `len(active)` and writes one slice. `end_lane_segments(lanes)` and `discard_lane_segments(lanes)` do nothing for ordinary row storage. `DictStorage`, `FlattenedStorage`, `TransformedStorage` and `ToBackendOrDeviceStorage` forward these operations, so a camera can use video alongside HDF5 numbers. A storage that depends on row order must set `row_order_sensitive = True`, accept `lanes` on create/load and implement all three operations; otherwise the batched writer rejects it.
+
+`VideoStorage` encodes each active lane separately. A gap starts a new clip on the next active step. Ended clips use `{lane}_{first_step}_{last_step}.{ext}` names and an `episode_index.json` file; inactive rows have no video frame. Compressed output for unfinished episodes stays in memory. `max_open_bytes` (default 1 GiB across lanes) limits this output: when exceeded, the largest buffered clip spills to a temporary file. Encoders don't each hold a file descriptor open. Encoder CPU and working memory still scale with the number of active lanes and are **not** covered by `max_open_bytes`.
 
 ## Storage Backends
 
@@ -163,7 +236,7 @@ UniEnv includes multiple storage implementations, each useful for a different tr
 
 The storage layer is intentionally separate from the replay-buffer semantics, so you can swap persistence formats without changing higher-level code.
 
-`VideoStorage` streams frames into a temporary file for the active segment and only registers the final file on `mark_segment_end()`. Do not read from the active segment before finalizing it.
+With a plain buffer, `VideoStorage` streams frames into a temporary file for the active segment and only registers the final file on `mark_segment_end()`. Do not read from the active segment before finalizing it.
 
 ```python
 from unienv_data.replay_buffer import ReplayBuffer
@@ -250,7 +323,9 @@ Pick the storage backend based on the data you need to persist:
 
 ### HDF5 Write Performance
 
-- Set `capacity` when you know the maximum number of rows: fixed-capacity storage avoids extending every dataset on every write. Unbounded datasets still grow to the exact logical length, with no reserved rows visible to other readers.
+- `HDF5Storage.create(..., text="vlen")` stores `TextSpace` leaves as variable-length UTF-8 instead of reserving four bytes per allowed character per row. Fixed width remains the default. You can pass `text="vlen"` through `BatchedReplayBuffer.create` for short strings with a large maximum length.
+- With a batched writer, the default chunks span at least `lanes` rows to accommodate one whole vector step. If most reads are single episodes, try `chunks=1` to avoid decoding other lanes' rows. Expect more metadata, larger files and slower random sampling.
+- With a plain buffer, set `capacity` when you know the maximum number of rows: fixed-capacity storage avoids extending every dataset on every write. Unbounded datasets still grow to the exact logical length, with no reserved rows visible to other readers.
 - Use contiguous arrays and match the chunk’s row count to your usual `extend` batch (e.g. `chunks=(16,)` for 16 rows, or a per-leaf mapping). New compressed files target about 16 KiB per chunk per leaf, rounding down to a whole number of rows (at least one). This puts even mid-size rows over 8 KiB in their own chunks. Per-step recorders that flush after each step can explicitly use `chunks=(1,)` to avoid recompressing other rows. Smaller chunks reduce recompression on partial writes, but add metadata and can slow contiguous reads and `dumps()` to a new path. `chunks=True` retains the approximately 64 KiB whole-row layout. Existing files keep the chunks they were created with.
 - Compression is a size/speed trade-off. On a synthetic row with two RGB cameras and float32 depth (about 3 MB total), LZF took about 31 ms per row versus a few ms uncompressed. The default compression selection is unchanged.
 - For faster lossless image compression, install `unienv[hdf5-fast]` and pass `compression="blosc2-lz4"`. This uses Blosc2 with LZ4; `compression_level` selects a level from 0 to 9 (default 1), with bit shuffle on numeric leaves. Blosc2/LZ4 still uses more CPU than uncompressed storage. Prefer no compression or larger chunks for small vector leaves: filter overhead can make small-chunk reads and writes slower and files larger. More chunks also increase the work to copy a file in `dumps()`. The same setting can be applied to individual leaves, e.g. `compression={"camera": "blosc2-lz4"}`. Every reader of those files needs Blosc2 support. This UniEnv version loads the optional plugin automatically. With older UniEnv versions or raw h5py, install and `import hdf5plugin` before reading the data.

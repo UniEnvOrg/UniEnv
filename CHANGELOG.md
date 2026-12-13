@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking
+
+- `ReplayBufferCollectionWrapper` now requires one `BatchedReplayBuffer` with `lanes=env.batch_size` for batches of two or more. Replace both a shared plain buffer and lists of per-slot buffers with `BatchedReplayBuffer.create(storage_cls, step_space, lanes=env.batch_size, cache_path=path)`. Use `ReplayBufferCollectionWrapper(env, writer)` instead of `.shared()` or `.per_env()`, remove `replay_mode` from construction and swaps, and use `episode_data_at="end"` (or `"auto"`) instead of `"start"` for batched writers. Unbatched environments and batches of one still take a plain `ReplayBuffer`.
+
+### Added
+
+- `BatchedReplayBuffer` writes one vector step per append, supports masked lanes, and publishes ended episodes even while others are open. `ReplayBuffer.load_from` reads them as contiguous episodes through a read-only `MappedStorage`. Video lanes encode independently with bounded in-memory compressed output. See the [replay buffer guide](docs/guides/replay-buffers-and-storage.md#recording-vector-environments).
+- `HDF5Storage.create(..., text="vlen")` stores variable-length UTF-8 text. Fixed width remains the default.
+
+### Fixed
+
+- Replay dumps now replace metadata and episode indexes atomically, publishing the parent last. Plain episode ID files are versioned so an interrupted publication doesn't replace the previous dump's mapping.
+
 ## 1.1.0 (2026-12-08)
 
 - Requires `xbarray>=1.1.0` for lazy backend loading. The NumPy path no longer imports PyTorch or JAX.
