@@ -105,7 +105,11 @@ class MappedStorage(SpaceStorage):
     def _read_only(self, *args, **kwargs):
         raise RuntimeError("Batched replay datasets are read-only")
 
-    set = extend_length = shrink_length = clear = dumps = mark_segment_start = _read_only
+    set = extend_length = shrink_length = clear = mark_segment_start = _read_only
+
+    def dumps(self, path):
+        raise RuntimeError("batched datasets are read-only; copy the dataset directory, "
+                           "or call BatchedReplayBuffer.dumps(path) on the writer")
 
     def close(self):
         # Other columns can still own the same storage.

@@ -75,9 +75,13 @@ def test_equivalent_to_plain(tmp_path):
         assert_tree_equal(column[idx], plain[idx]["x"])
     assert_tree_equal(StepSampler(rb, 32, seed=42).sample(), StepSampler(plain, 32, seed=42).sample())
     rb.storage.storage.get = Mock(wraps=rb.storage.storage.get)
-    rb[np.array([0, 1, 0, 3, 1])]
+    assert_tree_equal(rb[np.array([0, 1, 0, 3, 1])], _rows([3, 2, 3, 1, 2]))
     assert rb.storage.storage.get.call_count == 1
     np.testing.assert_array_equal(rb.storage.storage.get.call_args.args[0], [0, 1, 2])
+    sample = np.random.default_rng(42).integers(0, len(rb), size=100)
+    assert_tree_equal(rb[sample], plain[sample])
+    with pytest.raises(RuntimeError, match="copy the dataset directory"):
+        rb.dumps(tmp_path / "reader-copy")
     copy = ReplayBuffer.load_from(tmp_path / "copy", backend=NP)
     assert_tree_equal(copy[:], _rows([3, 2, 8, 1, 4, 7, 6, 9]))
     copy.close()
