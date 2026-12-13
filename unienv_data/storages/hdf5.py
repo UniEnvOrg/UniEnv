@@ -518,9 +518,10 @@ class HDF5Storage(SpaceStorage[
             Dict[str, Any],
             Optional[int]
         ] = None, # 0-9 for gzip and Blosc2/LZ4
+        lanes : Optional[int] = None,
         chunks : Union[
             Dict[str, Any],
-            Optional[Union[bool, Tuple[int, ...]]]
+            Optional[Union[bool, int, Tuple[int, ...]]]
         ] = None,
     ) -> None:
         assert not (initial_capacity is None and capacity is None), \
@@ -542,7 +543,7 @@ class HDF5Storage(SpaceStorage[
                 initial_capacity=initial_capacity,
                 compression=compression,
                 compression_level=compression_level,
-                chunks=chunks,
+                chunks=chunks, lanes=lanes,
             )
 
         # `initial_capacity=0` is valid (an empty, growable dataset), so only fall back when it is None.
@@ -566,6 +567,8 @@ class HDF5Storage(SpaceStorage[
                     raise ValueError(f"Unsupported space type: {type(space)}")
 
                 current_chunks = chunks if not isinstance(chunks, Mapping) else chunks.get(key, chunks.get("*", None))
+                if type(current_chunks) is int:
+                    current_chunks = (current_chunks,)
                 if current_chunks is not None and isinstance(current_chunks, Sequence) and len(current_chunks) < len(shape):
                     next_chunks = list(shape).copy()
                     for i, c_size in enumerate(current_chunks):
@@ -588,6 +591,8 @@ class HDF5Storage(SpaceStorage[
                               if current_chunks is None and current_compression is not None
                               else __class__.CHUNK_TARGET_BYTES)
                     current_chunks = __class__._row_aligned_chunks(shape, dtype, capacity, target)
+                    if lanes is not None and current_chunks is not True:
+                        current_chunks = (max(lanes, current_chunks[0]), *current_chunks[1:])
 
                 if isinstance(current_compression, str) and current_compression == "blosc2-lz4":
                     level = 1 if current_compression_level is None else current_compression_level
@@ -624,6 +629,7 @@ class HDF5Storage(SpaceStorage[
                     compression_level=compression_level if not isinstance(compression_level, Mapping) else compression_level.get(
                         key, compression_level.get("*", None)
                     ),
+                    lanes=lanes,
                     chunks=chunks if not isinstance(chunks, Mapping) else chunks.get(key, chunks.get("*", None)),
                 )
 
@@ -748,6 +754,8 @@ class HDF5Storage(SpaceStorage[
         else:
             root[index] = value
 
+    _accepts_lanes = True
+
     @classmethod
     def create(
         cls, 
@@ -766,9 +774,10 @@ class HDF5Storage(SpaceStorage[
         ] = None, # 0-9 for gzip and Blosc2/LZ4
         chunks : Union[
             Dict[str, Any],
-            Optional[Union[bool, Tuple[int, ...]]]
+            Optional[Union[bool, int, Tuple[int, ...]]]
         ] = None,
         reduce_io : bool = True,
+        lanes : Optional[int] = None,
         **kwargs
     ) -> "HDF5Storage":
         assert cache_path is not None, \
@@ -791,7 +800,7 @@ class HDF5Storage(SpaceStorage[
                 initial_capacity=initial_capacity,
                 compression=compression,
                 compression_level=compression_level,
-                chunks=chunks,
+                chunks=chunks, lanes=lanes,
             )
             return cls(single_instance_space, root, capacity=capacity, reduce_io=reduce_io, is_mutable=True)
         except Exception:
@@ -808,6 +817,7 @@ class HDF5Storage(SpaceStorage[
         read_only = True,
         multiprocessing : bool = False,
         reduce_io : bool = True,
+        lanes : Optional[int] = None,
         **kwargs
     ) -> "HDF5Storage":
         assert read_only or not multiprocessing, \

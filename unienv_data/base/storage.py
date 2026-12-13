@@ -221,6 +221,8 @@ class SpaceStorage(abc.ABC, Generic[BatchT, BArrayType, BDeviceType, BDtypeType,
             for method in ("append_lanes", "end_lane_segments", "discard_lane_segments"):
                 if getattr(cls, method) is getattr(SpaceStorage, method):
                     raise TypeError(f"{cls.__name__} is row_order_sensitive but lacks lane support ({method})")
+        if cls.extend_length is SpaceStorage.extend_length and cls.append_lanes is SpaceStorage.append_lanes:
+            raise TypeError(f"{cls.__name__} needs unbounded storage with extend_length for batched replay")
         if cls.row_order_sensitive or cls._accepts_lanes:
             return kwargs
         return {key: value for key, value in kwargs.items() if key != "lanes"}

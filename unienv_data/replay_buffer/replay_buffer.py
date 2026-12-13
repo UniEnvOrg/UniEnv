@@ -1,7 +1,6 @@
 import abc
 from pathlib import Path
 from uuid import uuid4
-from unienv_data._atomic import atomic_write
 import os
 import dataclasses
 import multiprocessing as mp
@@ -16,12 +15,13 @@ from unienv_interface.space.space_utils import batch_utils as sbu, flatten_utils
 from unienv_interface.space.space_utils import serialization_utils as bsu
 from unienv_interface.utils.symbol_util import get_class_from_full_name, get_full_class_name
 
+from unienv_data._atomic import atomic_write
 from unienv_data.base import BatchBase, BatchT, IndexableType, SpaceStorage, SegmentWriter
 import json
 import operator
 import numpy as np
 
-#: Directory (inside a saved buffer) holding the episode records, and the file mapping storage slots to episodes
+#: Directory (inside a saved buffer) holding the episode records
 _EPISODES_DIR = "episodes"
 
 
@@ -453,6 +453,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         *,
         segment_lengths : Optional[Sequence[int]] = None,
         episodes : Optional["ReplayBuffer"] = None,
+        multiprocessing : bool = False,
         cache_path : Optional[Union[str, os.PathLike]] = None,
     ) -> "ReplayBuffer[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGType]":
         """Wrap rows already written to ``storage`` without reading or rewriting them.
@@ -537,7 +538,8 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
 
         return cls(
             storage, "storage" + (storage.single_file_ext or ""), count=count, cache_path=cache_path,
-            physical_segments=segments, episode_buffer=episodes, step_episode_ids=step_episode_ids,
+            multiprocessing=multiprocessing, physical_segments=segments,
+            episode_buffer=episodes, step_episode_ids=step_episode_ids,
             next_episode_id=len(segments) if episodes is not None else 0,
         )
 
@@ -548,7 +550,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         if os.path.exists(os.path.join(path, "metadata.json")):
             with open(os.path.join(path, "metadata.json"), "r") as f:
                 metadata = json.load(f)
-            return metadata.get('type', None) == __class__.__name__
+            return metadata.get('type') in (__class__.__name__, 'BatchedReplayBuffer')
         return False
     
     @staticmethod
@@ -558,7 +560,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         if os.path.exists(os.path.join(path, "metadata.json")):
             with open(os.path.join(path, "metadata.json"), "r") as f:
                 metadata = json.load(f)
-            if metadata.get('type', None) != __class__.__name__:
+            if metadata.get('type') not in (__class__.__name__, 'BatchedReplayBuffer'):
                 return None
             return int(metadata["count"])
         return None
@@ -570,7 +572,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         if os.path.exists(os.path.join(path, "metadata.json")):
             with open(os.path.join(path, "metadata.json"), "r") as f:
                 metadata = json.load(f)
-            if metadata.get('type', None) != __class__.__name__:
+            if metadata.get('type') not in (__class__.__name__, 'BatchedReplayBuffer'):
                 return None
             capacity = metadata.get("capacity", None)
             return None if capacity is None else int(capacity)
@@ -586,7 +588,7 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         if os.path.exists(os.path.join(path, "metadata.json")):
             with open(os.path.join(path, "metadata.json"), "r") as f:
                 metadata = json.load(f)
-            if metadata.get('type', None) != __class__.__name__:
+            if metadata.get('type') not in (__class__.__name__, 'BatchedReplayBuffer'):
                 return None
             single_instance_space = bsu.json_to_space(
                 metadata["single_instance_space"], backend, device
@@ -618,7 +620,28 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
         with open(os.path.join(path, "metadata.json"), "r") as f:
             metadata = json.load(f)
         
-        assert metadata['type'] == __class__.__name__, f"Metadata type {metadata['type']} does not match expected type {__class__.__name__}"
+        assert metadata['type'] in (__class__.__name__, 'BatchedReplayBuffer'), \
+            f"Metadata type {metadata['type']} does not match expected type {__class__.__name__}"
+        loaded_space = bsu.json_to_space(
+            metadata["single_instance_space"], backend, device
+        )
+
+        if single_instance_space is not None:
+            assert single_instance_space == loaded_space, \
+                f"Provided single_instance_space does not match the space loaded from metadata. " \
+                f"Provided: {single_instance_space}, Loaded: {loaded_space}"
+            del loaded_space
+            use_space = single_instance_space
+        else:
+            use_space = loaded_space
+
+        if metadata["type"] == "BatchedReplayBuffer":
+            if not read_only:
+                raise ValueError("Batched replay datasets can only be loaded read-only")
+            from .batched import load_batched
+            return load_batched(path, metadata, use_space, backend=backend, device=device,
+                                multiprocessing=multiprocessing, storage_kwargs=storage_kwargs)
+
         offset = int(metadata["offset"])
         count = int(metadata["count"])
         capacity = metadata.get("capacity", None)
@@ -634,19 +657,6 @@ class ReplayBuffer(BatchBase[BatchT, BArrayType, BDeviceType, BDtypeType, BRNGTy
                     or (end is not None and end - count != _published_records["next_episode_id"] - published)):
                 raise ValueError("Replay buffer interrupted mid-dumps: inconsistent episode records")
             count = published
-        loaded_space = bsu.json_to_space(
-            metadata["single_instance_space"], backend, device
-        )
-
-        if single_instance_space is not None:
-            assert single_instance_space == loaded_space, \
-                f"Provided single_instance_space does not match the space loaded from metadata. " \
-                f"Provided: {single_instance_space}, Loaded: {loaded_space}"
-            del loaded_space
-            use_space = single_instance_space
-        else:
-            use_space = loaded_space
-
         physical_segments = _load_segment_metadata(metadata, capacity=capacity)
         if multiprocessing and not read_only and physical_segments is not None:
             raise RuntimeError(
