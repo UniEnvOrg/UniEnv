@@ -192,7 +192,7 @@ class DictStorage(SpaceStorage[
                 cache_path=None if cache_path is None else os.path.join(cache_path, sub_storage_path),
                 capacity=capacity,
                 multiprocessing=multiprocessing,
-                **sub_kwargs
+                **sub_storage_cls._lane_kwargs(sub_kwargs)
             )
 
         return cls(
@@ -246,7 +246,7 @@ class DictStorage(SpaceStorage[
                 capacity=capacity,
                 read_only=read_only,
                 multiprocessing=multiprocessing,
-                **sub_kwargs
+                **storage_cls._lane_kwargs(sub_kwargs)
             )
 
         return cls(
@@ -330,6 +330,24 @@ class DictStorage(SpaceStorage[
         # what callers need: it is the number of appended samples not yet committed by every child (the
         # ReplayBuffer compares it with the capacity to decide when an over-long segment must be closed).
         return max((storage.pending_segment_length for storage in self.storage_map.values()), default=0)
+
+    _accepts_lanes = True
+
+    def append_lanes(self, step, rows, active):
+        _, residual = map_transform(
+            rows, self.storage_map,
+            lambda key, data, storage: storage.append_lanes(step, data, active),
+            nested_separator=self.nested_separator,
+        )
+        assert not residual, f"Some spaces do not have corresponding storage: {residual}"
+
+    def end_lane_segments(self, lanes):
+        for storage in self.storage_map.values():
+            storage.end_lane_segments(lanes)
+
+    def discard_lane_segments(self, lanes):
+        for storage in self.storage_map.values():
+            storage.discard_lane_segments(lanes)
 
     def mark_segment_start(self, start_index: int) -> None:
         for storage in self.storage_map.values():

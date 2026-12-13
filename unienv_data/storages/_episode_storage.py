@@ -37,6 +37,7 @@ class EpisodeStorageBase(SpaceStorage[
 
     # ========== Instance Implementations ==========
     single_file_ext = None
+    row_order_sensitive = True
 
     def __init__(
         self,

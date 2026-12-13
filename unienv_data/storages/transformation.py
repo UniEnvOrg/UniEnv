@@ -50,7 +50,7 @@ class TransformedStorage(SpaceStorage[
             cache_path=None if cache_path is None else os.path.join(cache_path, inner_storage_path),
             capacity=capacity,
             multiprocessing=multiprocessing,
-            **_inner_storage_kwargs
+            **inner_storage_cls._lane_kwargs(_inner_storage_kwargs)
         )
         return cls(
             single_instance_space,
@@ -104,7 +104,7 @@ class TransformedStorage(SpaceStorage[
             capacity=capacity,
             read_only=read_only,
             multiprocessing=multiprocessing,
-            **kwargs
+            **inner_storage_cls._lane_kwargs(kwargs)
         )
         return cls(
             single_instance_space,
@@ -170,6 +170,18 @@ class TransformedStorage(SpaceStorage[
     @property
     def pending_segment_length(self) -> int:
         return self.inner_storage.pending_segment_length
+
+    _accepts_lanes = True
+
+    def append_lanes(self, step, rows, active):
+        converted = self.data_transformation.transform(self._batched_instance_space, rows)
+        self.inner_storage.append_lanes(step, converted, active)
+
+    def end_lane_segments(self, lanes):
+        self.inner_storage.end_lane_segments(lanes)
+
+    def discard_lane_segments(self, lanes):
+        self.inner_storage.discard_lane_segments(lanes)
 
     def mark_segment_start(self, start_index: int) -> None:
         self.inner_storage.mark_segment_start(start_index)

@@ -92,7 +92,7 @@ class ToBackendOrDeviceStorage(
             cache_path=None if cache_path is None else os.path.join(cache_path, inner_storage_path),
             capacity=capacity,
             multiprocessing=multiprocessing,
-            **_inner_storage_kwargs
+            **inner_storage_cls._lane_kwargs(_inner_storage_kwargs)
         )
         if (backend is None or backend == single_instance_space.backend) and (device is None or device == single_instance_space.device):
             return inner_storage
@@ -143,7 +143,7 @@ class ToBackendOrDeviceStorage(
             capacity=capacity,
             read_only=read_only,
             multiprocessing=multiprocessing,
-            **kwargs
+            **inner_storage_cls._lane_kwargs(kwargs)
         )
 
         if inner_backend == single_instance_space.backend and inner_device == single_instance_space.device:
@@ -221,6 +221,19 @@ class ToBackendOrDeviceStorage(
     @property
     def pending_segment_length(self) -> int:
         return self.inner_storage.pending_segment_length
+
+    _accepts_lanes = True
+
+    def append_lanes(self, step, rows, active):
+        converted = data_to(rows, source_backend=self.backend, target_backend=self.inner_backend,
+                            target_device=self.inner_device)
+        self.inner_storage.append_lanes(step, converted, active)
+
+    def end_lane_segments(self, lanes):
+        self.inner_storage.end_lane_segments(lanes)
+
+    def discard_lane_segments(self, lanes):
+        self.inner_storage.discard_lane_segments(lanes)
 
     def mark_segment_start(self, start_index: int) -> None:
         self.inner_storage.mark_segment_start(start_index)
