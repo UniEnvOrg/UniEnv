@@ -171,7 +171,7 @@ class TransformedStorage(SpaceStorage[
     def pending_segment_length(self) -> int:
         return self.inner_storage.pending_segment_length
 
-    _accepts_lanes = True
+    _forwards_lanes = True
 
     def append_lanes(self, step, rows, active):
         converted = self.data_transformation.transform(self._batched_instance_space, rows)

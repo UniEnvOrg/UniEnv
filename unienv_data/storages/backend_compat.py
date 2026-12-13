@@ -222,7 +222,7 @@ class ToBackendOrDeviceStorage(
     def pending_segment_length(self) -> int:
         return self.inner_storage.pending_segment_length
 
-    _accepts_lanes = True
+    _forwards_lanes = True
 
     def append_lanes(self, step, rows, active):
         converted = data_to(rows, source_backend=self.backend, target_backend=self.inner_backend,

@@ -159,7 +159,7 @@ class FlattenedStorage(SpaceStorage[
     def pending_segment_length(self) -> int:
         return self.inner_storage.pending_segment_length
 
-    _accepts_lanes = True
+    _forwards_lanes = True
 
     def append_lanes(self, step, rows, active):
         converted = sfu.flatten_data(self._batched_instance_space, rows, start_dim=1)

@@ -211,7 +211,7 @@ def load_batched(path, metadata, space, *, backend, device, multiprocessing, sto
     lanes = metadata["lanes"]
     index = metadata["episodes_index"]
     storage_cls = get_class_from_full_name(metadata["storage_cls"])
-    kwargs = storage_cls._lane_kwargs(dict(storage_kwargs, lanes=lanes))
+    kwargs = storage_cls._lane_kwargs(dict(storage_kwargs, lanes=lanes, _published_rows=metadata["steps"] * lanes))
     storage = storage_cls.load_from(Path(path) / metadata["storage_path_relative"], space,
                                     capacity=None, read_only=True, multiprocessing=multiprocessing, **kwargs)
     mapped = MappedStorage(storage, lanes, index, steps=metadata["steps"])

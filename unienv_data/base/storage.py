@@ -211,6 +211,7 @@ class SpaceStorage(abc.ABC, Generic[BatchT, BArrayType, BDeviceType, BDtypeType,
     # Sequence-based layouts must opt in and implement the entire lane protocol.
     row_order_sensitive = False
     _accepts_lanes = False
+    _forwards_lanes = False
 
     @classmethod
     def _lane_kwargs(cls, kwargs):
@@ -223,9 +224,13 @@ class SpaceStorage(abc.ABC, Generic[BatchT, BArrayType, BDeviceType, BDtypeType,
                     raise TypeError(f"{cls.__name__} is row_order_sensitive but lacks lane support ({method})")
         if cls.extend_length is SpaceStorage.extend_length and cls.append_lanes is SpaceStorage.append_lanes:
             raise TypeError(f"{cls.__name__} needs unbounded storage with extend_length for batched replay")
-        if cls.row_order_sensitive or cls._accepts_lanes:
+        if cls._forwards_lanes:
             return kwargs
-        return {key: value for key, value in kwargs.items() if key != "lanes"}
+        options = kwargs.copy()
+        options.pop("_published_rows", None)
+        if not (cls.row_order_sensitive or cls._accepts_lanes):
+            options.pop("lanes")
+        return options
 
     def append_lanes(self, step: int, rows, active) -> None:
         """Append one time-major batch. The writer already zeroed inactive rows."""

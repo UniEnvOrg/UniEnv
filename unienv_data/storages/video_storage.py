@@ -2,6 +2,8 @@ from typing import Generic, TypeVar, Generic, Optional, Any, Dict, Tuple, Sequen
 from fractions import Fraction
 from collections import deque
 import uuid
+from io import BytesIO
+from unienv_data._atomic import atomic_write
 
 from unienv_interface.space import BoxSpace
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
@@ -521,6 +523,8 @@ class VideoStorage(EpisodeStorageBase[
         capacity : Optional[int] = None,
         cache_path : Optional[str] = None,
         multiprocessing : bool = False,
+        lanes : Optional[int] = None,
+        max_open_bytes : int = 1 << 30,
         **kwargs
     ) -> "VideoStorage[BArrayType, BDeviceType, BDtypeType, BRNGType]":
         assert not multiprocessing, "VideoStorage does not support multiprocessing mode when creating a new mutable storage"
@@ -541,7 +545,7 @@ class VideoStorage(EpisodeStorageBase[
             buffer_pixel_format=buffer_pixel_format,
             fps=fps,
             encoder_options=encoder_options,
-            capacity=capacity,
+            capacity=capacity, lanes=lanes, max_open_bytes=max_open_bytes,
         )
 
     @classmethod
@@ -558,6 +562,8 @@ class VideoStorage(EpisodeStorageBase[
         capacity : Optional[int] = None,
         read_only : bool = True,
         multiprocessing : bool = False,
+        lanes : Optional[int] = None,
+        max_open_bytes : int = 1 << 30,
         **kwargs
     ) -> "VideoStorage[BArrayType, BDeviceType, BDtypeType, BRNGType]":
         assert read_only or (not multiprocessing), "VideoStorage does not support multiprocessing mode when loading a mutable storage"
@@ -595,6 +601,9 @@ class VideoStorage(EpisodeStorageBase[
         if "capacity" in metadata:
             capacity = None if metadata['capacity'] is None else int(metadata["capacity"])
         length = metadata["length"]
+        if lanes is not None and lanes != metadata.get("lanes"):
+            raise ValueError("Lane count disagrees with video metadata")
+        lanes = metadata.get("lanes")
 
         return cls(
             single_instance_space,
@@ -611,7 +620,7 @@ class VideoStorage(EpisodeStorageBase[
             encoder_options=encoder_options,
             mutable=not read_only,
             capacity=capacity,
-            length=length,
+            length=length, lanes=lanes, max_open_bytes=max_open_bytes,
         )
 
     # ========== Instance Implementations ==========
@@ -640,6 +649,12 @@ class VideoStorage(EpisodeStorageBase[
     @property
     def has_open_segment(self) -> bool:
         return getattr(self, "_active_segment_start_index", None) is not None
+
+    def _open_lane_writer(self):
+        return _VideoSegmentWriter(self, output=_LaneOutput(self))
+
+    def _save_lane_writer(self, writer, filename):
+        writer.output.publish(filename)
 
     def open_segment_writer(self) -> "_VideoSegmentWriter":
         assert self.is_mutable, "Cannot open a segment on a read-only storage"
@@ -707,7 +722,7 @@ class VideoStorage(EpisodeStorageBase[
         self._active_segment_writer = None
 
     def get_segments(self):
-        return list(self._file_ranges)
+        return super().get_segments()
 
     def _active_segment_physical_indices(self) -> List[int]:
         if not self.has_open_segment or self.pending_segment_length <= 0:
@@ -826,6 +841,8 @@ class VideoStorage(EpisodeStorageBase[
         mutable : bool = True,
         capacity : Optional[int] = None,
         length : int = 0,
+        lanes : Optional[int] = None,
+        max_open_bytes : int = 1 << 30,
     ):
         super().__init__(
             single_instance_space,
@@ -833,8 +850,13 @@ class VideoStorage(EpisodeStorageBase[
             cache_filename=cache_filename,
             mutable=mutable,
             capacity=capacity,
-            length=length,
+            length=length, lanes=lanes,
         )
+        if max_open_bytes < 0:
+            raise ValueError("max_open_bytes must be nonnegative")
+        self.max_open_bytes = max_open_bytes
+        self._lane_outputs = set()
+        self._open_bytes = 0
         self.seek_mode = seek_mode
         self.hwaccel = hardware_acceleration
         self.codec = self.get_auto_codec() if codec == 'auto' else codec
@@ -1048,7 +1070,9 @@ class VideoStorage(EpisodeStorageBase[
             "capacity": self.capacity,
             "length": self.length,
         }
-        with open(os.path.join(path, "video_metadata.json"), "w") as f:
+        if self.lanes is not None:
+            metadata["lanes"] = self.lanes
+        with atomic_write(os.path.join(path, "video_metadata.json")) as f:
             json.dump(metadata, f)
         super().dumps(path)
 
@@ -1061,9 +1085,80 @@ class VideoStorage(EpisodeStorageBase[
     def close(self):
         if self.has_open_segment:
             self.abort_segment()
-        for decoder in self._decoder_cache.values():
-            decoder.close()
-        self._decoder_cache.clear()
+        super().close()
+        if hasattr(self, "_decoder_cache"):
+            self._invalidate_decoder_cache()
+
+
+class _LaneOutput:
+    """Seekable PyAV destination. Even spilled clips hold no file descriptor between writes."""
+
+    def __init__(self, storage):
+        self.name = storage._get_active_segment_temp_filename()  # extension selects the container
+        self.storage = storage
+        self._memory = BytesIO()
+        self._position = 0
+        self.size = 0
+        storage._lane_outputs.add(self)
+
+    def writable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._position
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if self._memory is None:
+            with open(self.name, "r+b") as f:
+                f.seek(self._position)
+                self._position = f.seek(offset, whence)
+        else:
+            self._position = self._memory.seek(offset, whence)
+        return self._position
+
+    def write(self, data):
+        if self._memory is None:
+            with open(self.name, "r+b") as f:
+                f.seek(self._position)
+                written = f.write(data)
+            self._position += written
+        else:
+            written = self._memory.write(data)
+            self._position += written
+            if self._position > self.size:
+                self.storage._open_bytes += self._position - self.size
+                self.size = self._position
+                while self.storage._open_bytes > self.storage.max_open_bytes:
+                    largest = max(self.storage._lane_outputs, key=lambda output: output.size)
+                    largest._spill()
+        return written
+
+    def _release_memory(self):
+        self.storage._lane_outputs.discard(self)
+        self.storage._open_bytes -= self.size
+        self._memory.close()
+        self._memory = None
+
+    def _spill(self):
+        with open(self.name, "wb") as f:
+            f.write(self._memory.getbuffer())
+        self._release_memory()
+
+    def publish(self, filename):
+        if self._memory is not None:
+            self._spill()
+        os.replace(self.name, filename)
+
+    def abort(self):
+        if self._memory is not None:
+            self._release_memory()
+        try:
+            os.remove(self.name)
+        except FileNotFoundError:
+            pass
 
 
 class _VideoSegmentWriter(SegmentWriter):
@@ -1074,9 +1169,10 @@ class _VideoSegmentWriter(SegmentWriter):
     (see `VideoStorage.X265_MIN_BFRAME_CLIP_LENGTH`).
     """
 
-    def __init__(self, storage : VideoStorage):
+    def __init__(self, storage : VideoStorage, output: Optional[_LaneOutput] = None):
         super().__init__(storage)
-        self.temp_filename = storage._get_active_segment_temp_filename()
+        self.output = output
+        self.temp_filename = output.name if output is not None else storage._get_active_segment_temp_filename()
         self._container = None
         self._stream = None
         self._held_frames : List["av.VideoFrame"] = []
@@ -1107,7 +1203,7 @@ class _VideoSegmentWriter(SegmentWriter):
 
     def _open_encoder(self, num_frames : Optional[int]) -> None:
         storage = self.storage
-        self._container, self._stream = storage._open_encoder(self.temp_filename, num_frames)
+        self._container, self._stream = storage._open_encoder(self.output or self.temp_filename, num_frames)
         held_frames, self._held_frames = self._held_frames, []
         for frame_np in held_frames:
             storage._encode_frame(self._container, self._stream, frame_np)
@@ -1147,7 +1243,9 @@ class _VideoSegmentWriter(SegmentWriter):
                 self.storage._close_encoder(container, stream, flush=False)
             except Exception:
                 pass
-        if os.path.exists(self.temp_filename):
+        if self.output is not None:
+            self.output.abort()
+        elif os.path.exists(self.temp_filename):
             try:
                 os.remove(self.temp_filename)
             except FileNotFoundError:

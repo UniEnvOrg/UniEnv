@@ -6,6 +6,7 @@ from unienv_interface.space.space_utils import batch_utils as sbu, flatten_utils
 from unienv_interface.backends import ComputeBackend, BArrayType, BDeviceType, BDtypeType, BRNGType
 from unienv_interface.utils.symbol_util import *
 
+from unienv_data._atomic import atomic_write
 from unienv_data.base import SpaceStorage, SegmentWriter, BatchT
 
 import numpy as np
@@ -252,6 +253,7 @@ class DictStorage(SpaceStorage[
         return cls(
             single_instance_space,
             storage_map,
+            _published_rows=kwargs.get("_published_rows") if read_only and kwargs.get("lanes") else None,
             cache_filename=path,
             nested_separator=nested_separator,
         )
@@ -274,6 +276,8 @@ class DictStorage(SpaceStorage[
         ],
         cache_filename: Optional[Union[str, os.PathLike]] = None,
         nested_separator : str = '/',
+        *,
+        _published_rows: Optional[int] = None,
     ):
         assert len(storage_map) > 0, "Storage map cannot be empty"
         first_storage = next(iter(storage_map.values()))
@@ -282,8 +286,14 @@ class DictStorage(SpaceStorage[
         for key, storage in storage_map.items():
             assert storage.capacity == init_capacity, \
                 f"All storages must have the same capacity, but storage {key} has capacity {storage.capacity} while first storage has capacity {init_capacity}"
-            assert len(storage) == init_len, \
-                f"All storages must have the same length, but storage {key} has length {len(storage)} while first storage has length {init_len}"
+            if _published_rows is None:
+                assert len(storage) == init_len, \
+                    f"All storages must have the same length, but storage {key} has length {len(storage)} while first storage has length {init_len}"
+            elif len(storage) < _published_rows:
+                raise ValueError(f"Storage {key} is shorter than the published batched replay")
+        # A later, interrupted dump can leave a longer physical tail in some
+        # children. A read-only batched view needs only the last published prefix.
+        self._published_rows = _published_rows
 
         super().__init__(single_instance_space)
         self._batched_instance_space = sbu.batch_space(single_instance_space, 1)
@@ -331,7 +341,7 @@ class DictStorage(SpaceStorage[
         # ReplayBuffer compares it with the capacity to decide when an over-long segment must be closed).
         return max((storage.pending_segment_length for storage in self.storage_map.values()), default=0)
 
-    _accepts_lanes = True
+    _forwards_lanes = True
 
     def append_lanes(self, step, rows, active):
         _, residual = map_transform(
@@ -421,6 +431,8 @@ class DictStorage(SpaceStorage[
         return reference_segments
 
     def __len__(self):
+        if self._published_rows is not None:
+            return self._published_rows
         return len(next(iter(self.storage_map.values())))
 
     def get_flattened(self, index):
@@ -496,7 +508,7 @@ class DictStorage(SpaceStorage[
             "storage_map": storage_map_metadata,
             "nested_separator": self.nested_separator,
         }
-        with open(os.path.join(path, "dict_storage_metadata.json"), "w") as f:
+        with atomic_write(os.path.join(path, "dict_storage_metadata.json")) as f:
             json.dump(metadata, f)
 
     def close(self):

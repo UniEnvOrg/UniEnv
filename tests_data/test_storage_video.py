@@ -616,8 +616,12 @@ def test_file_index_replace_failure_propagates(tmp_path, monkeypatch):
     index = path / "episode_index.json"
     original = index.read_bytes()
 
+    replace = os.replace
+
     def interrupt(src, dest):
-        assert dest == index and src.parent == path
+        if dest != index:
+            return replace(src, dest)
+        assert src.parent == path
         raise OSError("interrupted")
 
     monkeypatch.setattr(os, "replace", interrupt)
