@@ -97,6 +97,7 @@ class PyAvVideoReader:
         hwaccel: Optional[Union[HWAccel, Literal['auto']]] = None, 
         seek_mode: Literal['exact', 'approximate'] = 'exact',
         device : Optional[BDeviceType] = None,
+        decoder_threads : int = 1,
     ):        
         self.container = None # so close()/__del__ work if opening fails
         if hwaccel == 'auto':
@@ -118,6 +119,7 @@ class PyAvVideoReader:
                 raise
             self.container = av.open(filename, mode='r')
         self.video_stream = self.container.streams.video[0]
+        self.video_stream.thread_count = decoder_threads
         
         self.video_reformatter : Optional[VideoReformatter] = None
         self.buffer_pixel_format = buffer_pixel_format
@@ -417,6 +419,7 @@ class TorchCodecVideoReader:
         hwaccel: Optional[Union[HWAccel, Literal['auto']]] = None, 
         seek_mode: Literal['exact', 'approximate'] = 'exact',
         device : Optional[BDeviceType] = None,
+        decoder_threads : int = 1,
     ):
         from torchcodec.decoders import VideoDecoder, set_cuda_backend
         assert torch is not None, "TorchCodecVideoReader requires PyTorch and TorchCodec to be installed."
@@ -425,9 +428,9 @@ class TorchCodecVideoReader:
             hwaccel = __class__.get_auto_hwaccel()
         if hwaccel is not None:
             with set_cuda_backend(hwaccel):
-                self.decoder = VideoDecoder(filename, device='cuda', seek_mode=seek_mode)
+                self.decoder = VideoDecoder(filename, device='cuda', seek_mode=seek_mode, num_ffmpeg_threads=decoder_threads)
         else:
-            self.decoder = VideoDecoder(filename, seek_mode=seek_mode)
+            self.decoder = VideoDecoder(filename, seek_mode=seek_mode, num_ffmpeg_threads=decoder_threads)
         self.backend = backend
         self.device = device
         self.buffer_pixel_format = buffer_pixel_format
@@ -494,6 +497,10 @@ class VideoStorage(EpisodeStorageBase[
     `encoder_options` are passed to the encoder (e.g. `{"crf": "28", "g": "15"}`) and persisted in the metadata,
     so a loaded storage keeps encoding new segments the same way.
 
+    `decoder_threads` sets the number of FFmpeg threads per PyAV or TorchCodec reader (0: automatic).
+    It is a runtime option on `create` and `load_from`, not stored in the video metadata.
+    Auto slice threading started ~12 threads per reader in an FFV1 benchmark; one thread was 2.8× faster for random single-frame reads.
+
     Random access: reading frame `i` decodes from the keyframe at or before `i`, so the cost of a random read
     grows with the GOP size (keyframe interval). Encoders default to long GOPs (libx264: 250 frames, i.e. one
     keyframe per episode); for buffers sampled at random positions set a short one, e.g.
@@ -515,6 +522,7 @@ class VideoStorage(EpisodeStorageBase[
         codec : Union[str, Literal['auto']] = 'auto',
         decode_backend : Literal['torchcodec', 'pyav', 'auto'] = 'auto',
         cache_decoders : bool = False,
+        decoder_threads : int = 1,
         file_ext : str = "mp4",
         file_pixel_format : Optional[str] = None,
         buffer_pixel_format : str = "rgb24",
@@ -540,6 +548,7 @@ class VideoStorage(EpisodeStorageBase[
             codec=codec,
             decode_backend=decode_backend,
             cache_decoders=cache_decoders,
+            decoder_threads=decoder_threads,
             file_ext=file_ext,
             file_pixel_format=file_pixel_format,
             buffer_pixel_format=buffer_pixel_format,
@@ -559,6 +568,7 @@ class VideoStorage(EpisodeStorageBase[
         codec : Union[str, Literal['auto']] = 'auto',
         decode_backend : Literal['torchcodec', 'pyav', 'auto'] = 'auto',
         cache_decoders : bool = False,
+        decoder_threads : int = 1,
         capacity : Optional[int] = None,
         read_only : bool = True,
         multiprocessing : bool = False,
@@ -613,6 +623,7 @@ class VideoStorage(EpisodeStorageBase[
             codec=codec,
             decode_backend=decode_backend,
             cache_decoders=cache_decoders,
+            decoder_threads=decoder_threads,
             file_ext=file_ext,
             file_pixel_format=file_pixel_format,
             buffer_pixel_format=buffer_pixel_format,
@@ -843,6 +854,7 @@ class VideoStorage(EpisodeStorageBase[
         length : int = 0,
         lanes : Optional[int] = None,
         max_open_bytes : int = 1 << 30,
+        decoder_threads : int = 1,
     ):
         super().__init__(
             single_instance_space,
@@ -873,6 +885,9 @@ class VideoStorage(EpisodeStorageBase[
         self.encoder_options = None if encoder_options is None else {str(k): str(v) for k, v in encoder_options.items()}
         self.file_pixel_format = file_pixel_format
         self.buffer_pixel_format = buffer_pixel_format
+        if decoder_threads < 0:
+            raise ValueError("decoder_threads must be nonnegative")
+        self.decoder_threads = decoder_threads
         self.cache_decoders = cache_decoders
         self._decoder_cache = {}
         # filename -> ((mtime_ns, size), keyframe frame indices) of the files read so far; cleared on every write
@@ -913,6 +928,7 @@ class VideoStorage(EpisodeStorageBase[
                 hwaccel=self.hwaccel,
                 seek_mode=self.seek_mode,
                 device=self.device,
+                decoder_threads=self.decoder_threads,
             )
             if self.cache_decoders and self.decode_backend != 'pyav': 
                 # PyAV decoders have issues with caching as they hold file handles, so we only cache non-PyAV decoders

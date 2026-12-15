@@ -276,7 +276,15 @@ def test_depth_video_round_trip(tmp_path):
     storage.set(slice(None), depth)
     np.testing.assert_array_equal(storage.get(slice(None)), depth)
     np.testing.assert_array_equal(storage.get(2), depth[2])
+    assert storage.decoder_threads == 1
+    storage.dumps(tmp_path / "d")
     storage.close()
+    loaded = VideoStorage.load_from(tmp_path / "d", space, decoder_threads=2, **LOSSLESS_DEPTH_KWARGS)
+    reader = loaded.get_cached_decoder(loaded._make_filename(0, 4))
+    assert reader.video_stream.thread_count == 2
+    reader.close()
+    np.testing.assert_array_equal(loaded.get(2), depth[2])
+    loaded.close()
 
 
 def test_torch_backend_frames(tmp_path):
@@ -488,7 +496,8 @@ def fake_torchcodec(monkeypatch):
     class VideoDecoder:
         instances = []
 
-        def __init__(self, filename, device="cpu", seek_mode="exact"):
+        def __init__(self, filename, device="cpu", seek_mode="exact", *, num_ffmpeg_threads):
+            self.num_ffmpeg_threads = num_ffmpeg_threads
             with av.open(filename) as container:
                 frames = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
             self._frames = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)  # (N, C, H, W)
@@ -532,6 +541,7 @@ def test_torchcodec_reader_index_types(tmp_path, fake_torchcodec, cache_decoders
     np.testing.assert_array_equal(storage.get(Ellipsis), frames)
     np.testing.assert_array_equal(storage.get(np.array([5, 0, 5])), frames[[5, 0, 5]])
     np.testing.assert_array_equal(storage.get(np.array([True, False, False, False, False, True])), frames[[0, 5]])
+    assert fake_torchcodec.instances[-1].num_ffmpeg_threads == 1
     if cache_decoders:
         assert len(fake_torchcodec.instances) == 1
     storage.close()
@@ -549,10 +559,11 @@ def test_torchcodec_reader_with_torch_backend_and_hwaccel(tmp_path, fake_torchco
 
     space = BoxSpace(PyTorchComputeBackend, 0, 255, torch.uint8, shape=(8, 8, 3), device="cpu")
     frames = torch.from_numpy(_frames(4))
-    kwargs = dict(LOSSLESS_RGB_KWARGS, decode_backend="torchcodec", hardware_acceleration="auto")
+    kwargs = dict(LOSSLESS_RGB_KWARGS, decode_backend="torchcodec", hardware_acceleration="auto", decoder_threads=3)
     storage = VideoStorage.create(space, capacity=4, cache_path=str(tmp_path / "t"), **kwargs)
     storage.set(slice(None), frames)
     assert torch.equal(storage.get(torch.tensor([3, 1])).cpu(), frames[[3, 1]])
+    assert fake_torchcodec.instances[-1].num_ffmpeg_threads == 3
     assert fake_torchcodec.instances[-1].device == "cuda"  # hardware decoding was requested
     storage.close()
 
